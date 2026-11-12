@@ -1223,6 +1223,9 @@ CELL_FIELDS = [
     "species_current_status", "species_alternative_status", "species_relation",
     "mt_current_status", "mt_alternative_status", "mt_verification_mode", "mt_proposed_component", "mt_current_component",
     "mt_best_identity", "mt_second_identity", "mt_delta_ll", "mt_sites_used", "mt_molecules_used", "mt_haplotype_resolution", "mt_fit_status",
+    "mt_score_schema_version", "mt_evidence_tier", "mt_comparison_scope",
+    "mt_pairwise_evidence", "mt_unresolved_competitors", "mt_uncertainty_policy",
+    "mt_consumer_reason",
     "atac_current_status", "atac_alternative_status", "atac_delta_ll", "atac_informative_depth", "atac_status",
     "source_identity", "replaced_component", "replacement_component", "preserved_partner",
     "event_id", "event_class", "event_confidence", "alternative_line_event_mass", "final_action", "decision_confidence",
@@ -1317,6 +1320,16 @@ def mt_donor_score_map(path: str) -> Dict[str, Dict[str, dict]]:
         if prior is None:
             out[bc][donor] = row
             continue
+        versions = {clean(r.get("schema_version")) for r in (prior, row)}
+        if versions != {MT_LEGACY_SCORE_SCHEMA}:
+            # v4 has no comparable per-donor scalar likelihood. Duplicate probes
+            # must agree on their evidence rather than compete on that scalar.
+            evidence_fields = ("schema_version", "mt_pairwise_evidence", "mt_uncertainty_policy")
+            if versions != {MT_PAIRWISE_SCORE_SCHEMA} or any(
+                prior.get(key) != row.get(key) for key in evidence_fields
+            ):
+                out[bc][donor] = dict(prior, _mt_consumer_error="INCONSISTENT_DUPLICATE_DONOR_ROWS")
+            continue
         prior_ll = ffloat(prior.get("mt_log_likelihood"))
         row_ll = ffloat(row.get("mt_log_likelihood"))
         prior_pass = clean(prior.get("mt_fit_status")) in {"PASS", ""} and math.isfinite(prior_ll)
@@ -1324,6 +1337,163 @@ def mt_donor_score_map(path: str) -> Dict[str, Dict[str, dict]]:
         if row_pass and not prior_pass:
             out[bc][donor] = row
     return out
+
+
+MT_LEGACY_SCORE_SCHEMA = "mt_identity_scores_v3_donor_probe"
+MT_PAIRWISE_SCORE_SCHEMA = "mt_identity_scores_v4_pairwise_uncertainty"
+
+
+def mt_pairwise_verification(donor_rows, proposed_components, current_components,
+                             mode, support_delta=4.0):
+    """Verify MT evidence using v4 pair margins, never per-donor raw likelihoods.
+
+    A singlet must beat every declared donor. A disjoint real line needs one
+    component that beats every donor outside that line; ties within the same
+    line do not prevent group-level corroboration. Each fallback edge must also
+    meet its scorer-recorded minimum log Bayes factor. Missing, malformed, or
+    incompatible comparisons cannot support either side.
+    """
+    proposed = set(proposed_components)
+    current = set(current_components)
+    donors = set(donor_rows)
+    preferred = sorted(proposed & donors) or sorted(donors)
+    row = dict(donor_rows[preferred[0]]) if preferred else {}
+    result = {"row": row, "status": "NONDISCRIMINATING" if row else "MISSING",
+              "delta": math.nan,
+              "proposed_component": next(iter(proposed)) if mode == "SINGLET_IDENTITY" and len(proposed) == 1 else "",
+              "current_component": next(iter(current)) if mode == "SINGLET_IDENTITY" and len(current) == 1 else ""}
+    row.update(mt_best_identity="", mt_second_identity="",
+               mt_haplotype_resolution="MT_HAPLOTYPE_UNRESOLVED",
+               mt_evidence_tier="UNRESOLVED", mt_comparison_scope="ALL_DONORS",
+               mt_consumer_reason="NO_ROBUST_PAIRWISE_WINNER")
+    if not donor_rows:
+        return result
+
+    def reject(reason, status="MT_INVALID_PAIRWISE_EVIDENCE"):
+        row.update(mt_fit_status=status, mt_consumer_reason=reason)
+        return result
+
+    if {clean(r.get("schema_version")) for r in donor_rows.values()} != {MT_PAIRWISE_SCORE_SCHEMA}:
+        return reject("UNSUPPORTED_OR_MIXED_MT_SCORE_SCHEMA", "MT_SCHEMA_UNSUPPORTED")
+    if mode not in {"SINGLET_IDENTITY", "DISJOINT_REAL_LINE_COMPONENT"}:
+        return reject("UNSUPPORTED_MT_COMPARISON_SCOPE")
+    if not proposed or not proposed.issubset(donors) or not current.issubset(donors):
+        return reject("MISSING_DECLARED_COMPONENT", "MT_INSUFFICIENT")
+    if len(donors) < 2:
+        return reject("NO_COMPETING_DONOR", "MT_INSUFFICIENT")
+    if not math.isfinite(support_delta) or support_delta < 0:
+        return reject("INVALID_MT_SUPPORT_THRESHOLD")
+
+    pairs = {}
+    numeric_fields = ("delta", "nominal_delta", "lower_delta", "upper_delta")
+    count_fields = ("shared_sites", "distinguishing_sites", "shared_molecules",
+                    "model_sites", "model_molecules", "uncertain_sites", "missing_sites", "excluded_sites")
+    try:
+        for donor, source in donor_rows.items():
+            if source.get("_mt_consumer_error"):
+                raise ValueError(source["_mt_consumer_error"])
+            if canonical_genotype(source.get("donor_genotype", "")) != donor:
+                raise ValueError("DONOR_ROW_KEY_MISMATCH")
+            entries = json.loads(source.get("mt_pairwise_evidence", ""))
+            if not isinstance(entries, list):
+                raise ValueError("PAIRWISE_EVIDENCE_NOT_ARRAY")
+            by_other = {}
+            for pair in entries:
+                if not isinstance(pair, dict):
+                    raise ValueError("INVALID_PAIRWISE_ENTRY")
+                other = pair.get("other")
+                if other not in donors - {donor} or other in by_other:
+                    raise ValueError("INVALID_OR_DUPLICATE_COMPETITOR")
+                if pair.get("tier") not in {"DIRECT", "REFERENCE_UNCERTAINTY", "UNRESOLVED"}:
+                    raise ValueError("UNKNOWN_PAIRWISE_TIER")
+                if type(pair.get("eligible")) is not bool:
+                    raise ValueError("INVALID_PAIRWISE_ELIGIBILITY")
+                for key in numeric_fields:
+                    value = pair[key]
+                    if value is not None and (type(value) not in {int, float} or not math.isfinite(value)):
+                        raise ValueError("INVALID_PAIRWISE_NUMERIC_VALUE")
+                if any(type(pair.get(key)) is not int or pair[key] < 0 for key in count_fields):
+                    raise ValueError("INVALID_PAIRWISE_COUNTS")
+                minimum = pair.get("min_log_bf")
+                if type(minimum) not in {int, float} or not math.isfinite(minimum) or minimum < 0:
+                    raise ValueError("INVALID_PAIRWISE_THRESHOLD")
+                delta, lower, upper = (pair[key] for key in ("delta", "lower_delta", "upper_delta"))
+                if lower is not None and upper is not None and lower > upper + 1e-6:
+                    raise ValueError("REVERSED_PAIRWISE_INTERVAL")
+                if pair["eligible"]:
+                    if pair["tier"] == "UNRESOLVED" or delta is None:
+                        raise ValueError("INELIGIBLE_PAIRWISE_MARGIN")
+                    if (delta > 0 and (lower is None or delta > lower + 1e-6)) or (
+                        delta < 0 and (upper is None or delta < upper - 1e-6)
+                    ):
+                        raise ValueError("NONCONSERVATIVE_PAIRWISE_MARGIN")
+                by_other[other] = pair
+            if set(by_other) != donors - {donor}:
+                raise ValueError("MISSING_PAIRWISE_COMPARISON")
+            pairs[donor] = by_other
+        for donor, competitors in pairs.items():
+            for other, pair in competitors.items():
+                reverse = pairs[other][donor]
+                if pair["eligible"] != reverse["eligible"] or pair["tier"] != reverse["tier"]:
+                    raise ValueError("INCONSISTENT_RECIPROCAL_COMPARISON")
+                if pair["min_log_bf"] != reverse["min_log_bf"]:
+                    raise ValueError("INCONSISTENT_RECIPROCAL_THRESHOLD")
+                for forward_key, reverse_key in (("delta", "delta"), ("lower_delta", "upper_delta"),
+                                                  ("upper_delta", "lower_delta")):
+                    a, b = pair[forward_key], reverse[reverse_key]
+                    if (a is None) != (b is None) or (a is not None and not math.isclose(a, -b, rel_tol=1e-6, abs_tol=1e-6)):
+                        raise ValueError("INCONSISTENT_RECIPROCAL_MARGIN")
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        return reject("INVALID_PAIRWISE_EVIDENCE:" + str(exc))
+
+    def winners(group):
+        supported = []
+        for donor in sorted(group):
+            comparisons = [pairs[donor][other] for other in sorted(donors - group)]
+            if comparisons and all(
+                pair["eligible"] and pair["delta"] > 0
+                and pair["delta"] >= max(support_delta, pair["min_log_bf"])
+                for pair in comparisons
+            ):
+                supported.append((donor, min(comparisons, key=lambda pair: (pair["delta"], pair["other"])), comparisons))
+        return supported
+
+    if mode == "SINGLET_IDENTITY":
+        supported = [entry for donor in sorted(donors) for entry in winners({donor})]
+        if len(supported) != 1:
+            return result
+        chosen = supported[0]
+        winner = chosen[0]
+        status = ("SUPPORTS_ALTERNATIVE" if winner in proposed else
+                  "SUPPORTS_CURRENT" if len(current) == 1 and winner in current else "CONTRADICTS_ALTERNATIVE")
+        scope = "ALL_DONORS"
+    else:
+        if not current or not proposed.isdisjoint(current):
+            return reject("INVALID_DISJOINT_LINE_COMPONENTS")
+        proposed_winners, current_winners = winners(proposed), winners(current)
+        if bool(proposed_winners) == bool(current_winners):
+            return result
+        status = "SUPPORTS_ALTERNATIVE" if proposed_winners else "SUPPORTS_CURRENT"
+        # Several components of one line may corroborate it. Choosing the first
+        # is deterministic and does not claim they are distinguishable.
+        chosen = (proposed_winners or current_winners)[0]
+        scope = "OUTSIDE_PROPOSED_LINE" if proposed_winners else "OUTSIDE_CURRENT_LINE"
+
+    winner, limiting, comparisons = chosen
+    selected = dict(donor_rows[winner])
+    tiers = {pair["tier"] for pair in comparisons}
+    selected.update(mt_best_identity=winner, mt_second_identity=limiting["other"],
+                    mt_fit_status="PASS", mt_haplotype_resolution=(
+                        "MT_HAPLOTYPE_RESOLVED" if mode == "SINGLET_IDENTITY" else "MT_COMPONENT_GROUP_RESOLVED"),
+                    mt_sites_used=min(pair["shared_sites"] if pair["tier"] == "DIRECT" else pair["model_sites"] for pair in comparisons),
+                    mt_molecules_used=min(pair["shared_molecules"] if pair["tier"] == "DIRECT" else pair["model_molecules"] for pair in comparisons),
+                    mt_evidence_tier=next(iter(tiers)) if len(tiers) == 1 else "MIXED",
+                    mt_comparison_scope=scope, mt_consumer_reason="ALL_REQUIRED_PAIRWISE_MARGINS_PASS")
+    result.update(row=selected, status=status,
+                  delta=limiting["delta"] if status == "SUPPORTS_ALTERNATIVE" else -limiting["delta"],
+                  proposed_component=winner if status == "SUPPORTS_ALTERNATIVE" else result["proposed_component"],
+                  current_component=winner if status == "SUPPORTS_CURRENT" else result["current_component"])
+    return result
 
 
 def fold_map(path: str) -> Dict[Tuple[str, str], dict]:
@@ -1952,7 +2122,40 @@ def reconcile_main():
             #      current call, ask whether the best resolved mitochondrial
             #      donor belongs uniquely to the proposed or current identity.
             # MT never constructs, nominates, or scores a compound genotype.
-            if len(alt_comps) == 1 and hid:
+            mt_versions = {
+                clean(row.get("schema_version"))
+                for row in chain(mt.get(bc, {}).values(), mt_donors.get(bc, {}).values())
+            }
+            if any(row.get("_mt_consumer_error") for row in mt_donors.get(bc, {}).values()):
+                mt_versions.add("MT_INCONSISTENT_DUPLICATE_ROWS")
+            mt_singlet_scope = len(alt_comps) == 1 and bool(hid)
+            mt_disjoint_scope = (
+                len(alt_comps) == 2
+                and canonical_genotype(best_alt or "") in global_lines
+                and cur_comps_mt
+                and set(alt_comps).isdisjoint(set(cur_comps_mt))
+            )
+            if mt_versions and mt_versions != {MT_LEGACY_SCORE_SCHEMA} and (mt_singlet_scope or mt_disjoint_scope):
+                mt_verification_mode = "SINGLET_IDENTITY" if mt_singlet_scope else "DISJOINT_REAL_LINE_COMPONENT"
+                checked = mt_pairwise_verification(
+                    mt_donors.get(bc, {}), alt_comps, cur_comps_mt,
+                    mt_verification_mode, float(policy.get("mt_support_delta_ll", 4.0)),
+                )
+                mtrow, mt_status, mt_delta = checked["row"], checked["status"], checked["delta"]
+                mt_proposed_component = checked["proposed_component"]
+                mt_current_component = checked["current_component"]
+                if mt_versions != {MT_PAIRWISE_SCORE_SCHEMA}:
+                    # Never reinterpret future/mixed schemas as legacy scalar
+                    # scores, even if an unsupported row was not a donor probe.
+                    mtrow.update(schema_version=";".join(sorted(mt_versions)),
+                                 mt_fit_status="MT_SCHEMA_UNSUPPORTED",
+                                 mt_haplotype_resolution="MT_HAPLOTYPE_UNRESOLVED",
+                                 mt_best_identity="", mt_second_identity="",
+                                 mt_evidence_tier="UNRESOLVED",
+                                 mt_consumer_reason="UNSUPPORTED_OR_MIXED_MT_SCORE_SCHEMA")
+                    mt_status, mt_delta = "NONDISCRIMINATING", math.nan
+                    mt_proposed_component = mt_current_component = ""
+            elif len(alt_comps) == 1 and hid:
                 mt_verification_mode = "SINGLET_IDENTITY"
                 mt_proposed_component = alt_comps[0]
                 mt_current_component = cur_comps_mt[0] if len(cur_comps_mt) == 1 else ""
@@ -2433,6 +2636,13 @@ def reconcile_main():
                 "mt_best_identity": mtrow.get("mt_best_identity", ""), "mt_second_identity": mtrow.get("mt_second_identity", ""), "mt_delta_ll": c["mt_delta"],
                 "mt_sites_used": mtrow.get("mt_sites_used", ""), "mt_molecules_used": mtrow.get("mt_molecules_used", ""),
                 "mt_haplotype_resolution": mtrow.get("mt_haplotype_resolution", ""), "mt_fit_status": mtrow.get("mt_fit_status", ""),
+                "mt_score_schema_version": mtrow.get("schema_version", ""),
+                "mt_evidence_tier": mtrow.get("mt_evidence_tier", ""),
+                "mt_comparison_scope": mtrow.get("mt_comparison_scope", ""),
+                "mt_pairwise_evidence": mtrow.get("mt_pairwise_evidence", ""),
+                "mt_unresolved_competitors": mtrow.get("mt_unresolved_competitors", ""),
+                "mt_uncertainty_policy": mtrow.get("mt_uncertainty_policy", ""),
+                "mt_consumer_reason": mtrow.get("mt_consumer_reason", ""),
                 "atac_current_status": "ATAC_SUPPORTS_CURRENT" if c["atac_status"] == "ATAC_SUPPORTS_CURRENT" else "",
                 "atac_alternative_status": c["atac_status"], "atac_delta_ll": c["atac_delta"],
                 "atac_informative_depth": atacrow.get("atac_informative_depth", atacrow.get("informative_depth", "")), "atac_status": c["atac_status"],

@@ -90,6 +90,68 @@ std::vector<std::string> split_genotype(const std::string& g){
     std::sort(out.begin(),out.end()); return out;
 }
 
+ReferenceEvidence reference_evidence(int ref, int alt, int genotype_state,
+                                    int min_depth, double homoplasmy_af) {
+    ReferenceEvidence out;
+    if (ref >= 0) out.ref = static_cast<uint64_t>(ref);
+    if (alt >= 0) out.alt = static_cast<uint64_t>(alt);
+
+    // A heterozygous/unsupported GT is not merely an unobserved homoplasmic
+    // allele. Keep it out of the homoplasmic fallback, even at low depth.
+    if (genotype_state == -2 || genotype_state == -3) {
+        out.status = GENOTYPE_CONFLICT;
+        return out;
+    }
+    if (ref < 0 || alt < 0 || out.ref + out.alt == 0) return out;
+
+    const uint64_t depth = out.ref + out.alt;
+    const double af = static_cast<double>(out.alt) / static_cast<double>(depth);
+    const int state = af <= 1.0 - homoplasmy_af ? 0 :
+                      (af >= homoplasmy_af ? 1 : -1);
+    if (state < 0) {
+        out.status = HETEROPLASMY;
+        return out;
+    }
+    if (genotype_state >= 0 && genotype_state != state) {
+        out.status = GENOTYPE_CONFLICT;
+        return out;
+    }
+    if (depth >= static_cast<uint64_t>(min_depth)) {
+        out.status = HARD_CALL;
+        out.alt_probability = state;
+        out.alt_probability_low = state;
+        out.alt_probability_high = state;
+        return out;
+    }
+
+    out.status = LOW_DEPTH;
+    // One latent homoplasmic allele explains all independent reference counts.
+    // Under equal forward/reverse base-error probabilities, the binomial
+    // coefficient cancels in the genotype posterior odds.
+    const auto probability = [ref, alt](double prior_alt, double error) {
+        const double log_odds = std::log(prior_alt) - std::log1p(-prior_alt) +
+            (static_cast<double>(alt) - static_cast<double>(ref)) *
+            (std::log1p(-error) - std::log(error));
+        if (log_odds >= 0.0) return 1.0 / (1.0 + std::exp(-log_odds));
+        const double odds = std::exp(log_odds);
+        return odds / (1.0 + odds);
+    };
+    out.alt_probability = probability(0.5, 0.01);
+    out.alt_probability_low = 1.0;
+    out.alt_probability_high = 0.0;
+    // Broad declared sensitivity range: ALT-state prior 0.01--0.99 and
+    // reference error 0.005--0.05. Monotonicity makes the four corners exact
+    // extrema within this envelope. These are not calibrated coverage bounds.
+    for (double prior_alt : {0.01, 0.99}) {
+        for (double error : {0.005, 0.05}) {
+            const double p = probability(prior_alt, error);
+            out.alt_probability_low = std::min(out.alt_probability_low, p);
+            out.alt_probability_high = std::max(out.alt_probability_high, p);
+        }
+    }
+    return out;
+}
+
 Panel load_panel(const std::string& path,const std::string& chrom,int min_depth,double homoplasmy_af,const std::unordered_set<int64_t>* allowed){
     htsFile* fp=bcf_open(path.c_str(),"r"); if(!fp) throw std::runtime_error("Could not open mt panel: "+path);
     bcf_hdr_t* hdr=bcf_hdr_read(fp); if(!hdr){hts_close(fp);throw std::runtime_error("Could not read mt panel header");}
@@ -102,10 +164,13 @@ Panel load_panel(const std::string& path,const std::string& chrom,int min_depth,
         if (allowed && !allowed->empty() && !allowed->count(rec->pos)) continue;
         bcf_unpack(rec,BCF_UN_STR); if(rec->n_allele!=2||strlen(rec->d.allele[0])!=1||strlen(rec->d.allele[1])!=1) continue;
         int ret_ro=bcf_get_format_int32(hdr,rec,"RO",&ro,&nro); int ret_ao=bcf_get_format_int32(hdr,rec,"AO",&ao,&nao); int ret_ad=bcf_get_format_int32(hdr,rec,"AD",&ad,&nad); int ret_gt=bcf_get_genotypes(hdr,rec,&gt,&ngt);
-        Site site; site.rid=rid; site.pos=rec->pos; site.ref=rec->d.allele[0][0]; site.alt=rec->d.allele[1][0]; site.state.assign(ns,-1);
+        Site site; site.rid=rid; site.pos=rec->pos; site.ref=rec->d.allele[0][0]; site.alt=rec->d.allele[1][0]; site.state.assign(ns,-1); site.reference.resize(ns);
         for(int i=0;i<ns;++i){
-            int rd=-1,xd=-1; if(ret_ro>0&&ret_ao>0){rd=fmt_value(ro,ret_ro,ns,i,0);xd=fmt_value(ao,ret_ao,ns,i,0);} if((rd<0||xd<0)&&ret_ad>0){rd=fmt_value(ad,ret_ad,ns,i,0);xd=fmt_value(ad,ret_ad,ns,i,1);} if(rd<0||xd<0||rd+xd<min_depth) continue;
-            double af=(double)xd/(double)(rd+xd); int ds=af<=1.0-homoplasmy_af?0:(af>=homoplasmy_af?1:-1); if(ds<0) continue; int gs=gt_state(gt,ret_gt,ns,i); if(gs==-2||gs==-3||(gs>=0&&gs!=ds)) continue; site.state[i]=(int8_t)ds;
+            int rd=-1,xd=-1; if(ret_ro>0&&ret_ao>0){rd=fmt_value(ro,ret_ro,ns,i,0);xd=fmt_value(ao,ret_ao,ns,i,0);} if((rd<0||xd<0)&&ret_ad>0){rd=fmt_value(ad,ret_ad,ns,i,0);xd=fmt_value(ad,ret_ad,ns,i,1);}
+            site.reference[i]=reference_evidence(
+                rd,xd,gt_state(gt,ret_gt,ns,i),min_depth,homoplasmy_af);
+            if(site.reference[i].status==HARD_CALL)
+                site.state[i]=static_cast<int8_t>(site.reference[i].alt_probability);
         }
         panel.sites.push_back(std::move(site));
     }

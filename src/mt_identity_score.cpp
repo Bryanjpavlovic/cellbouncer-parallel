@@ -25,7 +25,7 @@ struct Options {
     std::string haplotype_groups, haplotype_pairwise, output_prefix;
     std::string mito_chrom="chrM", barcode_tag="CB", umi_tag="UB";
     int min_mapq=30,min_baseq=20,min_depth=10,min_molecules=10,min_sites=2,threads=4;
-    double homoplasmy_af=0.95,error_rate=0.005;
+    double homoplasmy_af=0.95,error_rate=0.005,fallback_min_log_bf=6.0;
 };
 struct Candidate { std::string library,barcode,hypothesis_id,state_notation,donor,current; };
 
@@ -51,6 +51,7 @@ void usage(FILE* f,int code){
               "  --haplotype_groups FILE   optional provenance sidecar\n"
               "  --mito_chrom NAME         [chrM]\n  --min_depth N [10]\n  --homoplasmy_af X [0.95]\n"
               "  --min_molecules N [10]\n  --min_sites N [2]\n  --error_rate X [0.005]\n"
+              "  --fallback_min_log_bf X [6]  minimum robust fallback support (chosen gate; not calibrated FDR)\n"
               "  --min_mapq N [30]\n  --min_baseq N [20]\n  --threads N [4]\n");
     exit(code);
 }
@@ -59,15 +60,16 @@ Options parse(int argc,char**argv){
         {"bam",1,nullptr,'b'},{"vcf",1,nullptr,'v'},{"candidate_manifest",1,nullptr,'c'},{"library_id",1,nullptr,'l'},
         {"site_manifest",1,nullptr,1000},{"haplotype_groups",1,nullptr,1001},{"haplotype_pairwise",1,nullptr,1002},{"output_prefix",1,nullptr,'o'},
         {"mito_chrom",1,nullptr,1003},{"barcode_tag",1,nullptr,1004},{"umi_tag",1,nullptr,1005},{"min_mapq",1,nullptr,1006},{"min_baseq",1,nullptr,1007},
-        {"min_depth",1,nullptr,1008},{"homoplasmy_af",1,nullptr,1009},{"min_molecules",1,nullptr,1010},{"min_sites",1,nullptr,1011},{"error_rate",1,nullptr,1012},{"threads",1,nullptr,'t'},{"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
+        {"fallback_min_log_bf",1,nullptr,1013},{"min_depth",1,nullptr,1008},{"homoplasmy_af",1,nullptr,1009},{"min_molecules",1,nullptr,1010},{"min_sites",1,nullptr,1011},{"error_rate",1,nullptr,1012},{"threads",1,nullptr,'t'},{"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
     int ch;while((ch=getopt_long(argc,argv,"b:v:c:l:o:t:h",opts,nullptr))!=-1){switch(ch){
         case'b':o.bam=optarg;break;case'v':o.vcf=optarg;break;case'c':o.candidate_manifest=optarg;break;case'l':o.library_id=optarg;break;case'o':o.output_prefix=optarg;break;case't':o.threads=atoi(optarg);break;case'h':usage(stdout,0);break;
-        case 1000:o.site_manifest=optarg;break;case 1001:o.haplotype_groups=optarg;break;case 1002:o.haplotype_pairwise=optarg;break;case 1003:o.mito_chrom=optarg;break;case 1004:o.barcode_tag=optarg;break;case 1005:o.umi_tag=optarg;break;case 1006:o.min_mapq=atoi(optarg);break;case 1007:o.min_baseq=atoi(optarg);break;case 1008:o.min_depth=atoi(optarg);break;case 1009:o.homoplasmy_af=atof(optarg);break;case 1010:o.min_molecules=atoi(optarg);break;case 1011:o.min_sites=atoi(optarg);break;case 1012:o.error_rate=atof(optarg);break;default:usage(stderr,2);}}
+        case 1013:o.fallback_min_log_bf=atof(optarg);break;case 1000:o.site_manifest=optarg;break;case 1001:o.haplotype_groups=optarg;break;case 1002:o.haplotype_pairwise=optarg;break;case 1003:o.mito_chrom=optarg;break;case 1004:o.barcode_tag=optarg;break;case 1005:o.umi_tag=optarg;break;case 1006:o.min_mapq=atoi(optarg);break;case 1007:o.min_baseq=atoi(optarg);break;case 1008:o.min_depth=atoi(optarg);break;case 1009:o.homoplasmy_af=atof(optarg);break;case 1010:o.min_molecules=atoi(optarg);break;case 1011:o.min_sites=atoi(optarg);break;case 1012:o.error_rate=atof(optarg);break;default:usage(stderr,2);}}
     if(o.bam.empty()||o.vcf.empty()||o.candidate_manifest.empty()||o.library_id.empty()||o.site_manifest.empty()||o.haplotype_pairwise.empty()||o.output_prefix.empty())usage(stderr,2);
     if (o.barcode_tag.size()!=2 || o.umi_tag.size()!=2 || o.min_depth<1 ||
         o.min_sites<1 || o.min_molecules<0 || o.threads<1 ||
         o.homoplasmy_af<=0.5 || o.homoplasmy_af>1 ||
-        o.error_rate<=0 || o.error_rate>=0.5) {
+        o.error_rate<=0 || o.error_rate>=0.5 || !std::isfinite(o.error_rate) ||
+        !std::isfinite(o.homoplasmy_af) || !std::isfinite(o.fallback_min_log_bf) || o.fallback_min_log_bf<0) {
         throw std::runtime_error("invalid option value");
     }
     return o;
@@ -131,11 +133,242 @@ std::unordered_map<std::string,PairResolution> load_pairwise(const std::string&p
     std::ifstream in(path);if(!in)throw std::runtime_error("Could not open haplotype pairwise: "+path);std::string line;if(!std::getline(in,line))throw std::runtime_error("Empty haplotype pairwise");auto h=split(trim(line),'\t');std::map<std::string,int>ix;for(int i=0;i<(int)h.size();++i)ix[h[i]]=i;for(auto n:{"library_id","donor1","donor2","distinguishing_sites","status"})if(!ix.count(n))throw std::runtime_error(std::string("Haplotype pairwise missing: ")+n);std::unordered_map<std::string,PairResolution> out;while(std::getline(in,line)){auto f=split(trim(line),'\t');if(f.size()!=h.size()||!same_library_key(f[ix["library_id"]],lib))continue;out[mt_evidence::canonical_pair_key(f[ix["donor1"]],f[ix["donor2"]])]={atoi(f[ix["distinguishing_sites"]].c_str()),f[ix["status"]]};}return out;
 }
 
-bool unresolved_transition(const std::string& a,const std::string& b,const std::unordered_map<std::string,PairResolution>&pr){
-    auto ca=mt_evidence::split_genotype(a),cb=mt_evidence::split_genotype(b);std::set<std::string> sa(ca.begin(),ca.end()),sb(cb.begin(),cb.end()),diff;std::set_symmetric_difference(sa.begin(),sa.end(),sb.begin(),sb.end(),std::inserter(diff,diff.begin()));
-    if(diff.size()==2){auto it=diff.begin();std::string x=*it++;std::string y=*it;auto r=pr.find(mt_evidence::canonical_pair_key(x,y));if(r!=pr.end()&&(r->second.distinguishing<=0||r->second.status.find("UNRESOL")!=std::string::npos||r->second.status.find("IDENTICAL")!=std::string::npos))return true;}
-    auto paircheck=[&](const std::vector<std::string>&c){if(c.size()!=2||c[0]==c[1])return false;auto r=pr.find(mt_evidence::canonical_pair_key(c[0],c[1]));return r!=pr.end()&&(r->second.distinguishing<=0||r->second.status.find("UNRESOL")!=std::string::npos||r->second.status.find("IDENTICAL")!=std::string::npos);};return paircheck(ca)||paircheck(cb);
+const char* SCORE_SCHEMA = "mt_identity_scores_v4_pairwise_uncertainty";
+const char* UNCERTAINTY_POLICY = "homoplasmic_reference_v1;prior_alt=0.01:0.99;reference_error=0.005:0.05;linked_haplotype_bounds";
+const double NA_VALUE = std::numeric_limits<double>::quiet_NaN();
+
+std::string json_string(const std::string& value){
+    std::ostringstream out;out<<'"';
+    for(unsigned char c:value){
+        if(c=='"'||c=='\\')out<<'\\'<<c;
+        else if(c<0x20)out<<"\\u"<<std::hex<<std::setw(4)<<std::setfill('0')<<int(c)<<std::dec;
+        else out<<c;
+    }
+    out<<'"';return out.str();
 }
+std::string json_number(double value){return std::isfinite(value)?fmt(value):"null";}
+
+struct PairEvidence {
+    std::string other, tier="UNRESOLVED", reason="NO_SHARED_EVIDENCE", metadata_status;
+    int metadata_distinguishing_sites=-1;
+    bool eligible=false;
+    double delta=NA_VALUE, nominal_delta=NA_VALUE, lower_delta=NA_VALUE, upper_delta=NA_VALUE;
+    double min_log_bf=0;
+    int shared_sites=0, distinguishing_sites=0, model_sites=0;
+    int uncertain_sites=0, missing_sites=0, excluded_sites=0;
+    uint64_t shared_molecules=0, model_molecules=0;
+};
+
+mt_evidence::ReferenceEvidence reference_at(const mt_evidence::Site& site,int donor){
+    if(donor>=0&&donor<static_cast<int>(site.reference.size()))return site.reference[donor];
+    // Compatibility for callers constructing a Panel directly from hard states.
+    mt_evidence::ReferenceEvidence value;
+    if(donor>=0&&donor<static_cast<int>(site.state.size())&&site.state[donor]>=0){
+        value.status=mt_evidence::ReferenceStatus::HARD_CALL;
+        value.alt_probability=value.alt_probability_low=value.alt_probability_high=site.state[donor];
+    }
+    return value;
+}
+bool excluded_reference(const mt_evidence::ReferenceEvidence& r){
+    return r.status==mt_evidence::ReferenceStatus::HETEROPLASMY||
+           r.status==mt_evidence::ReferenceStatus::GENOTYPE_CONFLICT;
+}
+
+double log_mixture(double ref_log,double alt_log,double p_alt){
+    if(p_alt<=0)return ref_log;
+    if(p_alt>=1)return alt_log;
+    const double x=std::log1p(-p_alt)+ref_log,y=std::log(p_alt)+alt_log;
+    const double m=std::max(x,y);
+    return m+std::log(std::exp(x-m)+std::exp(y-m));
+}
+
+struct HaplotypeBounds {
+    double nominal=0, log_upper=0;
+    long double deficit=0;
+    void add(double ref_log,double alt_log,const mt_evidence::ReferenceEvidence& r){
+        // ref_log/alt_log are normalized by the SAME per-site maximum for
+        // both donors. Their conditional likelihoods therefore lie in [0,1].
+        const double a=log_mixture(ref_log,alt_log,r.alt_probability_low);
+        const double b=log_mixture(ref_log,alt_log,r.alt_probability_high);
+        const double lo=std::min(0.0,std::min(a,b));
+        const double hi=std::min(0.0,std::max(a,b));
+        deficit+=-std::expm1(static_cast<long double>(lo));
+        log_upper=std::min(log_upper,hi);
+        nominal+=log_mixture(ref_log,alt_log,r.alt_probability);
+    }
+    double log_lower()const{
+        // For X_s in [0,1], product X_s >= 1-sum(1-X_s), and product X_s <= X_t.
+        // Taking expectations bounds arbitrary dependence between donor MT
+        // states. The conditional site observation model is still assumed.
+        if(deficit>=1)return -std::numeric_limits<double>::infinity();
+        return static_cast<double>(std::log1p(-std::max(0.0L,deficit)));
+    }
+};
+
+PairEvidence compare_donors(const mt_evidence::Panel& panel,
+        const std::unordered_map<int,mt_evidence::AlleleCount>& counts,
+        const std::string& a,const std::string& b,const Options& o,
+        const std::unordered_map<std::string,PairResolution>& pairwise){
+    PairEvidence out;out.other=b;
+    const auto metadata=pairwise.find(mt_evidence::canonical_pair_key(a,b));
+    if(metadata!=pairwise.end()){
+        out.metadata_status=metadata->second.status;
+        out.metadata_distinguishing_sites=metadata->second.distinguishing;
+        // Retain explicit non-selector UNRESOLVED/IDENTICAL constraints. The
+        // selector's coverage summaries below are not such constraints.
+        if(out.metadata_status.find("UNRESOL")!=std::string::npos||
+           out.metadata_status.find("IDENTICAL")!=std::string::npos){
+            out.reason="HAPLOTYPE_METADATA_EXPLICIT_UNRESOLVED";return out;
+        }
+    }
+    // The selector's NO_JOINT_CALLABLE_SITES and COLLAPSED_SHARED_HAPLOTYPE
+    // describe its hard-call overlap. They are not independent proof of equal
+    // haplotypes and must not veto low-depth reference evidence. Preserve them
+    // as provenance; determine resolution from the actual pair evidence below.
+    auto ia=panel.sample_index.find(a),ib=panel.sample_index.find(b);
+    if(ia==panel.sample_index.end()||ib==panel.sample_index.end()){
+        out.reason="DONOR_ABSENT_FROM_PANEL";return out;
+    }
+    std::unordered_map<int,mt_evidence::AlleleCount> shared;
+    for(const auto& kv:counts){
+        if(kv.first<0||kv.first>=static_cast<int>(panel.sites.size())||kv.second.total()==0)continue;
+        const auto& s=panel.sites[kv.first];
+        if(ia->second>=static_cast<int>(s.state.size())||ib->second>=static_cast<int>(s.state.size()))continue;
+        const int sa=s.state[ia->second],sb=s.state[ib->second];
+        if(sa<0||sb<0)continue;
+        shared.insert(kv);++out.shared_sites;out.shared_molecules+=kv.second.total();
+        if(sa!=sb)++out.distinguishing_sites;
+    }
+    if(out.shared_sites>=o.min_sites&&out.shared_molecules>=static_cast<uint64_t>(o.min_molecules)&&out.distinguishing_sites>0){
+        // Pair-specific mask: another candidate's missing calls cannot remove
+        // these observations. Preserve summation order on a complete panel.
+        const auto& data=shared.size()==counts.size()?counts:shared;
+        const auto sa=mt_evidence::score_genotype(panel,data,a,o.error_rate);
+        const auto sb=mt_evidence::score_genotype(panel,data,b,o.error_rate);
+        out.tier="DIRECT";out.reason="PAIRWISE_SHARED_CALLS";out.eligible=true;
+        out.delta=out.nominal_delta=out.lower_delta=out.upper_delta=sa.log_likelihood-sb.log_likelihood;
+        return out;
+    }
+    HaplotypeBounds bounds_a,bounds_b;
+    std::vector<int> positions;
+    for(const auto& kv:counts)if(kv.first>=0&&kv.first<static_cast<int>(panel.sites.size())&&kv.second.total()>0)positions.push_back(kv.first);
+    std::sort(positions.begin(),positions.end());
+    for(int si:positions){
+        const auto& kv=counts.at(si);const auto& s=panel.sites[si];
+        const auto ra=reference_at(s,ia->second),rb=reference_at(s,ib->second);
+        // Quality/model conflicts are excluded for BOTH hypotheses. No-reference
+        // sites enter with [0,1] uncertainty; two wholly unknown states add no
+        // donor information and can be omitted symmetrically.
+        if(excluded_reference(ra)||excluded_reference(rb)){++out.excluded_sites;continue;}
+        const bool ma=ra.status==mt_evidence::ReferenceStatus::NO_REFERENCE;
+        const bool mb=rb.status==mt_evidence::ReferenceStatus::NO_REFERENCE;
+        if(ma&&mb){++out.missing_sites;continue;}
+        if(ma||mb)++out.missing_sites;
+        if(ra.status==mt_evidence::ReferenceStatus::LOW_DEPTH||rb.status==mt_evidence::ReferenceStatus::LOW_DEPTH)++out.uncertain_sites;
+        const double lr=mt_evidence::binomial_log_pmf(kv.alt,kv.ref,o.error_rate);
+        const double la=mt_evidence::binomial_log_pmf(kv.alt,kv.ref,1-o.error_rate);
+        const double normalizer=std::max(lr,la);
+        bounds_a.add(lr-normalizer,la-normalizer,ra);
+        bounds_b.add(lr-normalizer,la-normalizer,rb);
+        ++out.model_sites;out.model_molecules+=kv.total();
+    }
+    out.min_log_bf=o.fallback_min_log_bf;
+    if(out.model_sites==0){out.reason="NO_REFERENCE_INFORMED_OBSERVATIONS";return out;}
+    out.tier="REFERENCE_UNCERTAINTY";
+    out.nominal_delta=bounds_a.nominal-bounds_b.nominal;
+    out.lower_delta=bounds_a.log_lower()-bounds_b.log_upper;
+    out.upper_delta=bounds_a.log_upper-bounds_b.log_lower();
+    if(out.model_sites<o.min_sites||out.model_molecules<static_cast<uint64_t>(o.min_molecules)){
+        out.reason="INSUFFICIENT_MODEL_EVIDENCE";return out;
+    }
+    if(std::isfinite(out.lower_delta)&&out.lower_delta>0){out.delta=out.lower_delta;out.eligible=true;}
+    else if(std::isfinite(out.upper_delta)&&out.upper_delta<0){out.delta=out.upper_delta;out.eligible=true;}
+    else{out.delta=0;out.reason="UNCERTAINTY_BOUNDS_INCLUDE_NO_SUPPORT";return out;}
+    out.reason="REFERENCE_UNCERTAINTY_ROBUST_BOUND";
+    return out;
+}
+
+PairEvidence reverse_pair(const PairEvidence& p,const std::string& other){
+    PairEvidence out=p;out.other=other;out.delta=-p.delta;out.nominal_delta=-p.nominal_delta;
+    out.lower_delta=-p.upper_delta;out.upper_delta=-p.lower_delta;return out;
+}
+std::string pair_json(const PairEvidence& p){
+    std::ostringstream out;out<<"{\"other\":"<<json_string(p.other)
+        <<",\"tier\":"<<json_string(p.tier)<<",\"eligible\":"<<(p.eligible?"true":"false")
+        <<",\"delta\":"<<json_number(p.delta)<<",\"nominal_delta\":"<<json_number(p.nominal_delta)
+        <<",\"lower_delta\":"<<json_number(p.lower_delta)<<",\"upper_delta\":"<<json_number(p.upper_delta)
+        <<",\"shared_sites\":"<<p.shared_sites<<",\"distinguishing_sites\":"<<p.distinguishing_sites
+        <<",\"shared_molecules\":"<<p.shared_molecules<<",\"model_sites\":"<<p.model_sites
+        <<",\"model_molecules\":"<<p.model_molecules<<",\"uncertain_sites\":"<<p.uncertain_sites
+        <<",\"missing_sites\":"<<p.missing_sites<<",\"excluded_sites\":"<<p.excluded_sites
+        <<",\"metadata_status\":"<<json_string(p.metadata_status)
+        <<",\"metadata_distinguishing_sites\":"<<p.metadata_distinguishing_sites
+        <<",\"reason\":"<<json_string(p.reason)<<",\"min_log_bf\":"<<json_number(p.min_log_bf)<<"}";
+    return out.str();
+}
+
+const char* SCORE_HEADER="library\tbarcode\thypothesis_id\tstate_notation\tdonor_genotype\tmt_log_likelihood\tmt_delta_hypothesis_vs_current\tmt_delta_vs_best_other_singlet\tmt_rank_within_singlet_candidates\tmt_sites_used\tmt_molecules_used\tmt_best_identity\tmt_second_identity\tmt_haplotype_resolution\tmt_fit_status\tschema_version\tmt_evidence_tier\tmt_unresolved_competitors\tmt_uncertainty_policy\tmt_pairwise_evidence\n";
+
+void write_scores(const std::string& path,const std::vector<Candidate>& candidates,
+        const mt_evidence::Panel& panel,const mt_evidence::CellCounts& counts,
+        const Options& o,const std::unordered_map<std::string,PairResolution>& pairwise){
+    gzFile out=gzopen(path.c_str(),"wb");if(!out)throw std::runtime_error("Could not write "+path);
+    gzputs(out,SCORE_HEADER);
+    std::map<std::string,std::vector<size_t>> cells;
+    for(size_t i=0;i<candidates.size();++i)cells[candidates[i].barcode].push_back(i);
+    for(const auto& cell:cells){
+        std::set<std::string> donor_set;for(size_t i:cell.second)donor_set.insert(candidates[i].donor);
+        std::vector<std::string> donors(donor_set.begin(),donor_set.end());
+        std::map<std::string,std::map<std::string,PairEvidence>> comparisons;
+        const auto hit=counts.find(cell.first);static const std::unordered_map<int,mt_evidence::AlleleCount> empty;
+        const auto& data=hit==counts.end()?empty:hit->second;
+        for(size_t i=0;i<donors.size();++i)for(size_t j=i+1;j<donors.size();++j){
+            auto p=compare_donors(panel,data,donors[i],donors[j],o,pairwise);
+            comparisons[donors[i]][donors[j]]=p;
+            comparisons[donors[j]][donors[i]]=reverse_pair(p,donors[i]);
+        }
+        std::string best;
+        for(const auto& donor:donors){
+            bool wins=donors.size()>1;
+            for(const auto& p:comparisons[donor])if(!p.second.eligible||!(p.second.delta>0))wins=false;
+            if(wins){best=donor;break;}
+        }
+        for(size_t i:cell.second){
+            const auto& c=candidates[i];const auto& pairs=comparisons[c.donor];
+            std::string json="[",unresolved,limiting,tier;bool all=pairs.size()>0;
+            double minimum=std::numeric_limits<double>::infinity(),current=NA_VALUE;
+            int nsites=std::numeric_limits<int>::max();uint64_t nmol=std::numeric_limits<uint64_t>::max();
+            for(const auto& entry:pairs){
+                const auto& p=entry.second;if(json.size()>1)json+=",";json+=pair_json(p);
+                if(!p.eligible){all=false;if(!unresolved.empty())unresolved+=';';unresolved+=p.other;}
+                else{
+                    if(p.delta<minimum){minimum=p.delta;limiting=p.other;}
+                    const bool direct=p.tier=="DIRECT";
+                    nsites=std::min(nsites,direct?p.shared_sites:p.model_sites);
+                    nmol=std::min(nmol,direct?p.shared_molecules:p.model_molecules);
+                    if(tier.empty())tier=p.tier;else if(tier!=p.tier)tier="MIXED";
+                }
+                if(p.other==c.current&&p.eligible)current=p.delta;
+            }
+            json+="]";
+            if(c.donor==c.current&&all)current=0;
+            if(!all)minimum=NA_VALUE;
+            if(nsites==std::numeric_limits<int>::max()){nsites=0;nmol=0;}
+            if(tier.empty())tier="UNRESOLVED";
+            const bool available=panel.sample_index.count(c.donor)&&!data.empty();
+            const std::string status=!available?"MT_UNAVAILABLE":(pairs.empty()?"MT_NO_SINGLET_COMPARATOR":(all?"PASS":"MT_INSUFFICIENT"));
+            const std::string resolution=all?"MT_HAPLOTYPE_RESOLVED":"MT_HAPLOTYPE_UNRESOLVED";
+            std::ostringstream line;
+            line<<c.library<<'\t'<<c.barcode<<'\t'<<c.hypothesis_id<<'\t'<<c.state_notation<<'\t'<<c.donor
+                <<"\tNA\t"<<fmt(current)<<'\t'<<fmt(minimum)<<'\t'<<(best==c.donor?1:0)<<'\t'<<nsites<<'\t'<<nmol
+                <<'\t'<<best<<'\t'<<(best==c.donor?limiting:std::string())<<'\t'<<resolution<<'\t'<<status
+                <<'\t'<<SCORE_SCHEMA<<'\t'<<tier<<'\t'<<unresolved<<'\t'<<UNCERTAINTY_POLICY<<'\t'<<json<<'\n';
+            if(gzputs(out,line.str().c_str())<0){gzclose(out);throw std::runtime_error("Could not write "+path);}
+        }
+    }
+    if(gzclose(out)!=Z_OK)throw std::runtime_error("Could not close "+path);
+}
+
 }
 
 int main(int argc,char**argv){
@@ -143,10 +376,10 @@ int main(int argc,char**argv){
         Options o=parse(argc,argv);std::unordered_set<std::string> target_barcodes;auto candidates=load_candidates(o.candidate_manifest,o.library_id,target_barcodes);
         if(candidates.empty()){
             std::string score_path=o.output_prefix+".mt_identity_scores.tsv.gz";gzFile out=gzopen(score_path.c_str(),"wb");if(!out)throw std::runtime_error("Could not write "+score_path);
-            gzprintf(out,"library\tbarcode\thypothesis_id\tstate_notation\tdonor_genotype\tmt_log_likelihood\tmt_delta_hypothesis_vs_current\tmt_delta_vs_best_other_singlet\tmt_rank_within_singlet_candidates\tmt_sites_used\tmt_molecules_used\tmt_best_identity\tmt_second_identity\tmt_haplotype_resolution\tmt_fit_status\tschema_version\n");gzclose(out);
+            gzputs(out,SCORE_HEADER);gzclose(out);
             std::string fusion_path=o.output_prefix+".mt_fusion_scores.tsv.gz";gzFile fo=gzopen(fusion_path.c_str(),"wb");if(!fo)throw std::runtime_error("Could not write "+fusion_path);gzprintf(fo,"library\tbarcode\thypothesis_id\tparent1\tparent2\tparent2_fraction\tinformative_sites\tinformative_molecules\tfit_status\tschema_version\n");gzclose(fo);
             std::string cache=o.output_prefix+".mt_candidate_counts.tsv.gz";gzFile co=gzopen(cache.c_str(),"wb");if(!co)throw std::runtime_error("Could not write "+cache);gzprintf(co,"library\tbarcode\tchrom\tpos\tref\talt\tref_molecules\talt_molecules\n");gzclose(co);
-            std::ofstream qc(o.output_prefix+".mt_qc.tsv");qc<<"metric\tvalue\n"<<"library_id\t"<<o.library_id<<"\n"<<"candidate_cells\t0\n"<<"panel_sites\t0\n"<<"reads_seen\t0\n"<<"reads_accepted\t0\n"<<"molecules\t0\n"<<"conflicting_molecules\t0\n"<<"ambient_rna_used\tno\n";
+            std::ofstream qc(o.output_prefix+".mt_qc.tsv");qc<<"metric\tvalue\n"<<"library_id\t"<<o.library_id<<"\n"<<"candidate_cells\t0\n"<<"panel_sites\t0\n"<<"reads_seen\t0\n"<<"reads_accepted\t0\n"<<"molecules\t0\n"<<"conflicting_molecules\t0\n"<<"ambient_rna_used\tno\n"<<"score_schema\t"<<SCORE_SCHEMA<<"\n"<<"uncertainty_policy\t"<<UNCERTAINTY_POLICY<<"\n"<<"fallback_min_log_bf\t"<<o.fallback_min_log_bf<<"\n";
             return 0;
         }
         auto allowed=manifest_positions(o.site_manifest,o.library_id);
@@ -159,37 +392,12 @@ int main(int argc,char**argv){
         const std::unordered_set<int64_t>* allowed_positions=donor_only_mode?nullptr:&allowed;
         auto panel=mt_evidence::load_panel(o.vcf,o.mito_chrom,o.min_depth,o.homoplasmy_af,allowed_positions);
         mt_evidence::CountStats stats;auto counts=mt_evidence::count_bam_once(o.bam,panel,target_barcodes,o.barcode_tag,o.umi_tag,o.min_mapq,o.min_baseq,o.threads,stats);
-        std::vector<mt_evidence::Score> scores(candidates.size());std::unordered_map<std::string,mt_evidence::Score> current_scores;std::unordered_map<std::string,std::vector<size_t>> by_bc;
-        for(size_t i=0;i<candidates.size();++i){auto hit=counts.find(candidates[i].barcode);static const std::unordered_map<int,mt_evidence::AlleleCount> empty;const auto&cc=hit==counts.end()?empty:hit->second;scores[i]=mt_evidence::score_genotype(panel,cc,candidates[i].donor,o.error_rate);by_bc[candidates[i].barcode].push_back(i);auto curc=mt_evidence::split_genotype(candidates[i].current);if(curc.size()==1&&candidates[i].donor==candidates[i].current)current_scores[candidates[i].barcode]=scores[i];}
-        std::vector<int> ranks(candidates.size(),0);std::vector<double> delta_other(candidates.size(),std::numeric_limits<double>::quiet_NaN());std::vector<std::string> competitor(candidates.size());std::unordered_map<std::string,std::pair<std::string,std::string>> best2;
-        for(auto&kv:by_bc){
-            auto ids=kv.second;
-            std::sort(ids.begin(),ids.end(),[&](size_t a,size_t b){return scores[a].log_likelihood>scores[b].log_likelihood;});
-            int rank=0;std::vector<size_t> usable;
-            for(size_t i:ids)if(scores[i].scoreable&&scores[i].molecules>=(uint64_t)o.min_molecules&&scores[i].sites>=o.min_sites){ranks[i]=++rank;usable.push_back(i);}
-            if(!usable.empty())best2[kv.first].first=candidates[usable[0]].donor;
-            if(usable.size()>1)best2[kv.first].second=candidates[usable[1]].donor;
-            for(size_t i:usable){
-                size_t other=(size_t)-1;
-                for(size_t j:usable){if(j!=i){other=j;break;}}
-                if(other!=(size_t)-1){delta_other[i]=scores[i].log_likelihood-scores[other].log_likelihood;competitor[i]=candidates[other].donor;}
-            }
-        }
-        std::string score_path=o.output_prefix+".mt_identity_scores.tsv.gz";gzFile out=gzopen(score_path.c_str(),"wb");if(!out)throw std::runtime_error("Could not write "+score_path);gzprintf(out,"library\tbarcode\thypothesis_id\tstate_notation\tdonor_genotype\tmt_log_likelihood\tmt_delta_hypothesis_vs_current\tmt_delta_vs_best_other_singlet\tmt_rank_within_singlet_candidates\tmt_sites_used\tmt_molecules_used\tmt_best_identity\tmt_second_identity\tmt_haplotype_resolution\tmt_fit_status\tschema_version\n");
-        for(size_t i=0;i<candidates.size();++i){
-            auto cur=current_scores.find(candidates[i].barcode);bool enough=scores[i].scoreable&&scores[i].molecules>=(uint64_t)o.min_molecules&&scores[i].sites>=o.min_sites;
-            double delta_current=(enough&&cur!=current_scores.end()&&cur->second.scoreable)?scores[i].log_likelihood-cur->second.log_likelihood:std::numeric_limits<double>::quiet_NaN();
-            bool has_comp=!competitor[i].empty();bool unr=has_comp&&unresolved_transition(candidates[i].donor,competitor[i],pairwise);
-            std::string status=!scores[i].scoreable?"MT_UNAVAILABLE":(!enough?"MT_INSUFFICIENT":(!has_comp?"MT_NO_SINGLET_COMPARATOR":"PASS"));
-            std::string res=!has_comp?"MT_HAPLOTYPE_UNRESOLVED":(unr?"MT_HAPLOTYPE_UNRESOLVED":"MT_HAPLOTYPE_RESOLVED");auto b=best2[candidates[i].barcode];
-            gzprintf(out,"%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%llu\t%s\t%s\t%s\t%s\tmt_identity_scores_v3_donor_probe\n",candidates[i].library.c_str(),candidates[i].barcode.c_str(),candidates[i].hypothesis_id.c_str(),candidates[i].state_notation.c_str(),candidates[i].donor.c_str(),fmt(enough?scores[i].log_likelihood:std::numeric_limits<double>::quiet_NaN()).c_str(),fmt(unr?std::numeric_limits<double>::quiet_NaN():delta_current).c_str(),fmt((unr||!has_comp)?std::numeric_limits<double>::quiet_NaN():delta_other[i]).c_str(),ranks[i],scores[i].sites,(unsigned long long)scores[i].molecules,b.first.c_str(),b.second.c_str(),res.c_str(),status.c_str());
-        }
-        gzclose(out);
+        write_scores(o.output_prefix+".mt_identity_scores.tsv.gz",candidates,panel,counts,o,pairwise);
         // Fusion mitochondrial composition is deliberately outside identity reconciliation.
         // The separate mt_fusion_ratio executable owns that analysis after nuclear identity is fixed.
         std::string fusion_path=o.output_prefix+".mt_fusion_scores.tsv.gz";gzFile fo=gzopen(fusion_path.c_str(),"wb");if(!fo)throw std::runtime_error("Could not write "+fusion_path);gzprintf(fo,"library\tbarcode\thypothesis_id\tparent1\tparent2\tparent2_fraction\tinformative_sites\tinformative_molecules\tfit_status\tschema_version\n");gzclose(fo);
         std::string cache=o.output_prefix+".mt_candidate_counts.tsv.gz";gzFile co=gzopen(cache.c_str(),"wb");gzprintf(co,"library\tbarcode\tchrom\tpos\tref\talt\tref_molecules\talt_molecules\n");for(const auto&cell:counts)for(const auto&kv:cell.second){const auto&s=panel.sites[kv.first];gzprintf(co,"%s\t%s\t%s\t%lld\t%c\t%c\t%llu\t%llu\n",o.library_id.c_str(),cell.first.c_str(),panel.chrom.c_str(),(long long)(s.pos+1),s.ref,s.alt,(unsigned long long)kv.second.ref,(unsigned long long)kv.second.alt);}gzclose(co);
-        std::ofstream qc(o.output_prefix+".mt_qc.tsv");qc<<"metric\tvalue\n"<<"library_id\t"<<o.library_id<<"\n"<<"candidate_cells\t"<<target_barcodes.size()<<"\n"<<"site_selection_mode\t"<<(donor_only_mode?"DONOR_ONLY_RETAINED_PANEL":"FUSION_SITE_MANIFEST")<<"\n"<<"fusion_manifest_positions\t"<<allowed.size()<<"\n"<<"pairwise_donor_comparisons\t"<<pairwise.size()<<"\n"<<"panel_sites\t"<<panel.sites.size()<<"\n"<<"reads_seen\t"<<stats.reads_seen<<"\n"<<"reads_accepted\t"<<stats.reads_accepted<<"\n"<<"molecules\t"<<stats.molecules<<"\n"<<"conflicting_molecules\t"<<stats.conflicting_molecules<<"\n"<<"ambient_rna_used\tno\n";
+        std::ofstream qc(o.output_prefix+".mt_qc.tsv");qc<<"metric\tvalue\n"<<"library_id\t"<<o.library_id<<"\n"<<"candidate_cells\t"<<target_barcodes.size()<<"\n"<<"site_selection_mode\t"<<(donor_only_mode?"DONOR_ONLY_RETAINED_PANEL":"FUSION_SITE_MANIFEST")<<"\n"<<"fusion_manifest_positions\t"<<allowed.size()<<"\n"<<"pairwise_donor_comparisons\t"<<pairwise.size()<<"\n"<<"panel_sites\t"<<panel.sites.size()<<"\n"<<"reads_seen\t"<<stats.reads_seen<<"\n"<<"reads_accepted\t"<<stats.reads_accepted<<"\n"<<"molecules\t"<<stats.molecules<<"\n"<<"conflicting_molecules\t"<<stats.conflicting_molecules<<"\n"<<"ambient_rna_used\tno\n"<<"score_schema\t"<<SCORE_SCHEMA<<"\n"<<"uncertainty_policy\t"<<UNCERTAINTY_POLICY<<"\n"<<"fallback_min_log_bf\t"<<o.fallback_min_log_bf<<"\n";
         return 0;
     }catch(const std::exception&e){fprintf(stderr,"ERROR: %s\n",e.what());return 1;}
 }

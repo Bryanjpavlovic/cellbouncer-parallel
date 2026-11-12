@@ -9,12 +9,36 @@
 
 namespace mt_evidence {
 
+enum ReferenceStatus {
+    HARD_CALL,
+    LOW_DEPTH,
+    NO_REFERENCE,
+    HETEROPLASMY,
+    GENOTYPE_CONFLICT
+};
+
+struct ReferenceEvidence {
+    uint64_t ref = 0;
+    uint64_t alt = 0;
+    double alt_probability = 0.5;
+    double alt_probability_low = 0.0;
+    double alt_probability_high = 1.0;
+    ReferenceStatus status = NO_REFERENCE;
+};
+
+// Preserve hard calls, while retaining low-depth independent reference
+// evidence for MT identity comparisons. Probability limits are a declared
+// prior/error sensitivity envelope, not empirical confidence intervals.
+ReferenceEvidence reference_evidence(int ref, int alt, int genotype_state,
+                                    int min_depth, double homoplasmy_af);
+
 struct Site {
     int rid = -1;
     int64_t pos = -1; // 0-based
     char ref = 'N';
     char alt = 'N';
     std::vector<int8_t> state; // -1 unavailable, 0 ref-homoplasmic, 1 alt-homoplasmic
+    std::vector<ReferenceEvidence> reference; // parallel independent donor evidence
 };
 
 struct Panel {
