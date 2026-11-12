@@ -1,3 +1,4 @@
+#include <limits>
 // =============================================================================
 // io.cpp
 // Unified CellBouncer text/binary I/O implementation.
@@ -758,7 +759,9 @@ void dump_contam_rates(FILE* outf,
        cr != contam_rate.end(); ++cr){
         string bc_str = bc2str(cr->first);
         mod_bc_libname(bc_str, libname, cellranger, seurat, underscore);
-        fprintf(outf, "%s\t%f\t%f\n", bc_str.c_str(), cr->second, contam_rate_se[cr->first]);
+        const auto uncertainty = contam_rate_se.find(cr->first);
+        const double se = uncertainty == contam_rate_se.end() ? std::numeric_limits<double>::quiet_NaN() : uncertainty->second;
+        fprintf(outf, "%s\t%.17g\t%.17g\n", bc_str.c_str(), cr->second, se);
     }
 }
 

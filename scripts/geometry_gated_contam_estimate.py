@@ -565,7 +565,12 @@ def _diagnostic_fit_failure_reason(row: Mapping[str, str]) -> str:
     compile_status = str(row.get("compile_status", "")).strip()
     fallback_status = str(row.get("diagnostic_fallback_status", "")).strip()
 
-    if prior_reason != "fit_failed":
+    # Frozen-hyperparameter evaluation records its prior provenance as
+    # "frozen_training_hyperparameters" even when the per-cell fit fails.
+    # Preserve the native explicit failure marker in that path; a missing
+    # estimate alone is insufficient and still needs a recognized status below.
+    uncertainty_status = str(row.get("uncertainty_status", "")).strip()
+    if prior_reason != "fit_failed" and uncertainty_status != "fit_failed":
         return ""
     if not _diagnostic_value_is_unavailable(row.get("contam_mle", "")):
         return ""

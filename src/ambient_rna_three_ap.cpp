@@ -1475,10 +1475,11 @@ static bool numerical_three_hessian(double r, double c,
     const vector<double>& p_A, const vector<double>& p_B,
     const vector<double>& p_c, const vector<double>& obs_weights,
     bool apply_prior, double prior_mean, double prior_var,
-    double& se_r, double& se_c, double& corr){
+    double& se_r, double& se_c, double& corr, string& status){
 
     const double h = 1e-4;
     if (r <= 2*h || r >= 1.0-2*h || c <= 2*h || c >= 1.0-2*h){
+        status="boundary_profile_required";
         return false;
     }
     auto f = [&](double rr, double cc){
@@ -1494,12 +1495,15 @@ static bool numerical_three_hessian(double r, double c,
     const double i12 = -frc;
     const double det = i11*i22 - i12*i12;
     if (!std::isfinite(det) || det <= 1e-12 || i11 <= 0.0 || i22 <= 0.0){
+        status=!std::isfinite(det)?"nonfinite_curvature":
+            (fabs(det)<=1e-12?"flat_information":"nonpositive_information");
         return false;
     }
     const double v_r = i22/det;
     const double v_c = i11/det;
     const double cov = -i12/det;
     if (v_r <= 0.0 || v_c <= 0.0){
+        status="nonpositive_information";
         return false;
     }
     se_r = sqrt(v_r);
@@ -1507,7 +1511,9 @@ static bool numerical_three_hessian(double r, double c,
     corr = cov / sqrt(v_r*v_c);
     if (corr < -1.0) corr = -1.0;
     if (corr > 1.0) corr = 1.0;
-    return std::isfinite(se_r) && std::isfinite(se_c) && std::isfinite(corr);
+    const bool ok=std::isfinite(se_r) && std::isfinite(se_c) && std::isfinite(corr);
+    status=ok?"natural_scale_joint_curvature":"nonfinite_uncertainty";
+    return ok;
 }
 
 // ===== contamFinder functions =====
@@ -1792,6 +1798,149 @@ void contamFinder3::set_init_contam_prof(map<int, double>& cp){
 /**
  * Functions to set parameter values
  */
+
+// A deliberately explicit, versioned contract: an EVAL run may vary its cells
+// and supplied ambient profile, but may not silently change the TRAIN model.
+string contamFinder3::fitted_hyperparameter_configuration() const{
+    ostringstream out;
+    out << setprecision(17) << "native_three_ap_v1"
+        << ";prior=" << contam_prior_mode << ";min=" << contam_prior_min_cells
+        << ";ci=" << contam_prior_max_ci_width
+        << ";weight=" << contam_prior_min_informative_weight
+        << ";weighted=" << weighted << ";er=" << e_r << ";ea=" << e_a
+        << ";rf=" << r_feedback_enabled << ";adaptive=" << adaptive_prior_enabled
+        << ";ck=" << candidate_keyed_rows << ";split=" << candidate_keyed_split
+        << ";sx=" << source_exclusion_strength
+        << ";tetraploid=" << tetraploid_aware << ";gap=" << min_signal_gap
+        << ";thorough=" << thorough_multistart << ";multistart=" << adaptive_multistart
+        << ";start=" << heterotypic_start_mode << ";topk=" << heterotypic_start_top_k
+        << ";intervals=" << adaptive_profile_intervals << ";fixedr=" << fix_r_enabled
+        << ";fi=" << use_fi_weight << ";samples=" << n_samples << ";active=";
+    for (int id : idx2samp) out << id << ',';
+    return out.str();
+}
+
+void contamFinder3::export_fitted_hyperparameters(const string& path,
+    const vector<string>& samples) const{
+    if (!final_loglik_valid || !std::isfinite(final_loglik) || bulk_mode || species_mode ||
+            contam_rate.empty() || samples.size()!=(size_t)n_samples ||
+            !std::isfinite(c_init) || c_init<0.0 || c_init>1.0 ||
+            !std::isfinite(dispersion_phi) || dispersion_phi<1.0){
+        throw runtime_error("Cannot export incomplete/bulk/species native hyperparameters");
+    }
+    const string temporary = path + ".tmp";
+    ofstream out(temporary.c_str());
+    if (!out) throw runtime_error("Cannot write native hyperparameters: " + temporary);
+    out << setprecision(17);
+    out << "native_fitted_hyperparameters\t1\nconfiguration\t"
+        << fitted_hyperparameter_configuration() << '\n';
+    out << "sample_count\t" << samples.size() << '\n';
+    for (size_t i=0; i<samples.size(); ++i){
+        if (samples[i].find_first_of("\t\r\n") != string::npos)
+            throw runtime_error("Sample label contains invalid TSV separator");
+        out << "sample\t" << i << '\t' << samples[i] << '\n';
+    }
+    out << "error_ref\t" << e_r << "\nerror_alt\t" << e_a
+        << "\nc_init\t" << c_init << "\nglobal_prior_mean\t" << contam_cell_prior
+        << "\nglobal_prior_var\t" << contam_cell_prior_var
+        << "\ndispersion_phi\t" << dispersion_phi
+        << "\ndispersion_pearson_ss\t" << dispersion_pearson_ss
+        << "\ndispersion_pearson_df\t" << dispersion_pearson_df << '\n';
+    out << "user_prior\t" << user_prior_set << '\t' << user_prior_mean << '\t' << user_prior_var << '\n';
+    out << "heterotypic_prior\t" << heterotypic_contam_prior_valid << '\t'
+        << heterotypic_contam_prior.first << '\t' << heterotypic_contam_prior.second << '\n';
+    out << "twocomp_prior\t" << twocomp_contam_prior_valid << '\t'
+        << twocomp_contam_prior.first << '\t' << twocomp_contam_prior.second << '\n';
+    out << "fusion_count\t" << fusion_contam_priors.size() << '\n';
+    for (const auto& prior : fusion_contam_priors)
+        out << "fusion_prior\t" << prior.first << '\t' << prior.second.first << '\t' << prior.second.second << '\n';
+    out << "complete\t1\n";
+    out.close();
+    if (!out || rename(temporary.c_str(), path.c_str()) != 0)
+        throw runtime_error("Cannot publish native hyperparameters: " + path);
+}
+
+void contamFinder3::load_fixed_hyperparameters(const string& path,
+    const vector<string>& samples){
+    if (!fixed_amb_prof || !skip_reassign || bulk_mode || species_mode || inter_species)
+        throw runtime_error("Frozen native hyperparameters require individual fixed ambient and frozen assignments");
+    ifstream in(path.c_str());
+    if (!in) throw runtime_error("Cannot read native hyperparameters: " + path);
+    auto record = [&](const string& key, size_t count){
+        string line;
+        if (!getline(in,line)) throw runtime_error("Truncated native hyperparameter file at " + key);
+        vector<string> fields;
+        string field;
+        istringstream row(line);
+        while (getline(row,field,'\t')) fields.push_back(field);
+        if (fields.size()!=count || fields[0]!=key)
+            throw runtime_error("Invalid native hyperparameter record " + key);
+        return fields;
+    };
+    auto number = [&](const string& value){
+        size_t consumed=0;
+        double v=stod(value,&consumed);
+        if (consumed!=value.size() || !std::isfinite(v))
+            throw runtime_error("Non-finite/malformed native hyperparameter");
+        return v;
+    };
+    if (record("native_fitted_hyperparameters",2)[1]!="1")
+        throw runtime_error("Unsupported native hyperparameter version");
+    if (record("configuration",2)[1]!=fitted_hyperparameter_configuration())
+        throw runtime_error("Native TRAIN/EVAL fitting configuration differs");
+    if (number(record("sample_count",2)[1])!=samples.size())
+        throw runtime_error("Native TRAIN/EVAL sample count differs");
+    for (size_t i=0; i<samples.size(); ++i){
+        const auto row=record("sample",3);
+        if (number(row[1])!=i || row[2]!=samples[i])
+            throw runtime_error("Native TRAIN/EVAL ordered sample roster differs");
+    }
+    const double train_er=number(record("error_ref",2)[1]);
+    const double train_ea=number(record("error_alt",2)[1]);
+    if (train_er!=e_r || train_ea!=e_a)
+        throw runtime_error("Native TRAIN/EVAL error rates differ");
+    c_init=number(record("c_init",2)[1]);
+    contam_cell_prior=number(record("global_prior_mean",2)[1]);
+    contam_cell_prior_var=number(record("global_prior_var",2)[1]);
+    dispersion_phi=number(record("dispersion_phi",2)[1]);
+    dispersion_pearson_ss=number(record("dispersion_pearson_ss",2)[1]);
+    dispersion_pearson_df=number(record("dispersion_pearson_df",2)[1]);
+    if (c_init<0 || c_init>1 || dispersion_phi<1 || dispersion_pearson_ss<0 || dispersion_pearson_df<0)
+        throw runtime_error("Invalid native TRAIN c initialization or dispersion");
+    auto prior_record = [&](const string& key, bool& valid){
+        const auto row=record(key,4);
+        const double flag=number(row[1]);
+        if (flag!=0 && flag!=1) throw runtime_error("Invalid native prior flag");
+        valid=flag==1;
+        const pair<double,double> p(number(row[2]),number(row[3]));
+        if (valid && (!(p.first>0 && p.first<1) || !(p.second>0 && p.second<p.first*(1-p.first))))
+            throw runtime_error("Invalid native fitted Beta prior moments");
+        return p;
+    };
+    auto up=prior_record("user_prior",user_prior_set);
+    user_prior_mean=up.first; user_prior_var=up.second;
+    heterotypic_contam_prior=prior_record("heterotypic_prior",heterotypic_contam_prior_valid);
+    twocomp_contam_prior=prior_record("twocomp_prior",twocomp_contam_prior_valid);
+    const double nf=number(record("fusion_count",2)[1]);
+    if (nf<0 || nf!=floor(nf) || nf>n_samples*(n_samples+1)/2)
+        throw runtime_error("Invalid fusion prior count");
+    fusion_contam_priors.clear();
+    for (int i=0; i<(int)nf; ++i){
+        const auto row=record("fusion_prior",4);
+        const double id=number(row[1]);
+        const pair<double,double> p(number(row[2]),number(row[3]));
+        if (id!=floor(id) || id<n_samples || id>=n_samples+n_samples*(n_samples-1)/2 ||
+                !(p.first>0 && p.first<1 && p.second>0 && p.second<p.first*(1-p.first)) ||
+                fusion_contam_priors.count((int)id))
+            throw runtime_error("Invalid or duplicate fusion prior");
+        fusion_contam_priors[(int)id]=p;
+    }
+    if (record("complete",2)[1]!="1") throw runtime_error("Incomplete native hyperparameters");
+    string extra;
+    while (getline(in,extra)) if (!extra.empty()) throw runtime_error("Unexpected native hyperparameter trailing record");
+    fitted_hyperparameters_frozen=true;
+    fprintf(stderr,"Native fitted hyperparameters frozen from %s: phi=%.17g; all priors, global c, error rates and source policy fixed from TRAIN\n",path.c_str(),dispersion_phi);
+}
 
 void contamFinder3::set_error_rates(double error_ref, double error_alt){
     this->e_r = error_ref;
@@ -2166,10 +2315,10 @@ void contamFinder3::set_fixed_amb_prof(bool enabled){
 }
 
 void contamFinder3::rebuild_amb_mu_from_contam_prof(){
-    // Extracted from the "Update stored ambient RNA profile" block at the end of
-    // update_amb_prof_mixture. Rebuilds amb_mu from contam_prof and expfracs.
-    for (int x = 0; x < (int)idx2samp.size(); ++x){
-        int i = idx2samp[x];
+    // Genotype references define observation axes independently of which donors
+    // may contribute ambient RNA. Receiver-only references still need allele
+    // expectations; the mixture below remains restricted to contam_prof.
+    for (int i = 0; i < n_samples; ++i){
         for (int nalt = 0; nalt <= 2; ++nalt){
             pair<int, int> key = make_pair(i, nalt);
             if (amb_mu.count(key) == 0){
@@ -2199,8 +2348,7 @@ void contamFinder3::rebuild_amb_mu_from_contam_prof(){
                 }
             }
             amb_mu[key][nullkey] = val;
-            for (int y = x + 1; y < (int)idx2samp.size(); ++y){
-                int j = idx2samp[y];
+            for (int j = i + 1; j < n_samples; ++j){
                 for (int nalt2 = 0; nalt2 <= 2; ++nalt2){
                     pair<int, int> key2 = make_pair(j, nalt2);
                     if (amb_mu[key].count(key2) == 0){
@@ -3887,6 +4035,18 @@ double contamFinder3::est_min_c(){
     else{
         c_est = vsum / (vcount - 1.0);
     }
+
+    // Estimating the initial contamination amount must not refit a supplied
+    // ambient composition. The first fit has no c_init, so it passes through
+    // here even for --fixed_ambient; later outer iterations may not. Changing
+    // the profile here would therefore compare and retain objectives from
+    // different supposedly fixed backgrounds.
+    if (fixed_amb_prof){
+        if (!contam_prof_initialized || contam_prof.empty()){
+            throw runtime_error("Fixed ambient profile must be initialized before estimating contamination");
+        }
+        return c_est;
+    }
     
     contam_prof.clear();
     double minval = 0.01;
@@ -4033,6 +4193,9 @@ void contamFinder3::est_contam_cells_global(){
     
     contam_rate.clear();
     contam_rate_se.clear();
+    selected_raw_c_se.clear();
+    selected_prior_applied.clear();
+    selected_uncertainty_status.clear();
     
     vector<double> n;
     vector<double> k;
@@ -4368,6 +4531,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
     out.prior_applied = apply_prior;
     out.interval_method = "not_applicable";
     out.optimizer_status = "not_run";
+    out.uncertainty_status = "fit_failed";
     out.r_validation_status = "r_profile_not_attempted";
     out.diagnostic_fallback_status = "not_run";
     out.prior_group = prior_group;
@@ -4385,6 +4549,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
     if (!compile_cell_model_data(barcode, obs_idx, n, k, p_e, p_c, p_c_global,
             cell_p_A, cell_p_B, fi_weights, is_heterotypic, model_compile_status)){
         out.optimizer_status = model_compile_status;
+        out.uncertainty_status = model_compile_status;
         return out;
     }
     out.is_heterotypic = is_heterotypic;
@@ -4457,11 +4622,13 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
                 assess_univariate_c_information(n, p_e_fixed, p_c, obs_weights);
             if (!c_info.identifiable){
                 out.optimizer_status = c_info.status;
+                out.uncertainty_status = c_info.status;
                 return out;
             }
 
             try {
                 double c_hat = c_only.solve(0, 1);
+                out.uncertainty_status = c_only.se_status;
                 bool accepted = c_only.root_found;
                 UnivariateCBoundaryAssessment boundary;
                 if (!accepted){
@@ -4486,6 +4653,13 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
                     out.r_profile_support_high = rr;
                     out.r_profile_support_width = 0.0;
                     out.r_validation_status = "fixed_r_supplied_not_estimated";
+                    for(size_t j=0;j<n.size();++j){
+                        const double pp=clamp_unit_interval((1.0-out.c)*p_e_fixed[j]+out.c*p_c[j],1e-6);
+                        const double w=obs_weights.empty()?1.0:obs_weights[j];
+                        out.pearson_ss+=w*pow(k[j]-n[j]*pp,2)/std::max(1e-12,n[j]*pp*(1.0-pp));
+                        out.pearson_df+=w;
+                    }
+                    out.pearson_df=std::max(0.0,out.pearson_df-1.0);
                     out.fit_success = true;
                     out.starts_optimized = 1;
                     out.optimizer_status = c_only.root_found ?
@@ -4496,6 +4670,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
                     out.hit_c_upper = out.c >= 1.0 - 1e-4;
                     out.hit_r_lower = false;
                     out.hit_r_upper = false;
+                    if (!c_only.root_found) out.uncertainty_status="boundary_no_wald";
                     if (c_only.root_found && c_only.se_found && std::isfinite(c_only.se)){
                         out.c_se = c_only.se;
                         out.c_ci_low  = std::max(0.0, out.c - 1.959963984540054*out.c_se);
@@ -4507,6 +4682,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
                 }
             } catch (...) {
                 out.optimizer_status = "fixed_r_brent_failed";
+                out.uncertainty_status = "numerical_fit_failure";
             }
             return out;
         }
@@ -4739,9 +4915,10 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
             double hse_r = nanv;
             double hse_c = nanv;
             double corr = nanv;
+            out.uncertainty_status = "flat_nuisance_information";
             bool hessian_ok = out.has_allele_ratio && numerical_three_hessian(out.r, out.c, n, k,
                 cell_p_A, cell_p_B, p_c, obs_weights, prior_valid,
-                prior_mean, prior_var, hse_r, hse_c, corr);
+                prior_mean, prior_var, hse_r, hse_c, corr, out.uncertainty_status);
             if (hessian_ok){
                 out.r_se = hse_r;
                 out.c_se = hse_c;
@@ -4776,11 +4953,13 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
             assess_univariate_c_information(n, p_e, p_c, obs_weights);
         if (!c_info.identifiable){
             out.optimizer_status = c_info.status;
+            out.uncertainty_status = c_info.status;
             return out;
         }
 
         try {
             out.c = c_cell.solve(0,1);
+            out.uncertainty_status = c_cell.se_status;
             bool accepted = c_cell.root_found;
             UnivariateCBoundaryAssessment boundary;
             if (!accepted){
@@ -4803,6 +4982,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
                     out.interval_method = "brent_curvature";
                 } else if (!c_cell.root_found) {
                     out.interval_method = "supported_boundary_no_curvature_interval";
+                    out.uncertainty_status = "boundary_no_wald";
                 }
                 out.hit_c_lower = out.c <= 1e-4;
                 out.hit_c_upper = out.c >= 1.0-1e-4;
@@ -4827,6 +5007,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
             }
         } catch (...) {
             out.optimizer_status = "brent_failed";
+            out.uncertainty_status = "numerical_fit_failure";
         }
     }
 
@@ -4845,6 +5026,9 @@ void contamFinder3::est_contam_cells(){
 
     contam_rate.clear();
     contam_rate_se.clear();
+    selected_raw_c_se.clear();
+    selected_prior_applied.clear();
+    selected_uncertainty_status.clear();
     contam_rate_ll.clear();
     allele_ratio.clear();
     allele_ratio_se.clear();
@@ -4935,15 +5119,15 @@ void contamFinder3::est_contam_cells(){
             false, -1.0, -1.0, "none");
     }
 
-    if (!user_prior_set && contam_prior_mode != PRIOR_NONE){
+    if (!fitted_hyperparameters_frozen && !user_prior_set && contam_prior_mode != PRIOR_NONE){
         learn_contam_priors(mle_results);
     } else {
         for (vector<CellContamFitResult>::const_iterator it = mle_results.begin();
             it != mle_results.end(); ++it){
             string reason;
             bool ok = prior_training_supported(*it, reason);
-            prior_training_eligible[it->barcode] = ok ? 1 : 0;
-            prior_training_reason_by_cell[it->barcode] = reason;
+            prior_training_eligible[it->barcode] = fitted_hyperparameters_frozen ? 0 : (ok ? 1 : 0);
+            prior_training_reason_by_cell[it->barcode] = fitted_hyperparameters_frozen ? "frozen_training_hyperparameters" : reason;
         }
     }
 
@@ -4986,8 +5170,12 @@ void contamFinder3::est_contam_cells(){
             pearson_df_total += it->pearson_df;
         }
     }
-    dispersion_phi = (pearson_df_total > 0.0) ? pearson_ss_total / pearson_df_total : 1.0;
-    if (!std::isfinite(dispersion_phi) || dispersion_phi < 1.0) dispersion_phi = 1.0;
+    if (!fitted_hyperparameters_frozen){
+        dispersion_pearson_ss = pearson_ss_total;
+        dispersion_pearson_df = pearson_df_total;
+        dispersion_phi = (pearson_df_total > 0.0) ? pearson_ss_total / pearson_df_total : 1.0;
+        if (!std::isfinite(dispersion_phi) || dispersion_phi < 1.0) dispersion_phi = 1.0;
+    }
     const double dispersion_scale = sqrt(dispersion_phi);
 
     vector<double> selected_c;
@@ -5097,6 +5285,9 @@ void contamFinder3::est_contam_cells(){
         informative_weight_by_cell[bc] = mle.informative_weight;
         gradient_norm_by_cell[bc] = mle.gradient_norm;
 
+        selected_raw_c_se[bc] = selected.c_se;
+        selected_prior_applied[bc] = reg_fit_selected[i];
+        selected_uncertainty_status[bc] = selected.uncertainty_status;
         double selected_c_se = selected.c_se;
         if (std::isfinite(selected_c_se)) selected_c_se *= dispersion_scale;
         contam_rate_se[bc] = selected_c_se;
@@ -5182,10 +5373,10 @@ void contamFinder3::est_contam_cells(){
         selected_c.push_back(selected.c);
     }
 
-    if (heterotypic_contam_prior_valid){
+    if (!fitted_hyperparameters_frozen && heterotypic_contam_prior_valid){
         contam_cell_prior = heterotypic_contam_prior.first;
         contam_cell_prior_var = heterotypic_contam_prior.second;
-    } else if (twocomp_contam_prior_valid){
+    } else if (!fitted_hyperparameters_frozen && twocomp_contam_prior_valid){
         contam_cell_prior = twocomp_contam_prior.first;
         contam_cell_prior_var = twocomp_contam_prior.second;
     }
@@ -5982,6 +6173,101 @@ static double bulk_simplex_projected_gradient_norm(
     return result;
 }
 
+// Feasible active-set Newton direction for the concave fixed-c likelihood.
+// The small diagonal damping is a linear-solve safeguard, not a likelihood
+// penalty; acceptance and convergence always use the undamped objective.
+static bool bulk_simplex_newton_direction(
+        const vector<vector<double> >& mixfracs,
+        const vector<double>& weights, const vector<double>& n,
+        const vector<double>& k, const vector<double>& proportions,
+        const vector<double>& gradient, double total_weighted_observations,
+        vector<double>& direction){
+    const int donors = (int)proportions.size();
+    if (donors < 2) return false;
+    const int pivot = (int)(std::max_element(proportions.begin(), proportions.end())
+        - proportions.begin());
+    const int entering = (int)(std::max_element(gradient.begin(), gradient.end())
+        - gradient.begin());
+    vector<int> active;
+    for (int donor = 0; donor < donors; ++donor){
+        if (donor != pivot && (proportions[donor] > 0.0 || donor == entering))
+            active.push_back(donor);
+    }
+    while (!active.empty()){
+        const int dim = (int)active.size();
+        vector<vector<double> > hessian(dim, vector<double>(dim, 0.0));
+        vector<double> rhs(dim, 0.0), delta(dim, 0.0);
+        for (int a = 0; a < dim; ++a)
+            rhs[a] = gradient[active[a]] - gradient[pivot];
+        for (int row = 0; row < (int)mixfracs.size(); ++row){
+            const double weight = weights.empty() ? 1.0 : weights[row];
+            if (!(weight > 0.0) || !(n[row] > 0.0)) continue;
+            double p = 0.0;
+            for (int donor = 0; donor < donors; ++donor)
+                p += proportions[donor] * mixfracs[row][donor];
+            p = std::max(1e-12, std::min(1.0 - 1e-12, p));
+            const double curvature = weight * (k[row] / (p * p) +
+                (n[row] - k[row]) / ((1.0 - p) * (1.0 - p))) /
+                total_weighted_observations;
+            for (int a = 0; a < dim; ++a){
+                const double da = mixfracs[row][active[a]] - mixfracs[row][pivot];
+                for (int b = 0; b <= a; ++b){
+                    hessian[a][b] += curvature * da *
+                        (mixfracs[row][active[b]] - mixfracs[row][pivot]);
+                }
+            }
+        }
+        double diagonal_scale = 1.0;
+        for (int a = 0; a < dim; ++a)
+            diagonal_scale = std::max(diagonal_scale, hessian[a][a]);
+        const double damping = 1e-12 * diagonal_scale;
+        // Cholesky factorization of the reduced negative Hessian.
+        for (int a = 0; a < dim; ++a){
+            hessian[a][a] += damping;
+            for (int b = 0; b <= a; ++b){
+                double value = hessian[a][b];
+                for (int c = 0; c < b; ++c)
+                    value -= hessian[a][c] * hessian[b][c];
+                if (a == b){
+                    if (!(value > 0.0) || !std::isfinite(value)) return false;
+                    hessian[a][b] = std::sqrt(value);
+                } else {
+                    hessian[a][b] = value / hessian[b][b];
+                }
+            }
+        }
+        for (int a = 0; a < dim; ++a){
+            double value = rhs[a];
+            for (int b = 0; b < a; ++b) value -= hessian[a][b] * delta[b];
+            delta[a] = value / hessian[a][a];
+        }
+        for (int a = dim - 1; a >= 0; --a){
+            double value = delta[a];
+            for (int b = a + 1; b < dim; ++b) value -= hessian[b][a] * delta[b];
+            delta[a] = value / hessian[a][a];
+        }
+        bool removed = false;
+        for (int a = dim - 1; a >= 0; --a){
+            if (!std::isfinite(delta[a])) return false;
+            if (proportions[active[a]] == 0.0 && delta[a] < 0.0){
+                active.erase(active.begin() + a);
+                removed = true;
+            }
+        }
+        if (removed) continue;
+        direction.assign(donors, 0.0);
+        for (int a = 0; a < dim; ++a){
+            direction[active[a]] = delta[a];
+            direction[pivot] -= delta[a];
+        }
+        double gain = 0.0;
+        for (int donor = 0; donor < donors; ++donor)
+            gain += gradient[donor] * direction[donor];
+        return std::isfinite(gain) && gain > 0.0;
+    }
+    return false;
+}
+
 static BulkSimplexFitResult solve_bulk_profile_on_simplex(
         const vector<vector<double> >& mixfracs,
         const vector<double>& weights,
@@ -5989,8 +6275,24 @@ static BulkSimplexFitResult solve_bulk_profile_on_simplex(
         const vector<double>& k,
         const vector<double>& start){
     BulkSimplexFitResult result;
-    if (start.empty()){
+    if (start.empty() || mixfracs.empty() || mixfracs.size() != n.size() ||
+        n.size() != k.size() || (!weights.empty() && weights.size() != n.size())){
         return result;
+    }
+    // Invalid binomial counts can otherwise produce a finite sentinel or a
+    // misleading finite logbinom value. Validate before accessing weights or
+    // building curvature; malformed input is never an optimization success.
+    for (size_t row = 0; row < n.size(); ++row){
+        if (!std::isfinite(n[row]) || !std::isfinite(k[row]) ||
+            n[row] < 0.0 || k[row] < 0.0 || k[row] > n[row] ||
+            mixfracs[row].size() != start.size() ||
+            (!weights.empty() && (!std::isfinite(weights[row]) || weights[row] < 0.0)))
+            return result;
+        for (size_t donor = 0; donor < start.size(); ++donor){
+            if (!std::isfinite(mixfracs[row][donor]) ||
+                mixfracs[row][donor] < 0.0 || mixfracs[row][donor] > 1.0)
+                return result;
+        }
     }
     result.iteration_limit = bulk_simplex_iteration_limit((int)start.size());
     vector<double> proportions(start.size(), 0.0);
@@ -6026,7 +6328,6 @@ static BulkSimplexFitResult solve_bulk_profile_on_simplex(
     }
 
     double step = 1.0;
-    int small_improvement_iterations = 0;
     const int maximum_iterations = result.iteration_limit;
     for (int iteration = 0; iteration < maximum_iterations; ++iteration){
         result.iterations = iteration + 1;
@@ -6039,15 +6340,46 @@ static BulkSimplexFitResult solve_bulk_profile_on_simplex(
         bool accepted = false;
         vector<double> candidate;
         double candidate_objective = objective;
-        double accepted_directional_gain = 0.0;
-        double trial_step = step;
-        for (int backtrack = 0; backtrack < 80; ++backtrack){
+        vector<double> newton_direction;
+        bool use_newton = bulk_simplex_newton_direction(
+            mixfracs, weights, n, k, proportions, gradient,
+            total_weighted_observations, newton_direction);
+        double trial_step = use_newton ? 1.0 : step;
+        if (use_newton){
+            for (int donor = 0; donor < (int)proportions.size(); ++donor){
+                if (newton_direction[donor] < 0.0)
+                    trial_step = std::min(trial_step,
+                        -proportions[donor] / newton_direction[donor]);
+            }
+        }
+        for (int backtrack = 0; backtrack < 160; ++backtrack){
+            // If Newton's line search fails, retain the globally convergent
+            // projected-gradient path; never accept an uncertified iterate.
+            if (backtrack == 80 && use_newton){
+                use_newton = false;
+                trial_step = step;
+            } else if (backtrack == 80){
+                break;
+            }
             vector<double> trial(proportions.size(), 0.0);
             for (int donor = 0; donor < (int)proportions.size(); ++donor){
-                trial[donor] = proportions[donor] +
-                    trial_step * gradient[donor];
+                trial[donor] = proportions[donor] + trial_step *
+                    (use_newton ? newton_direction[donor] : gradient[donor]);
             }
             candidate = project_to_probability_simplex(trial);
+            // Projection roundoff can leave a 1e-17 positive mass at a
+            // boundary. Treat only machine-scale residues as exact zero so
+            // Newton steps can leave that face instead of taking zero-length
+            // steps forever. The resulting candidate is scored as usual.
+            double candidate_total = 0.0;
+            for (int donor = 0; donor < (int)candidate.size(); ++donor){
+                if (candidate[donor] < 1e-15) candidate[donor] = 0.0;
+                candidate_total += candidate[donor];
+            }
+            if (candidate_total > 0.0){
+                for (int donor = 0; donor < (int)candidate.size(); ++donor)
+                    candidate[donor] /= candidate_total;
+            }
             double directional_gain = 0.0;
             for (int donor = 0; donor < (int)proportions.size(); ++donor){
                 directional_gain += gradient[donor] *
@@ -6066,7 +6398,6 @@ static BulkSimplexFitResult solve_bulk_profile_on_simplex(
             if (candidate_objective >=
                     objective + 1e-4 * directional_gain - 1e-15){
                 accepted = true;
-                accepted_directional_gain = directional_gain;
                 break;
             }
             trial_step *= 0.5;
@@ -6074,23 +6405,35 @@ static BulkSimplexFitResult solve_bulk_profile_on_simplex(
         if (!accepted){
             break;
         }
-        const double improvement = candidate_objective - objective;
-        proportions.swap(candidate);
+        // Scale the next projected step by observed curvature. The old
+        // fixed 1.5x regrowth repeatedly discarded long, useful steps on
+        // nearly collinear donor signatures and exhausted the iteration
+        // budget despite a well-defined concave optimum. This is the
+        // Barzilai--Borwein spectral step for the *same* likelihood; the
+        // existing monotone line search still guards every accepted step.
+        const vector<double> previous_gradient = gradient;
+        proportions.swap(candidate);  // candidate now contains the old point
         objective = candidate_objective;
-        step = std::min(1e6, trial_step * 1.5);
         if (!bulk_simplex_objective_gradient(
                 mixfracs, weights, n, k, proportions,
                 total_weighted_observations, objective, &gradient)){
             return result;
         }
-        if (improvement <= 1e-13 && accepted_directional_gain <= 1e-9){
-            small_improvement_iterations++;
-        } else {
-            small_improvement_iterations = 0;
+        double displacement_sq = 0.0;
+        double curvature = 0.0;
+        for (int donor = 0; donor < (int)proportions.size(); ++donor){
+            const double displacement = proportions[donor] - candidate[donor];
+            displacement_sq += displacement * displacement;
+            curvature += displacement * (previous_gradient[donor] - gradient[donor]);
         }
-        if (small_improvement_iterations >= 5){
-            break;
+        step = std::min(1e12, trial_step * 1.5);
+        if (curvature > 0.0 && displacement_sq > 0.0 &&
+            std::isfinite(curvature) && std::isfinite(displacement_sq)){
+            step = std::max(1e-12, std::min(1e12, displacement_sq / curvature));
         }
+        // A small objective change is not a stationarity certificate, in
+        // particular along weakly identified donor directions. Stop only at
+        // the original projected-gradient tolerance (or a genuine failure).
     }
 
     result.projected_gradient_norm =
@@ -6563,84 +6906,9 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
         }
     }
     
-    // Update stored ambient RNA profile (allele matching fractions)
-    for (int x = 0; x < idx2samp.size(); ++x){
-        int i = idx2samp[x];
-        for (int nalt = 0; nalt <= 2; ++nalt){
-            pair<int, int> key = make_pair(i, nalt);
-            if (amb_mu.count(key) == 0){
-                map<pair<int, int>, double> m;
-                amb_mu.insert(make_pair(key, m));
-            }
-            pair<int, int> nullkey = make_pair(-1,-1);
-            if (amb_mu[key].count(nullkey) == 0){
-                amb_mu[key].insert(make_pair(nullkey, 0));
-            }
-            double val = 0.0;
-            for (map<int, double>::iterator cp = contam_prof.begin(); 
-                cp != contam_prof.end(); ++cp){
-                
-                if (cp->first == -1){
-                    val += cp->second * 0.0;
-                }
-                else if (ef_all_avg && cp->first == key.first){
-                    val += cp->second * ((double)key.second/2.0);
-                }
-                else{
-                    // Defensive neutral fallback only; production strict-condf validation rejects any required missing lookup
-                    double ef_val = 0.5;
-                    if (expfracs.count(key) > 0 &&
-                        expfracs[key].count(cp->first) > 0){
-                        ef_val = expfracs[key][cp->first];
-                    }
-                    val += cp->second * ef_val;
-                }
-            }
-            amb_mu[key][nullkey] = val;
-            for (int y = x + 1; y < idx2samp.size(); ++y){
-                int j = idx2samp[y];
-                for (int nalt2 = 0; nalt2 <= 2; ++nalt2){
-                    pair<int, int> key2 = make_pair(j, nalt2);
-                    if (amb_mu[key].count(key2) == 0){
-                        amb_mu[key].insert(make_pair(key2, 0));
-                    }
-                    double val = 0.0;
-                    for (map<int, double>::iterator cp = contam_prof.begin(); 
-                        cp != contam_prof.end(); ++cp){
-                        
-                        if (cp->first == -1){
-                            val += cp->second * adjust_p_err(0.0, e_r, e_a);
-                        }
-                        else{
-                            if (ef_all_avg && cp->first == key.first){
-                                val += cp->second * adjust_p_err(
-                                    (double)key.second / 2.0, e_r, e_a);
-                            }
-                            else if (ef_all_avg && cp->first == key2.first){
-                                val += cp->second * adjust_p_err(
-                                    (double)key2.second / 2.0, e_r, e_a);
-                            }
-                            else{
-                                // Safe lookup for doublet conditional fracs
-                                double ef1 = 0.5;
-                                double ef2 = 0.5;
-                                if (expfracs.count(key) > 0 &&
-                                    expfracs[key].count(cp->first) > 0){
-                                    ef1 = expfracs[key][cp->first];
-                                }
-                                if (expfracs.count(key2) > 0 &&
-                                    expfracs[key2].count(cp->first) > 0){
-                                    ef2 = expfracs[key2][cp->first];
-                                }
-                                val += cp->second * (0.5*ef1 + 0.5*ef2);
-                            }
-                        }
-                    }
-                    amb_mu[key][key2] = val;
-                }
-            }
-        }
-    }
+    // Use the same observation-axis table for learned and fixed backgrounds.
+    // Receiver-only genotype references must not become ambient candidates.
+    rebuild_amb_mu_from_contam_prof();
     if (solve_for_c){
         init_c = solver.results[0];
     }
@@ -8026,7 +8294,10 @@ void contamFinder3::write_cell_fit_diagnostics(const string& filename,
         << "\teffective_removed_parent_A_mass\teffective_removed_parent_B_mass"
         << "\tscoring_profile_renormalization_denominator"
         << "\tglobal_profile_mass_sum\tscoring_profile_mass_sum"
-        << "\tsource_exclusion_status\n";
+        << "\tsource_exclusion_status\tselected_contam_se_raw\tselected_prior_applied"
+        << "\tuncertainty_status\tuncertainty_scale\tdispersion_pearson_ss"
+        << "\tdispersion_pearson_df\tdispersion_scope\terror_ref\terror_alt"
+        << "\tuse_fi_weight\ttetra_model_filter\n";
 
     const double nanv = std::numeric_limits<double>::quiet_NaN();
     vector<string> sample_copy = samples;
@@ -8198,7 +8469,13 @@ void contamFinder3::write_cell_fit_diagnostics(const string& filename,
             << '\t' << exclusion.scoring_profile_renormalization_denominator
             << '\t' << exclusion.global_profile_mass_sum
             << '\t' << exclusion.scoring_profile_mass_sum
-            << '\t' << exclusion.status << '\n';
+            << '\t' << exclusion.status
+            << '\t' << dget(selected_raw_c_se) << '\t' << iget(selected_prior_applied)
+            << '\t' << sget(selected_uncertainty_status,"fit_failed")
+            << "\tfraction\t" << dispersion_pearson_ss << '\t' << dispersion_pearson_df
+            << "\tendpoint_library_MLE_weighted_Pearson_categories_minus_fitted_dimensions"
+            << '\t' << e_r << '\t' << e_a << '\t' << (use_fi_weight?1:0)
+            << '\t' << (tetraploid_aware?1:0) << '\n';
     }
     out.close();
 }
@@ -8441,6 +8718,31 @@ double contamFinder3::compute_ll(){
  * Return overall log likelihood.
  */
 void contamFinder3::fit(){
+    const map<int, double> supplied_fixed_profile = fixed_amb_prof ? contam_prof : map<int, double>();
+    if (fixed_amb_prof && (!contam_prof_initialized || supplied_fixed_profile.empty())){
+        throw runtime_error("Fixed ambient fit requires an initialized profile");
+    }
+    const auto verify_fixed_profile = [&](){
+        if (fixed_amb_prof && contam_prof != supplied_fixed_profile){
+            throw runtime_error("Fixed ambient profile changed during native fitting");
+        }
+    };
+    if (fitted_hyperparameters_frozen){
+        if (!fixed_amb_prof || !skip_reassign || bulk_mode || species_mode){
+            throw std::runtime_error("Frozen native hyperparameters require fixed individual ambient profile, frozen assignments");
+        }
+        // No global c, minimum-c, error, prior, dispersion, loading-weight,
+        // profile, or adaptive-prior learning is permitted from EVAL cells.
+        rebuild_amb_mu_from_contam_prof();
+        amb_mu_available = true;
+        if (use_loo) compute_loo_profiles();
+        est_contam_cells();
+        verify_fixed_profile();
+        final_loglik = compute_ll();
+        final_loglik_valid = std::isfinite(final_loglik);
+        fprintf(stderr, "Frozen native scoring complete: TRAIN phi=%.17g; no EVAL population learning; final log likelihood=%.17g\n", dispersion_phi, final_loglik);
+        return;
+    }
     // Bulk mode: simplified flow for empty-droplet profiling
     if (bulk_mode){
         fprintf(stderr, "Bulk mode: solving for ambient profile only (c fixed at 1.0)\n");
@@ -8483,8 +8785,14 @@ void contamFinder3::fit(){
         // objective just like the ordinary per-cell path preserves its final
         // objective; callers must not have to scrape stderr to recover it.
         this->final_loglik = loglik;
-        this->final_loglik_valid = std::isfinite(loglik);
-        this->amb_mu_available = true;
+        // -DBL_MAX is the explicit failed-solve sentinel, and is finite.
+        // A finite sentinel must never certify the uniform initialization as
+        // an estimated empty-droplet profile.
+        this->final_loglik_valid = std::isfinite(loglik) && loglik != -DBL_MAX &&
+            multistart_attempted && multistart_successful_starts > 0 &&
+            multistart_near_optimal_count > 0;
+        this->amb_mu_available = this->final_loglik_valid;
+        verify_fixed_profile();
         return;
     }
 
@@ -8524,6 +8832,7 @@ void contamFinder3::fit(){
     if (c_init <= 0){
         c_init = this->est_min_c();
     }
+    verify_fixed_profile();
     double ll_init = init_params(c_init);
     fprintf(stderr, "Initial global contamination rate = %f\n", c_init);
     
@@ -8640,6 +8949,8 @@ void contamFinder3::fit(){
         bool old_heterotypic_contam_prior_valid = this->heterotypic_contam_prior_valid;
         bool old_twocomp_contam_prior_valid = this->twocomp_contam_prior_valid;
         double old_dispersion_phi = this->dispersion_phi;
+        double old_dispersion_pearson_ss = this->dispersion_pearson_ss;
+        double old_dispersion_pearson_df = this->dispersion_pearson_df;
         double old_contam_cell_prior = this->contam_cell_prior;
         double old_contam_cell_prior_var = this->contam_cell_prior_var;
         bool old_user_prior_set = this->user_prior_set;
@@ -8765,6 +9076,8 @@ void contamFinder3::fit(){
             this->heterotypic_contam_prior_valid = old_heterotypic_contam_prior_valid;
             this->twocomp_contam_prior_valid = old_twocomp_contam_prior_valid;
             this->dispersion_phi = old_dispersion_phi;
+            this->dispersion_pearson_ss = old_dispersion_pearson_ss;
+            this->dispersion_pearson_df = old_dispersion_pearson_df;
             this->contam_cell_prior = old_contam_cell_prior;
             this->contam_cell_prior_var = old_contam_cell_prior_var;
             this->user_prior_set = old_user_prior_set;
@@ -8798,6 +9111,7 @@ void contamFinder3::fit(){
     // fitted profile has no obligation to beat a supplied one in this value.
     // A negative difference is a finding, not an error; do not add a
     // non-negativity gate.
+    verify_fixed_profile();
     this->final_loglik = this->compute_ll();
     this->final_loglik_valid = std::isfinite(this->final_loglik);
     fprintf(stderr, "Final model log likelihood: %.6f\n", this->final_loglik);

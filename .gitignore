@@ -29,3 +29,9 @@ qc_variants/
 quant3_contam
 
 /bin/
+
+# Required runtime defaults and build repair.
+!/Run_Parameters/
+!/Run_Parameters/tetraploid_defaults.json
+!/build_support/
+!/build_support/repair_optimml_scalar.py

@@ -2838,6 +2838,12 @@ Read `01_validation_results.md`, then `manifests/validation_checks.tsv` and
         changed = (
             "Makefile", "src/tetra_score_calls.cpp",
             "scripts/orchestrate_tetraploid.py",
+            "scripts/legacy_orchestrator.py",
+            "scripts/orchestrate_doublet.py",
+            "scripts/orchestrator_jobs.py",
+            "scripts/orchestrator_workers.py",
+            "plot/ambient_figures.py",
+            "Run_Parameters/tetraploid_defaults.json",
             "scripts/identity_reconciliation.py",
             "scripts/joint_doublet_validation.py",
             "tests/test_joint_doublet_validation_fixture.py",
@@ -2871,7 +2877,10 @@ Read `01_validation_results.md`, then `manifests/validation_checks.tsv` and
             "source_hashes": source_hashes,
             "staged_tool_set": [
                 "tetra_score_calls", "orchestrate_tetraploid.py",
-                "identity_reconciliation.py", "joint_doublet_validation.py"],
+                "legacy_orchestrator.py", "orchestrate_doublet.py",
+                "orchestrator_jobs.py", "orchestrator_workers.py",
+                "identity_reconciliation.py", "joint_doublet_validation.py",
+                "plot/ambient_figures.py", "Run_Parameters/tetraploid_defaults.json"],
             "rollback_mapping": "created at installation time by command_record.sh",
         }
         atomic_json(package / "manifests" / "build_and_deployment_manifest.json",
@@ -2897,19 +2906,30 @@ module load miniforge/3 genomics-base/latest htslib/1.20
 # Build the existing scorer target, then stage only the coordinated artifacts.
 cd {user_repo}
 make tetra_score_calls
-mkdir -p {user_repo}/staged_joint_doublet_validation
-cp tetra_score_calls scripts/orchestrate_tetraploid.py scripts/identity_reconciliation.py scripts/joint_doublet_validation.py {user_repo}/staged_joint_doublet_validation/
-chmod 755 {user_repo}/staged_joint_doublet_validation/tetra_score_calls {user_repo}/staged_joint_doublet_validation/*.py
+mkdir -p {user_repo}/staged_joint_doublet_validation/plot {user_repo}/staged_joint_doublet_validation/Run_Parameters
+cp tetra_score_calls scripts/orchestrate_tetraploid.py scripts/legacy_orchestrator.py scripts/orchestrate_doublet.py scripts/orchestrator_jobs.py scripts/orchestrator_workers.py scripts/identity_reconciliation.py scripts/joint_doublet_validation.py {user_repo}/staged_joint_doublet_validation/
+cp plot/ambient_figures.py {user_repo}/staged_joint_doublet_validation/plot/
+cp Run_Parameters/tetraploid_defaults.json {user_repo}/staged_joint_doublet_validation/Run_Parameters/
+chmod 755 {user_repo}/staged_joint_doublet_validation/tetra_score_calls {user_repo}/staged_joint_doublet_validation/*.py {user_repo}/staged_joint_doublet_validation/plot/*.py
+chmod 644 {user_repo}/staged_joint_doublet_validation/Run_Parameters/*.json
 
 # User-controlled coordinated installation. Backups are timestamped and rollbackable.
 install_root=/nvme/software/packages/cellbouncer/dev/bin
+plot_root=/nvme/software/packages/cellbouncer/dev/plot
+parameters_root=/nvme/software/packages/cellbouncer/dev/Run_Parameters
 backup_root=/nvme/software/packages/cellbouncer/dev/backups/joint_doublet_validation_20260918
-mkdir -p "$backup_root"
-for name in tetra_score_calls orchestrate_tetraploid.py identity_reconciliation.py joint_doublet_validation.py; do
+mkdir -p "$install_root" "$plot_root" "$parameters_root" "$backup_root/plot" "$backup_root/Run_Parameters"
+for name in tetra_score_calls orchestrate_tetraploid.py legacy_orchestrator.py orchestrate_doublet.py orchestrator_jobs.py orchestrator_workers.py identity_reconciliation.py joint_doublet_validation.py; do
   if [[ -e "$install_root/$name" ]]; then cp -a "$install_root/$name" "$backup_root/$name"; fi
   install -m 0755 "{user_repo}/staged_joint_doublet_validation/$name" "$install_root/$name.new"
   mv -f "$install_root/$name.new" "$install_root/$name"
 done
+if [[ -e "$plot_root/ambient_figures.py" ]]; then cp -a "$plot_root/ambient_figures.py" "$backup_root/plot/ambient_figures.py"; fi
+install -m 0755 "{user_repo}/staged_joint_doublet_validation/plot/ambient_figures.py" "$plot_root/ambient_figures.py.new"
+mv -f "$plot_root/ambient_figures.py.new" "$plot_root/ambient_figures.py"
+if [[ -e "$parameters_root/tetraploid_defaults.json" ]]; then cp -a "$parameters_root/tetraploid_defaults.json" "$backup_root/Run_Parameters/tetraploid_defaults.json"; fi
+install -m 0644 "{user_repo}/staged_joint_doublet_validation/Run_Parameters/tetraploid_defaults.json" "$parameters_root/tetraploid_defaults.json.new"
+mv -f "$parameters_root/tetraploid_defaults.json.new" "$parameters_root/tetraploid_defaults.json"
 
 # Phase 0A dry run. Repeat the identical command with --submit only after inspection.
 python3 -B "$install_root/orchestrate_tetraploid.py" --stage JOINT_DOUBLET --libraries 1-29 35 38 --joint-doublet-action VALIDATION_PREFLIGHT --joint-doublet-source-output-root {source_root} --joint-doublet-partial-output-root {gather_root} --joint-doublet-validation-root {validation_root} --joint-doublet-calibration-library 25 --joint-doublet-heldout-libraries 35 38 --joint-doublet-regression-libraries 19 --joint-doublet-evidence-mode SITE_AND_MOLECULE --joint-doublet-partition compute
@@ -2919,9 +2939,11 @@ python3 -B "$install_root/orchestrate_tetraploid.py" --stage JOINT_DOUBLET --lib
 python3 -B "$install_root/orchestrate_tetraploid.py" --stage JOINT_DOUBLET --libraries 1-29 35 38 --joint-doublet-action DERIVATIVE_STATUS --joint-doublet-validation-root {validation_root}
 
 # Rollback (run only if installation verification fails):
-# for name in tetra_score_calls orchestrate_tetraploid.py identity_reconciliation.py joint_doublet_validation.py; do
+# for name in tetra_score_calls orchestrate_tetraploid.py legacy_orchestrator.py orchestrate_doublet.py orchestrator_jobs.py orchestrator_workers.py identity_reconciliation.py joint_doublet_validation.py; do
 #   test -e "$backup_root/$name" && install -m 0755 "$backup_root/$name" "$install_root/$name"
 # done
+# test -e "$backup_root/plot/ambient_figures.py" && install -m 0755 "$backup_root/plot/ambient_figures.py" "$plot_root/ambient_figures.py"
+# test -e "$backup_root/Run_Parameters/tetraploid_defaults.json" && install -m 0644 "$backup_root/Run_Parameters/tetraploid_defaults.json" "$parameters_root/tetraploid_defaults.json"
 """
         atomic_text(package / "code" / "command_record.sh", commands)
     checks_target = package / "manifests" / "validation_checks.tsv"

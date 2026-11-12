@@ -62,6 +62,11 @@ gather and writes post-gather ambiguity, modality-conflict, evidence-status,
 ploidy/occupancy-stratified, and compact review outputs.  It does not reread a
 BAM or fragment file and does not convert discovery percentiles into calls.
 
+``ATAC_REFRESH`` refreshes primary ATAC demux, physical-fragment ambient DNA,
+and the existing RNA+ATAC reconciliation in one resumable submission. It reuses
+RNA evidence and publishes only after successful finalization/validation when
+``--atac-refresh-publish`` is selected.
+
 ``CLEANUP_RESULTS`` is a standalone maintenance stage for the entire pipeline.
 It keeps the newest completed result for each versioned aggregate workflow,
 keeps the newest valid per-library generated profile/result generation, removes
@@ -102,22 +107,267 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Project values and run defaults come from the selected complete JSON profile.
+_PROJECT_PARAMETER_TYPES = {'AMBIENT_R_MODULE': 'str', 'AMBIENT_PYTHON_MODULES': 'tuple', 'AMBIENT_DEPLOYED_CONTAM_R': 'str', 'PROJECT_ROOT': 'str', 'SOFTWARE_BIN': 'str', 'TET_MITO_BIN': 'str', 'SOFTWARE_PLOT': 'str', 'NOMITO_PANEL_DIR': 'str', 'PLOIDY_MODEL_ROOT': 'str', 'PLOIDY_NN_H5AD': 'str', 'PLOIDY_NN_MODULE': 'str', 'DEFAULT_JOINT_DOUBLET_ATAC_VCF': 'str', 'LIB_PREFIX': 'str', 'DEMUX_SUBDIR': 'str', 'SHARED_VCF': 'dict', 'SLURM_PARTITION': 'str', 'SLURM_TIME': 'str', 'DAEMON_NODELIST': 'str', 'MANAGE_VCF_DAEMONS': 'bool', 'VCF_DAEMON_MEM_GB': 'int', 'VCF_DAEMON_CREATE_WAIT_SECONDS': 'int', 'VCF_DAEMON_CLEANUP_WAIT_SECONDS': 'int', 'MODULES': 'list', 'ALL_LIBRARIES': 'list', 'LIB_INFO': 'dict', 'ASATAC_DARNU_WORKER': 'str', 'AMBIENT_SPECIES_RULES': 'list', 'AMBIENT_SPECIES_LABELS': 'list', 'AMBIENT_SPECIES_MIXTURES': 'dict', 'ATAC_LIB_PREFIX': 'str', 'SBATCH_RESOURCES': 'dict'}
+_NULLABLE_RUN_DEFAULTS = frozenset(('_ambient_plots_worker', '_asatac_submit_fit', '_cleanup_results_worker', '_gex_ambient_summary_worker', '_gex_auto_cluster_worker', '_gex_cluster_intersection_worker', '_identity_final_evidence_worker', '_publish_figure_shortcut', 'allowed_identities', 'ambient_plot_label', 'ambient_reference_condition', 'asatac_config', 'asatac_output_root', 'atac_ambient_source_file', 'atac_barcode_map', 'atac_barcode_whitelist', 'atac_demux_main_vcf', 'atac_demux_rna_barcode_root', 'atac_het_panel', 'atac_panel', 'atac_refresh_nodelist', 'atac_refresh_output_root', 'conditions', 'demux_output_root', 'gex_clusters_template', 'gex_marker_genes', 'identity_atac_bam_template', 'identity_candidate_axis_event_id', 'identity_candidate_axis_output_root', 'identity_candidate_axis_proposal', 'identity_candidate_axis_v6_3_root', 'identity_review_input', 'identity_score_ambient_condition', 'identity_score_output_root', 'joint_doublet_analysis_output_root', 'joint_doublet_atac_score_job_id', 'joint_doublet_frozen_comparisons', 'joint_doublet_frozen_spec', 'joint_doublet_gather_job_id', 'joint_doublet_output_root', 'joint_doublet_partial_output_root', 'joint_doublet_repair_plan', 'joint_doublet_rna_score_job_id', 'joint_doublet_source_output_root', 'joint_doublet_targeted_input_manifest', 'joint_doublet_temp_root', 'joint_doublet_validation_root', 'libraries', 'mt_ambient_profile_template', 'mt_ambient_qc_max', 'mt_bam_template', 'mt_empty_barcodes_template', 'mt_mask_bed', 'mt_pooled_rho', 'mt_population_prefix', 'mt_rho_reference', 'mt_rna_ambient_condition', 'mt_rna_ambient_max', 'mt_site_calibration', 'mt_site_calibration_stratum_template', 'rna_barcode_whitelist', 'stage'))
+_EMPTY_LIST_RUN_DEFAULTS = frozenset(('demux_thread_override', 'joint_doublet_heldout_libraries', 'joint_doublet_regression_libraries', 'resume_failed_demux_libraries'))
+
+
+def _load_run_parameters():
+    # The selector must use the exact same profile before and after parser
+    # construction. Existing CLI abbreviations remain supported; the new
+    # bootstrap option itself must be spelled in full.
+    for token in sys.argv[1:]:
+        option = token.partition('=')[0]
+        if (option.startswith('--ru') and option != '--run-parameters'
+                and '--run-parameters'.startswith(option)):
+            raise SystemExit('ERROR: spell --run-parameters in full; this option does not accept abbreviations')
+    selector = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    selector.add_argument('--run-parameters')
+    selected, _ = selector.parse_known_args()
+    requested = selected.run_parameters or os.environ.get('CELLBOUNCER_RUN_PARAMETERS')
+    source_default = os.path.abspath(os.path.join(
+        os.path.dirname(__file__), '..', 'Run_Parameters', 'tetraploid_defaults.json'))
+    installed_default = '/nvme/software/packages/cellbouncer/dev/Run_Parameters/tetraploid_defaults.json'
+    path = os.path.abspath(requested) if requested else (
+        source_default if os.path.isfile(source_default) else installed_default)
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f'duplicate JSON key: {key}')
+            result[key] = value
+        return result
+
+    try:
+        with open(path, encoding='utf-8') as handle:
+            profile = json.load(handle, object_pairs_hook=unique_object)
+        if not isinstance(profile, dict) or set(profile) != {'schema_version', 'project', 'defaults'}:
+            raise ValueError('expected exactly schema_version, project, and defaults sections')
+        if type(profile['schema_version']) is not int or profile['schema_version'] != 1:
+            raise ValueError('schema_version must be 1')
+        if not isinstance(profile['project'], dict) or not isinstance(profile['defaults'], dict):
+            raise ValueError('project and defaults must be JSON objects')
+        missing = set(_PROJECT_PARAMETER_TYPES) - set(profile['project'])
+        unknown = set(profile['project']) - set(_PROJECT_PARAMETER_TYPES)
+        if missing or unknown:
+            raise ValueError(f'project keys: missing={sorted(missing)}, unknown={sorted(unknown)}')
+        for key, kind in _PROJECT_PARAMETER_TYPES.items():
+            value = profile['project'][key]
+            expected = {'str': str, 'int': int, 'bool': bool, 'list': list,
+                        'tuple': list, 'dict': dict}[kind]
+            if type(value) is not expected:
+                raise ValueError(f'project.{key} must be {expected.__name__}')
+        for key in ('MODULES', 'AMBIENT_PYTHON_MODULES'):
+            if not all(isinstance(value, str) for value in profile['project'][key]):
+                raise ValueError(f'project.{key} must contain strings')
+        libraries = profile['project']['ALL_LIBRARIES']
+        if (not libraries or any(type(value) is not int or value < 1 for value in libraries)
+                or len(libraries) != len(set(libraries))):
+            raise ValueError('project.ALL_LIBRARIES must contain unique positive integers')
+        for key, record in profile['project']['LIB_INFO'].items():
+            if not str(key).isdigit() or str(int(key)) != key or int(key) < 1:
+                raise ValueError(f'invalid project.LIB_INFO library key: {key!r}')
+            if not isinstance(record, dict) or set(record) != {'batch', 'lib_type', 'tets', 'dips'}:
+                raise ValueError(f'project.LIB_INFO.{key} requires batch, lib_type, tets, dips')
+            if (not isinstance(record['lib_type'], str) or
+                    any(type(record[field]) is not int or record[field] < 0
+                        for field in ('batch', 'tets', 'dips'))):
+                raise ValueError(f'invalid project.LIB_INFO.{key} field type or value')
+        labels = profile['project']['AMBIENT_SPECIES_LABELS']
+        if (not labels or any(not isinstance(label, str) or not label for label in labels)
+                or len(labels) != len(set(labels))):
+            raise ValueError('project.AMBIENT_SPECIES_LABELS must contain unique nonempty strings')
+        rules = profile['project']['AMBIENT_SPECIES_RULES']
+        for rule in rules:
+            if (not isinstance(rule, dict) or not {'prefix', 'species'}.issubset(rule)
+                    or set(rule) - {'prefix', 'species', 'digits_only'}
+                    or not isinstance(rule['prefix'], str) or not rule['prefix']
+                    or not isinstance(rule['species'], str) or rule['species'] not in labels
+                    or ('digits_only' in rule and type(rule['digits_only']) is not bool)):
+                raise ValueError('invalid project.AMBIENT_SPECIES_RULES entry')
+        for label, components in profile['project']['AMBIENT_SPECIES_MIXTURES'].items():
+            if label not in labels or not isinstance(components, list) or not components:
+                raise ValueError('invalid project.AMBIENT_SPECIES_MIXTURES label or components')
+            for component in components:
+                if (not isinstance(component, list) or len(component) != 2
+                        or not isinstance(component[0], str) or component[0] not in labels
+                        or type(component[1]) not in (int, float)
+                        or not math.isfinite(component[1]) or component[1] < 0):
+                    raise ValueError('invalid project.AMBIENT_SPECIES_MIXTURES component')
+            if (len({item[0] for item in components}) != len(components)
+                    or not math.isclose(sum(item[1] for item in components), 1.0,
+                                        rel_tol=1e-12, abs_tol=1e-12)):
+                raise ValueError('project.AMBIENT_SPECIES_MIXTURES needs unique targets and weights summing to one')
+        if not profile['project']['ATAC_LIB_PREFIX']:
+            raise ValueError('project.ATAC_LIB_PREFIX must not be empty')
+        resources = profile['project']['SBATCH_RESOURCES']
+        resource_fields = {'generate_vcf_daemon_holder_script': ['cpus'], 'generate_vcf_daemon_cleanup_script': ['cpus', 'memory'], 'generate_condf_script': ['memory'], 'generate_demux_script': ['memory'], 'generate_empty_drops_script': ['cpus', 'memory'], 'generate_contam_script': ['cpus', 'memory'], 'generate_ploidy_nn_script': ['cpus', 'memory'], 'generate_tetra_refine_script': ['cpus', 'memory'], 'generate_posthoc_script': ['cpus', 'memory'], 'generate_posthoc_summary_script': ['cpus', 'memory'], 'generate_unexpected_component_nn_script': ['cpus', 'memory'], 'generate_unexpected_component_nn_aggregate_script': ['cpus', 'memory'], 'generate_posthoc_aggregate_script': ['cpus', 'memory'], 'generate_ambient_validation_profile_script': ['cpus', 'memory'], 'generate_ambient_validation_fixed_script': ['cpus', 'memory'], 'generate_ambient_validation_aggregate_script': ['cpus', 'memory'], 'generate_ambient_swap_profile_script': ['cpus', 'memory'], 'generate_ambient_swap_arm_script': ['cpus', 'memory'], 'generate_ambient_swap_aggregate_script': ['cpus', 'memory'], 'generate_cleanup_results_script': ['cpus', 'memory'], 'generate_gex_auto_cluster_script': ['cpus', 'memory'], 'generate_gex_ambient_summary_script': ['cpus', 'memory'], 'ambient_generate_plot_job_bundle.r_array': ['cpus', 'memory'], 'ambient_generate_plot_job_bundle.aggregate': ['cpus', 'memory']}
+        if set(resources) != set(resource_fields):
+            raise ValueError('project.SBATCH_RESOURCES requires the declared template names')
+        for template, fields in resource_fields.items():
+            record = resources[template]
+            if not isinstance(record, dict) or set(record) != set(fields):
+                raise ValueError(f'project.SBATCH_RESOURCES.{template} requires {fields}')
+            if 'cpus' in record and (type(record['cpus']) is not int or record['cpus'] < 1):
+                raise ValueError(f'project.SBATCH_RESOURCES.{template}.cpus must be a positive integer')
+            if 'memory' in record and (not isinstance(record['memory'], str) or
+                    re.fullmatch(r'[1-9][0-9]*[KMGT]?', record['memory']) is None):
+                raise ValueError(f'project.SBATCH_RESOURCES.{template}.memory must be a positive SLURM memory token, e.g. 32G')
+        segments = profile['project']['SHARED_VCF']
+        if (set(segments) != {'interindiv_20M', 'interindiv_het_10M', 'species_20M'}
+                or not all(isinstance(value, str) for value in segments.values())):
+            raise ValueError('project.SHARED_VCF must define the three string segment names')
+    except (OSError, ValueError, TypeError) as exc:
+        raise SystemExit(f'ERROR: run parameters {path}: {exc}') from exc
+    os.environ['CELLBOUNCER_RUN_PARAMETERS'] = path
+    return path, profile
+
+
+RUN_PARAMETERS_PATH, _RUN_PARAMETERS = _load_run_parameters()
+
+
+def _project_default(name):
+    value = _RUN_PARAMETERS['project'][name]
+    if name == 'LIB_INFO':
+        return {int(key): dict(record) for key, record in value.items()}
+    if _PROJECT_PARAMETER_TYPES[name] == 'tuple':
+        return tuple(value)
+    if isinstance(value, (dict, list)):
+        return json.loads(json.dumps(value))
+    return value
+
+
+def _run_default(name):
+    if name not in _RUN_PARAMETERS['defaults']:
+        raise SystemExit(
+            f'ERROR: run parameters {RUN_PARAMETERS_PATH}: missing defaults.{name}; '
+            'use a complete profile based on tetraploid_defaults.json')
+    value = _RUN_PARAMETERS['defaults'][name]
+    return json.loads(json.dumps(value)) if isinstance(value, (dict, list)) else value
+
+
+def _apply_explicit_run_overrides(parser):
+    """Let explicit append options and mutually exclusive flags replace defaults."""
+    explicit = set()
+    for token in sys.argv[1:]:
+        if token == '--':
+            break
+        if not token.startswith('-'):
+            continue
+        option = token.partition('=')[0]
+        action = parser._option_string_actions.get(option)
+        if action is None and parser.allow_abbrev and option.startswith('--'):
+            matches = {candidate for spelling, candidate in parser._option_string_actions.items()
+                       if spelling.startswith(option)}
+            if len(matches) == 1:
+                action = next(iter(matches))
+        if action is not None:
+            explicit.add(action)
+    overrides = {}
+    for action in explicit:
+        if isinstance(action, argparse._AppendAction):
+            overrides[action.dest] = []
+    for group in parser._mutually_exclusive_groups:
+        selected = [action for action in group._group_actions if action in explicit]
+        for action in selected:
+            for other in group._group_actions:
+                if other is action or other.dest == action.dest:
+                    continue
+                if isinstance(other, argparse._StoreTrueAction):
+                    overrides[other.dest] = False
+                elif isinstance(other, argparse._StoreFalseAction):
+                    overrides[other.dest] = True
+        # argparse checks mutually exclusive CLI tokens itself. Also reject
+        # contradictory defaults when no explicit flag resolves the selection.
+        if not selected and len({a.dest for a in group._group_actions}) > 1:
+            enabled = [action for action in group._group_actions
+                       if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction))
+                       and parser.get_default(action.dest) is action.const]
+            if len(enabled) > 1:
+                parser.error('mutually exclusive run-parameter defaults: ' +
+                             ', '.join(action.dest for action in enabled))
+    parser.set_defaults(**overrides)
+
+
+def _configure_run_defaults(parser):
+    """Validate every configured parser default before explicit CLI overrides."""
+    parser.add_argument(
+        '--run-parameters', default=RUN_PARAMETERS_PATH, metavar='JSON',
+        help='Complete run-default profile; explicit command-line options take precedence')
+    actions = {}
+    for action in parser._actions:
+        actions.setdefault(action.dest, action)
+    values = {}
+    for name, value in _RUN_PARAMETERS['defaults'].items():
+        action = actions.get(name)
+        if action is None or name in {'help', 'run_parameters'}:
+            parser.error(f'unknown run-parameter default: {name}')
+        try:
+            if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+                if type(value) is not bool:
+                    raise ValueError('must be a JSON boolean')
+                values[name] = value
+                continue
+            if value is None:
+                if name not in _NULLABLE_RUN_DEFAULTS:
+                    raise ValueError('may not be null')
+                values[name] = None
+                continue
+            is_sequence = action.nargs in ('+', '*') or isinstance(action.nargs, int)
+            is_append = isinstance(action, argparse._AppendAction)
+            if is_sequence or is_append:
+                if not isinstance(value, list):
+                    raise ValueError('must be a JSON array')
+                if action.nargs == '+' and not value and name not in _EMPTY_LIST_RUN_DEFAULTS:
+                    raise ValueError('must be a nonempty JSON array')
+                if isinstance(action.nargs, int) and len(value) != action.nargs:
+                    raise ValueError(f'must contain {action.nargs} values')
+                items = value
+            else:
+                items = [value]
+            converted = []
+            for item in items:
+                if action.type is int:
+                    if type(item) is not int:
+                        raise ValueError('must contain integers' if is_sequence else 'must be an integer')
+                    parsed = item
+                elif action.type is float:
+                    if type(item) not in (int, float) or not math.isfinite(item):
+                        raise ValueError('must be a finite number')
+                    parsed = float(item)
+                elif action.type is None or action.type is str:
+                    if not isinstance(item, str):
+                        raise ValueError('must contain strings' if is_sequence or is_append else 'must be a string')
+                    parsed = item
+                else:
+                    if type(item) not in (str, int, float):
+                        raise ValueError('must be a string or number accepted by the option')
+                    parsed = action.type(item)
+                if action.choices is not None and parsed not in action.choices:
+                    raise ValueError(f'{parsed!r} is not in {list(action.choices)!r}')
+                converted.append(parsed)
+            values[name] = converted if is_sequence or is_append else converted[0]
+        except (ValueError, TypeError, argparse.ArgumentTypeError) as exc:
+            parser.error(f'run-parameter defaults.{name}: {exc}')
+    parser.set_defaults(**values)
+    _apply_explicit_run_overrides(parser)
+
+
+# A single live module owns mutable runtime roots for every entry point.
+if __name__ == "__main__":
+    sys.modules["orchestrate_tetraploid"] = sys.modules[__name__]
+import legacy_orchestrator as legacy
+import orchestrate_doublet as doublet
 
 # AMBIENT_PLOTS uses only standard-library imports during orchestration.  The
 # numerical plotting stack is loaded inside its compute-node worker.
 AMBIENT_PLOT_DEFAULT_CONDITION = "IND_CK_RF_SX0_GATED_RFREE_PFIT"
 ORCHESTRATOR_RELEASE = "2026-09-20-joint-doublet-correctness-efficiency-v4"
 CANDIDATE_AXIS_STAGE = "IDENTITY_CANDIDATE_AXIS"
-JOINT_DOUBLET_STAGE = "JOINT_DOUBLET"
-JOINT_DOUBLET_ACTIONS = (
-    "FULL", "STATUS", "TRIM", "PARTIAL_GATHER",
-    "PARTIAL_GATHER_WORKER", "ANALYZE", "ANALYZE_WORKER",
-    "VALIDATION_PREFLIGHT", "VALIDATE_EXISTING", "DERIVATIVE_RESCORE",
-    "REPAIR_MOLECULE_SIDECARS", "DERIVATIVE_STATUS", "DERIVATIVE_RESUME",
-    "VALIDATION_FINALIZE", "NO_RESCORE_REANALYSIS", "NO_RESCORE_STATUS",
-    "TARGETED_BENCHMARK_LAUNCH", "TARGETED_BENCHMARK_STATUS",
-    "TARGETED_BENCHMARK_RESUME", "TARGETED_REPROJECT",
-    "TARGETED_LAUNCH", "TARGETED_STATUS", "TARGETED_RESUME")
+JOINT_DOUBLET_STAGE = doublet.JOINT_DOUBLET_STAGE
+JOINT_DOUBLET_ACTIONS = doublet.JOINT_DOUBLET_ACTIONS
 IDENTITY_READINESS_STAGE = "IDENTITY_RECONCILIATION_READINESS"
 IDENTITY_FILL_MISSING_STAGE = "IDENTITY_RECONCILIATION_FILL_MISSING"
 CANDIDATE_AXIS_MIN_EVIDENCE = 10
@@ -130,9 +380,9 @@ AMBIENT_CONDITION_SHORT_NAMES = {
 }
 AMBIENT_PLOT_DIRNAME = "ambient_RNA"
 AMBIENT_CONTAMINATION_SUBDIR = "contamination"
-AMBIENT_R_MODULE = "R/4.5.1"
-AMBIENT_PYTHON_MODULES = ("miniforge/3", "genomics-base/latest")
-AMBIENT_DEPLOYED_CONTAM_R = "/nvme/software/packages/cellbouncer/dev/plot/contam.R"
+AMBIENT_R_MODULE = _project_default('AMBIENT_R_MODULE')
+AMBIENT_PYTHON_MODULES = _project_default('AMBIENT_PYTHON_MODULES')
+AMBIENT_DEPLOYED_CONTAM_R = _project_default('AMBIENT_DEPLOYED_CONTAM_R')
 CONTAM_ASSIGNMENT_SOURCES = ("demux", "reconciled")
 IDENTITY_AMBIENT_SELECTOR = "reconciliation-four-arm"
 IDENTITY_AMBIENT_DIRNAME = "reconciliation_four_arm"
@@ -229,7 +479,7 @@ AMBIENT_SWAP_TEST_ARMS = {
 # Paths (all absolute, hardcoded)
 # =============================================================================
 
-PROJECT_ROOT = "/mnt/beegfs/tetraploid_multiome_cis_trans"
+PROJECT_ROOT = _project_default('PROJECT_ROOT')
 CURRENT_RNA_RUN_ROOT = os.path.join(PROJECT_ROOT, "3P")
 PRODUCTION_MAPPING_ROOT = os.path.join(CURRENT_RNA_RUN_ROOT, "mapping_output")
 PRODUCTION_ANALYSIS_ROOT = os.path.join(CURRENT_RNA_RUN_ROOT, "analysis")
@@ -238,8 +488,9 @@ AGGREGATE_ROOT = os.path.join(
     PRODUCTION_ANALYSIS_ROOT, "aggregate_library_analysis")
 CONDITION_INDEX_ROOT = os.path.join(AGGREGATE_ROOT, "condition_index")
 CONDF_DIR = os.path.join(AGGREGATE_ROOT, "condf")
-SOFTWARE_BIN = "/nvme/software/packages/cellbouncer/dev/bin"
-SOFTWARE_PLOT = "/nvme/software/packages/cellbouncer/dev/plot"
+SOFTWARE_BIN = _project_default('SOFTWARE_BIN')
+TET_MITO_BIN = _project_default('TET_MITO_BIN')
+SOFTWARE_PLOT = _project_default('SOFTWARE_PLOT')
 IDENTITY_RECONCILIATION_FIGURES = os.path.join(
     SOFTWARE_PLOT, "identity_reconciliation_figures.py")
 CONTAM_R = os.path.join(SOFTWARE_PLOT, "contam.R")
@@ -280,7 +531,7 @@ DEFAULT_RECONCILIATION_FIGURE_ROOT = RECONCILIATION_FIGURE_ROOT
 # mitochondrial BCF and site manifest directly from BeeGFS. Keep the direct
 # source paths here so the daemon-backed segments and mt panel are tied to one
 # explicit production panel family.
-NOMITO_PANEL_DIR = "/mnt/beegfs/home/b/vcfdownsample/Downsample_ATAC_Species_poolInformer/NoMito"
+NOMITO_PANEL_DIR = _project_default('NOMITO_PANEL_DIR')
 VCF_SOURCE_PATHS = {
     "interindiv_20M": os.path.join(NOMITO_PANEL_DIR, "tet.vars.downsampled_20M.bcf"),
     "interindiv_het_10M": os.path.join(NOMITO_PANEL_DIR, "tet.vars.het_10M.bcf"),
@@ -299,7 +550,7 @@ MT_PANEL_FILES = {
 
 # The trained model remains at its versioned source location.  New inference,
 # refinement, reconciliation, and audit outputs no longer write there.
-PLOIDY_MODEL_ROOT = "/mnt/beegfs/tetmultiome_rna_mapped/ploidy_classifier"
+PLOIDY_MODEL_ROOT = _project_default('PLOIDY_MODEL_ROOT')
 IDENTITY_RECONCILIATION_ROOT = os.path.join(
     AGGREGATE_ROOT, "identity_reconciliation")
 TETRA_REFINE_ROOT = os.path.join(AGGREGATE_ROOT, "tetra_refine")
@@ -307,19 +558,13 @@ PLOIDY_CALLS_ROOT = os.path.join(AGGREGATE_ROOT, "ploidy")
 DEFAULT_IDENTITY_RECONCILIATION_ROOT = IDENTITY_RECONCILIATION_ROOT
 DEFAULT_TETRA_REFINE_ROOT = TETRA_REFINE_ROOT
 DEFAULT_PLOIDY_CALLS_ROOT = PLOIDY_CALLS_ROOT
-PLOIDY_NN_H5AD = os.path.join(
-    CURRENT_RNA_RUN_ROOT, "archive", "tetraploid_reanalysis_20260904_v1",
-    "ploidy_input", "all40.filtered_normed.h5ad")
+PLOIDY_NN_H5AD = _project_default('PLOIDY_NN_H5AD')
 PLOIDY_NN_WEIGHTS = os.path.join(PLOIDY_MODEL_ROOT, "ploidy_nn_weights.pt")
-PLOIDY_NN_MODULE = "ploidy-inference/latest"
+PLOIDY_NN_MODULE = _project_default('PLOIDY_NN_MODULE')
 IDENTITY_AUDIT_ROOT = AUDIT_ROOT
 ATAC_MAPPING_ROOT = os.path.join(PROJECT_ROOT, "ATAC", "mapping_output")
 DEFAULT_ATAC_DEMUX_OUTPUT_ROOT = os.path.join(PROJECT_ROOT, "ATAC", "analysis")
-DEFAULT_JOINT_DOUBLET_ATAC_VCF = os.path.join(
-    PROJECT_ROOT, "3P", "archive", "legacy_partial_rna_pre_full_saturation",
-    "mapping_output", "aggregate_library_analysis", "vcf_panel_build",
-    "atac_full_bam_cells_noncell_all40_20260901_v8_incremental_corrected",
-    "panels", "tet.vars.atac_cells.demux_20M.bcf")
+DEFAULT_JOINT_DOUBLET_ATAC_VCF = _project_default('DEFAULT_JOINT_DOUBLET_ATAC_VCF')
 ATAC_DEMUX_REQUIRED_SUFFIXES = (
     ".counts", ".samples", ".assignments", ".summary",
     ".diagnostics.gz", ".runner_ups.gz",
@@ -333,8 +578,12 @@ ALLOWED_IDENTITIES = None
 # The focused set is the production default.  The complete historical registry
 # remains available explicitly as ``--condition-set all``.
 
-LIB_PREFIX = "Tet_2025_Multiome-RNA_"
-DEMUX_SUBDIR = "demux_nomito"
+LIB_PREFIX = _project_default('LIB_PREFIX')
+AMBIENT_SPECIES_RULES = _project_default('AMBIENT_SPECIES_RULES')
+AMBIENT_SPECIES_LABELS = _project_default('AMBIENT_SPECIES_LABELS')
+AMBIENT_SPECIES_MIXTURES = _project_default('AMBIENT_SPECIES_MIXTURES')
+ATAC_LIB_PREFIX = _project_default('ATAC_LIB_PREFIX')
+DEMUX_SUBDIR = _project_default('DEMUX_SUBDIR')
 
 # Condf file paths (library-independent, generated by Stage 1 CONDF)
 CONDF_PATHS = {
@@ -349,36 +598,27 @@ CONDF_PATHS = {
 # paths directly. VCF_SOURCE_PATHS records the exact production source files.
 
 # Shared memory segment names (from vcf_loader_daemon running on pika and char).
-SHARED_VCF = {
-    "interindiv_20M": "/demux_vcf_20M",
-    "interindiv_het_10M": "/demux_vcf_20M_het",
-    "species_20M": "/demux_vcf_20M_species",
-}
+SHARED_VCF = _project_default('SHARED_VCF')
 
 # SLURM defaults
-SLURM_PARTITION = "compute"
-SLURM_TIME = "7-00:00:00"
+SLURM_PARTITION = _project_default('SLURM_PARTITION')
+SLURM_TIME = _project_default('SLURM_TIME')
 # Node-local /dev/shm panels make CONDF and DEMUX daemon-bound. Only
 # those two generated stages receive this nodelist; every daemon-free stage is
 # still unpinned. Override with --daemon-nodes, or pass an empty value to disable
 # pinning intentionally after provisioning the requested segments elsewhere.
-DAEMON_NODELIST = "pika,char"
-MANAGE_VCF_DAEMONS = True
-VCF_DAEMON_MEM_GB = 64
-VCF_DAEMON_CREATE_WAIT_SECONDS = 1800
-VCF_DAEMON_CLEANUP_WAIT_SECONDS = 300
+DAEMON_NODELIST = _project_default('DAEMON_NODELIST')
+MANAGE_VCF_DAEMONS = _project_default('MANAGE_VCF_DAEMONS')
+VCF_DAEMON_MEM_GB = _project_default('VCF_DAEMON_MEM_GB')
+VCF_DAEMON_CREATE_WAIT_SECONDS = _project_default('VCF_DAEMON_CREATE_WAIT_SECONDS')
+VCF_DAEMON_CLEANUP_WAIT_SECONDS = _project_default('VCF_DAEMON_CLEANUP_WAIT_SECONDS')
 VCF_DAEMON_STATE_ROOT = os.path.join(AGGREGATE_ROOT, "vcf_daemon_state")
 MANAGED_VCF_RUN_ID = None
 MANAGED_VCF_READY_FILE = None
 
-MODULES = [
-    "miniforge/3",
-    "genomics-base/latest",
-    "htslib/1.20",
-    "cellbouncer/dev",
-]
+MODULES = _project_default('MODULES')
 
-ALL_LIBRARIES = list(range(1, 41))
+ALL_LIBRARIES = _project_default('ALL_LIBRARIES')
 PROFILE_RESTARTS = 8
 CK_CANDIDATE_SPLIT = 0.05
 CK_SX0_ABBREV = "IND_CK_RF_SX0_RFREE_PFIT"
@@ -396,56 +636,15 @@ CK_GEOMETRY_FALLBACK_STRENGTH = 1.0
 CK_GEOMETRY_PARENT_AXIS_ALPHA_MIN = 0.80
 CK_GEOMETRY_AMBIENT_ORTHOGONAL_NORM_MAX = 0.10
 CK_GEOMETRY_PARENT_MASS_MIN = 0.90
-LEGACY2C_MODE = "legacy2c"
-LEGACY2C_MIN_SIGNAL_GAP = 0.10
+LEGACY2C_MODE = legacy.LEGACY2C_MODE
+LEGACY2C_MIN_SIGNAL_GAP = legacy.LEGACY2C_MIN_SIGNAL_GAP
 
 
 # =============================================================================
 # Library metadata (from Tet2025_Libraries.tsv)
 # =============================================================================
 
-LIB_INFO = {
-    1:  {"batch": 1, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    2:  {"batch": 1, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    3:  {"batch": 1, "lib_type": "Standard",  "tets": 10, "dips": 0},
-    4:  {"batch": 1, "lib_type": "Standard",  "tets": 10, "dips": 0},
-    5:  {"batch": 1, "lib_type": "Pool",      "tets": 84, "dips": 0},
-    6:  {"batch": 1, "lib_type": "Pool",      "tets": 84, "dips": 0},
-    7:  {"batch": 1, "lib_type": "Diploid",   "tets": 0,  "dips": 19},
-    8:  {"batch": 1, "lib_type": "Diploid",   "tets": 0,  "dips": 21},
-    9:  {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    10: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    11: {"batch": 2, "lib_type": "Standard",  "tets": 10, "dips": 2},
-    12: {"batch": 2, "lib_type": "Diploid",   "tets": 1,  "dips": 19},
-    13: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    14: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    15: {"batch": 2, "lib_type": "Pool",      "tets": 77, "dips": 15},
-    16: {"batch": 2, "lib_type": "Pool",      "tets": 77, "dips": 15},
-    17: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    18: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    19: {"batch": 2, "lib_type": "Standard",  "tets": 10, "dips": 2},
-    20: {"batch": 2, "lib_type": "Diploid",   "tets": 1,  "dips": 19},
-    21: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    22: {"batch": 2, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    23: {"batch": 2, "lib_type": "Pool",      "tets": 77, "dips": 15},
-    24: {"batch": 2, "lib_type": "Pool",      "tets": 77, "dips": 15},
-    25: {"batch": 3, "lib_type": "Standard",  "tets": 10, "dips": 6},
-    26: {"batch": 3, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    27: {"batch": 3, "lib_type": "Standard",  "tets": 11, "dips": 0},
-    28: {"batch": 3, "lib_type": "Standard",  "tets": 10, "dips": 1},
-    29: {"batch": 3, "lib_type": "Standard",  "tets": 12, "dips": 6},
-    30: {"batch": 3, "lib_type": "Diploid",   "tets": 8,  "dips": 15},
-    31: {"batch": 3, "lib_type": "Pool",      "tets": 46, "dips": 0},
-    32: {"batch": 3, "lib_type": "Pool",      "tets": 46, "dips": 0},
-    33: {"batch": 3, "lib_type": "Standard",  "tets": 11, "dips": 6},
-    34: {"batch": 3, "lib_type": "Standard",  "tets": 12, "dips": 0},
-    35: {"batch": 3, "lib_type": "Standard",  "tets": 13, "dips": 0},
-    36: {"batch": 3, "lib_type": "Standard",  "tets": 9,  "dips": 1},
-    37: {"batch": 3, "lib_type": "Standard",  "tets": 11, "dips": 5},
-    38: {"batch": 3, "lib_type": "Diploid",   "tets": 7,  "dips": 15},
-    39: {"batch": 3, "lib_type": "Pool",      "tets": 46, "dips": 0},
-    40: {"batch": 3, "lib_type": "Pool",      "tets": 46, "dips": 0},
-}
+LIB_INFO = _project_default('LIB_INFO')
 
 
 # =============================================================================
@@ -469,75 +668,8 @@ LIB_INFO = {
 #   Mode 4:    --interspecies -X {el} --warm_start {ed_sp}
 #   Mode 5:    --interspecies -X {el} --fixed_ambient {ed_sp}
 
-CONDITIONS = [
-    # --- Mode 1: Interindividual, no warm start (8 conditions) ---
-    {"abbrev": "IND_BASE",    "mode": 1, "flags": "",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_LOO",     "mode": 1, "flags": "--loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_AD",      "mode": 1, "flags": "--adaptive_prior",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_AD_LOO",  "mode": 1, "flags": "--adaptive_prior --loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_RF",      "mode": 1, "flags": "--r_feedback",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_RF_LOO",  "mode": 1, "flags": "--r_feedback --loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_RA",      "mode": 1, "flags": "--r_feedback --adaptive_prior",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "IND_RA_LOO",  "mode": 1, "flags": "--r_feedback --adaptive_prior --loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-
-    # --- Mode 1 + species regularization (2 conditions) ---
-    {"abbrev": "IND_AD_LOO_SR",  "mode": "1+SR",
-     "flags": "--adaptive_prior --loo --species_counts {sc}",
-     "needs_empty_drops": False, "needs_species_counts": True},
-    {"abbrev": "IND_RA_LOO_SR",  "mode": "1+SR",
-     "flags": "--r_feedback --adaptive_prior --loo --species_counts {sc}",
-     "needs_empty_drops": False, "needs_species_counts": True},
-
-    # --- Legacy compiled two-component compatibility comparators (2 conditions) ---
-    {"abbrev": "LEGACY2C_CLASSIC", "mode": LEGACY2C_MODE,
-     "legacy2c_variant": "classic", "flags": "",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "LEGACY2C_TET_AWARE", "mode": LEGACY2C_MODE,
-     "legacy2c_variant": "tet_aware", "flags": "",
-     "needs_empty_drops": False, "needs_species_counts": False},
-
-    # --- Mode 2: Interspecies, no warm start (6 conditions) ---
-    {"abbrev": "SP_BASE",     "mode": 2, "flags": "",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "SP_LOO",      "mode": 2, "flags": "--loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "SP_AD",       "mode": 2, "flags": "--adaptive_prior",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "SP_AD_LOO",   "mode": 2, "flags": "--adaptive_prior --loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "SP_RF",       "mode": 2, "flags": "--r_feedback",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "SP_RF_LOO",   "mode": 2, "flags": "--r_feedback --loo",
-     "needs_empty_drops": False, "needs_species_counts": False},
-    {"abbrev": "SP_FIXED_EMPTY", "mode": 5, "flags": "",
-     "needs_empty_drops": "species_fixed", "needs_species_counts": False},
-
-    # --- Mode 3: Interindividual + warm start (4 conditions) ---
-    {"abbrev": "IND_WS",          "mode": 3, "flags": "",
-     "needs_empty_drops": "individual", "needs_species_counts": False},
-    {"abbrev": "IND_WS_LOO",      "mode": 3, "flags": "--loo",
-     "needs_empty_drops": "individual", "needs_species_counts": False},
-    {"abbrev": "IND_WS_AD_LOO",   "mode": 3, "flags": "--adaptive_prior --loo",
-     "needs_empty_drops": "individual", "needs_species_counts": False},
-    {"abbrev": "IND_WS_RA_LOO",   "mode": 3, "flags": "--r_feedback --adaptive_prior --loo",
-     "needs_empty_drops": "individual", "needs_species_counts": False},
-
-    # --- Mode 4: Interspecies + warm start (3 conditions) ---
-    {"abbrev": "SP_WS",          "mode": 4, "flags": "",
-     "needs_empty_drops": "species", "needs_species_counts": False},
-    {"abbrev": "SP_WS_LOO",      "mode": 4, "flags": "--loo",
-     "needs_empty_drops": "species", "needs_species_counts": False},
-    {"abbrev": "SP_WS_AD_LOO",   "mode": 4, "flags": "--adaptive_prior --loo",
-     "needs_empty_drops": "species", "needs_species_counts": False},
-]
+# Historical records are preserved by the legacy entry point.
+CONDITIONS = list(legacy.LEGACY_CONDITIONS)
 
 # Complete 16-cell candidate-keyed production factorial ported from the
 # frozen CK_FACTORIAL_DESIGN.  The four ordinary
@@ -2133,156 +2265,10 @@ def load_individual_to_species_map():
     return mapping, species
 
 
-def collapse_expected_lines_to_species(individual_expected, species_expected):
-    """Create a species-native expected-lines file from individual expected lines.
-
-    IMPORTANT: this is a compatibility generator for the current native species
-    estimator, which accepts one- or two-component species identities.  It must
-    never write the pseudo-species label Hy into the native species expected-lines
-    file.  Hy / Chinobo identities are folded into native B/C evidence.
-
-    Current compatibility behavior:
-      Hy / Chinobo-mCherry        -> B+C
-      Hy+O / Chinobo-mCherry+O    -> B+O and C+O
-      Hy+B                        -> B and B+C
-      Hy+C                        -> C and B+C
-      Hy+H                        -> B+H and C+H
-
-    The function also emits native component singlets as ambient-source entries
-    so the cell-based species ambient profile is allowed to estimate every native
-    species component present in expected identities.  This is a temporary bridge
-    until the C++ species-native estimator supports weighted multi-species
-    endogenous composition vectors, e.g. Hy+O = {B:0.25, C:0.25, O:0.5}.
-    """
-    indiv_to_species, species_names = load_individual_to_species_map()
-
-    native_species = {"B", "C", "H", "O"}
-    hybrid_species_labels = {"Hy", "HY", "Hybrid", "hybrid", "Chinobo", "chinobo"}
-
-    def is_chinobo_label(x):
-        xl = str(x).lower()
-        return "chinobo" in xl or xl in {"hy", "hybrid"}
-
-    def token_species_options(tok):
-        """Return native species options for one diploid token.
-
-        Normal diploid identities return one native species.  The Chinobo/Hy
-        hybrid returns two native options, B and C, because it carries one bonobo
-        and one chimp haploid genome.
-        """
-        tok = tok.strip()
-        if not tok:
-            return set()
-        if tok in native_species:
-            return {tok}
-        if tok in hybrid_species_labels or is_chinobo_label(tok):
-            return {"B", "C"}
-        if tok in species_names:
-            # If panel_metadata itself uses Hy as the species, fold it here.
-            if tok in hybrid_species_labels or is_chinobo_label(tok):
-                return {"B", "C"}
-            if tok in native_species:
-                return {tok}
-            raise ValueError(
-                f"Species token '{tok}' is not a native species label B/C/H/O; "
-                f"native interspecies mode cannot use pseudo-species labels")
-        if tok in indiv_to_species:
-            sp = indiv_to_species[tok]
-            if sp in native_species:
-                return {sp}
-            if sp in hybrid_species_labels or is_chinobo_label(sp) or is_chinobo_label(tok):
-                return {"B", "C"}
-            raise ValueError(
-                f"Cannot map individual '{tok}' with species '{sp}' to native B/C/H/O "
-                f"using {PANEL_METADATA}; source file: {individual_expected}")
-        raise ValueError(
-            f"Cannot map expected-lines token '{tok}' to a native species composition using "
-            f"{PANEL_METADATA}; source file: {individual_expected}")
-
-    def pair_label(a, b):
-        if a == b:
-            return a
-        x, y = sorted((a, b))
-        return f"{x}+{y}"
-
-    out_entries = set()
-    ambient_source_species = set()
-
-    with open(individual_expected, "r") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            toks = [x.strip() for x in line.split("+") if x.strip()]
-            if not toks:
-                continue
-            option_sets = [token_species_options(tok) for tok in toks]
-            for opts in option_sets:
-                ambient_source_species.update(opts)
-
-            if len(option_sets) == 1:
-                opts = sorted(option_sets[0])
-                if len(opts) == 1:
-                    out_entries.add(opts[0])
-                else:
-                    # Hy / Chinobo-mCherry alone: represent as B+C for the
-                    # current two-component species estimator.
-                    out_entries.add(pair_label(opts[0], opts[1]))
-            elif len(option_sets) == 2:
-                # Current estimator compatibility: if either side is Hy/B+C,
-                # project to the valid pairwise native combinations.  The final
-                # biological model must replace this with weighted vectors.
-                for a in sorted(option_sets[0]):
-                    for b in sorted(option_sets[1]):
-                        out_entries.add(pair_label(a, b))
-            else:
-                # Do not silently invent a B+C+O-style line here because the
-                # current C++ species contamination estimator is not known to
-                # support arbitrary weighted multi-species endogenous identities.
-                # Project all component combinations pairwise as a conservative
-                # compatibility fallback.
-                flat = sorted(set().union(*option_sets))
-                for i, a in enumerate(flat):
-                    out_entries.add(a)
-                    for b in flat[i + 1:]:
-                        out_entries.add(pair_label(a, b))
-
-    # Critical for ambient estimation: include every native species component as
-    # an explicit source species.  Without this, B+C expected identities can be
-    # legal while B is still absent from the ambient-source universe.
-    out_entries.update(ambient_source_species)
-
-    # Refuse to write pseudo-species labels to native expected-lines.
-    bad = sorted(x for x in out_entries if "Hy" in x or "Chinobo" in x)
-    if bad:
-        raise ValueError(f"Refusing to write non-native species labels to {species_expected}: {bad}")
-
-    os.makedirs(os.path.dirname(species_expected), exist_ok=True)
-    with open(species_expected, "w") as out:
-        out.write("# species-native expected lines generated by orchestrate_tetraploid.py\n")
-        out.write(f"# source: {individual_expected}\n")
-        out.write("# Hy / Chinobo identities folded to native B/C species components.\n")
-        out.write("# Expected-lines remain pairwise/source-compatible for candidate restriction;\n")
-        out.write("# tet_contam_estimate uses .assignments + -P panel metadata for weighted hybrid cell composition.\n")
-        for entry in sorted(out_entries):
-            out.write(entry + "\n")
-    return species_expected
+collapse_expected_lines_to_species = legacy.collapse_expected_lines_to_species
 
 
-def get_species_expected_lines(lib_num, create=True):
-    """Return species-native expected lines path, creating it from individual expected lines if needed."""
-    indiv_expected = get_expected_lines(lib_num)
-    if indiv_expected is None:
-        return None
-    species_expected = os.path.join(get_demux_dir(lib_num), f"lib{lib_num}_expected_species_lines.txt")
-    if create:
-        try:
-            collapse_expected_lines_to_species(indiv_expected, species_expected)
-        except Exception as e:
-            raise RuntimeError(f"failed to create species expected-lines for lib{lib_num}: {e}") from e
-    elif not os.path.isfile(species_expected):
-        return None
-    return species_expected
+get_species_expected_lines = legacy.get_species_expected_lines
 
 
 def get_bam_path(lib_num):
@@ -2508,15 +2494,7 @@ def get_empty_drops_indiv(lib_num):
     return raw_prefix + ".contam_prof_empty"
 
 
-def get_empty_drops_species(lib_num):
-    """Return path to species-level empty drops ambient profile.
-
-    Output lives at the raw prefix since tet_ambient_profile runs on raw
-    (unfiltered) barcode counts.
-    """
-    out_dir = get_demux_dir(lib_num)
-    raw_prefix = os.path.join(out_dir, f"lib{lib_num}_raw")
-    return raw_prefix + ".species_prof_empty"
+get_empty_drops_species = legacy.get_empty_drops_species
 
 
 def get_species_counts(lib_num):
@@ -3170,309 +3148,14 @@ echo "Managed VCF daemon ready on $(hostname): {', '.join(required)}"'''
 fi'''
 
 
-def generate_vcf_daemon_holder_script(
-        node, reference_bam, run_id, include_het=True):
-    """Generate one node-pinned foreground VCF daemon holder.
-
-    The holder owns run-scoped shm names, retains the daemon as its child, and
-    stops it from an EXIT trap after the cleanup watcher plants TEARDOWN.
-    """
-    if not MANAGED_VCF_READY_FILE:
-        raise RuntimeError("managed VCF ready-file path is not configured")
-    state_dir = get_vcf_daemon_state_dir(run_id)
-    log_dir = os.path.join(get_log_dir(), "vcf_daemon", run_id)
-    script_dir = get_script_dir()
-    os.makedirs(state_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    safe_node = _vcf_daemon_safe_token(node)
-    safe_run = _vcf_daemon_safe_token(run_id)
-    script_path = os.path.join(
-        script_dir, f"vcf_daemon_holder_{safe_run}_{safe_node}.sbatch")
-    daemon = os.path.join(SOFTWARE_BIN, "vcf_loader_daemon")
-    base = SHARED_VCF["interindiv_20M"]
-    main_seg = f"/dev/shm/{SHARED_VCF['interindiv_20M'].lstrip('/')}"
-    het_seg = f"/dev/shm/{SHARED_VCF['interindiv_het_10M'].lstrip('/')}"
-    species_seg = f"/dev/shm/{SHARED_VCF['species_20M'].lstrip('/')}"
-    sentinel = os.path.join(state_dir, "TEARDOWN")
-    node_state = os.path.join(state_dir, f"{safe_node}.holder.tsv")
-    daemon_source_paths = [
-        VCF_SOURCE_PATHS["interindiv_20M"],
-        VCF_SOURCE_PATHS["species_20M"],
-        reference_bam,
-    ]
-    daemon_segment_paths = [main_seg, species_seg]
-    daemon_het_arg = ""
-    het_description = "disabled"
-    if include_het:
-        daemon_source_paths.insert(1, VCF_SOURCE_PATHS["interindiv_het_10M"])
-        daemon_segment_paths.insert(1, het_seg)
-        daemon_het_arg = (
-            f'    --het_vcf "{VCF_SOURCE_PATHS["interindiv_het_10M"]}" \\\n')
-        het_description = VCF_SOURCE_PATHS["interindiv_het_10M"]
-    quoted_daemon_sources = " ".join(
-        f'"{path}"' for path in daemon_source_paths)
-    quoted_daemon_segments = " ".join(
-        f'"{path}"' for path in daemon_segment_paths)
-
-    script = f'''#!/bin/bash
-#SBATCH --job-name=tetvcf_{safe_run[-24:]}_{safe_node}
-#SBATCH --output={log_dir}/holder_{safe_node}_%j.out
-#SBATCH --error={log_dir}/holder_{safe_node}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem={VCF_DAEMON_MEM_GB}G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-#SBATCH --nodelist={node}
-#SBATCH --chdir={AGGREGATE_ROOT}
-
-set -euo pipefail
-{module_block()}
-
-DAEMON="{daemon}"
-BASE="{base}"
-READY="{MANAGED_VCF_READY_FILE}"
-SENTINEL="{sentinel}"
-NODE_STATE="{node_state}"
-CHILD_PID=""
-OWNS_SEGMENTS=0
-
-stop_child() {{
-    if [[ -n "${{CHILD_PID:-}}" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
-        echo "Stopping owned VCF daemon child $CHILD_PID on $(hostname)" >&2
-        kill "$CHILD_PID" 2>/dev/null || true
-        for _ in $(seq 1 120); do
-            kill -0 "$CHILD_PID" 2>/dev/null || break
-            sleep 1
-        done
-        if kill -0 "$CHILD_PID" 2>/dev/null; then
-            echo "Force-killing VCF daemon child $CHILD_PID after cleanup wait" >&2
-            kill -9 "$CHILD_PID" 2>/dev/null || true
-        fi
-        wait "$CHILD_PID" 2>/dev/null || true
-    fi
-}}
-
-cleanup() {{
-    set +e
-    if [[ "${{OWNS_SEGMENTS:-0}}" == "1" ]]; then
-        stop_child
-        if command -v timeout >/dev/null 2>&1; then
-            timeout 30 "$DAEMON" --destroy --name "$BASE" >/dev/null 2>&1 || true
-        else
-            "$DAEMON" --destroy --name "$BASE" >/dev/null 2>&1 || true
-        fi
-        rm -f "$READY" "$NODE_STATE"
-    fi
-}}
-trap cleanup EXIT
-trap 'exit 143' TERM INT
-
-echo "================================================================"
-echo "MANAGED VCF DAEMON HOLDER"
-echo "  Run: {run_id}"
-echo "  Node: $(hostname)"
-echo "  Base segment: $BASE"
-echo "  Ready marker: $READY"
-echo "  Main BCF: {VCF_SOURCE_PATHS['interindiv_20M']}"
-echo "  HET BCF: {het_description}"
-echo "  Species BCF: {VCF_SOURCE_PATHS['species_20M']}"
-echo "  Reference BAM: {reference_bam}"
-echo "================================================================"
-
-for path in "$DAEMON" {quoted_daemon_sources}; do
-    [[ -s "$path" ]] || {{ echo "ERROR: required daemon input missing or empty: $path" >&2; exit 1; }}
-done
-if [[ -f "$SENTINEL" ]]; then
-    echo "Teardown was requested before this holder started; no VCF segments will be created"
-    exit 0
-fi
-for path in {quoted_daemon_segments} "$READY"; do
-    if [[ -e "$path" ]]; then
-        echo "ERROR: run-scoped VCF artifact already exists before holder start: $path" >&2
-        exit 1
-    fi
-done
-
-OWNS_SEGMENTS=1
-"$DAEMON" \
-    --vcf "{VCF_SOURCE_PATHS['interindiv_20M']}" \
-{daemon_het_arg}    --species_vcf "{VCF_SOURCE_PATHS['species_20M']}" \
-    --bam "{reference_bam}" \
-    --name "$BASE" \
-    --qual 50 \
-    --foreground \
-    --ready-file "$READY" &
-CHILD_PID=$!
-
-DEADLINE=$(( $(date +%s) + {VCF_DAEMON_CREATE_WAIT_SECONDS} ))
-while [[ ! -s "$READY" ]]; do
-    if ! kill -0 "$CHILD_PID" 2>/dev/null; then
-        echo "ERROR: vcf_loader_daemon child exited before readiness" >&2
-        wait "$CHILD_PID" || true
-        exit 1
-    fi
-    if [[ $(date +%s) -ge "$DEADLINE" ]]; then
-        echo "ERROR: VCF daemon did not become ready within {VCF_DAEMON_CREATE_WAIT_SECONDS}s" >&2
-        exit 1
-    fi
-    sleep 2
-done
-
-for path in {quoted_daemon_segments}; do
-    [[ -s "$path" ]] || {{ echo "ERROR: readiness marker exists but segment is missing/empty: $path" >&2; exit 1; }}
-done
-printf 'node\t%s\nholder_jobid\t%s\ndaemon_pid\t%s\nready_file\t%s\n' \
-    "$(hostname)" "$SLURM_JOB_ID" "$CHILD_PID" "$READY" > "${{NODE_STATE}}.tmp"
-mv -f "${{NODE_STATE}}.tmp" "$NODE_STATE"
-echo "VCF daemon is ready; holding until teardown sentinel: $SENTINEL"
-
-while [[ ! -f "$SENTINEL" ]]; do
-    if ! kill -0 "$CHILD_PID" 2>/dev/null; then
-        echo "ERROR: owned VCF daemon child exited before teardown" >&2
-        wait "$CHILD_PID" || true
-        exit 1
-    fi
-    [[ -s "$READY" ]] || {{ echo "ERROR: VCF ready marker disappeared before teardown" >&2; exit 1; }}
-    sleep 5
-done
-
-echo "Teardown sentinel observed; holder exiting and cleaning its run-scoped segments"
-'''
-    with open(script_path, "w") as handle:
-        handle.write(script)
-    os.chmod(script_path, 0o755)
-    return script_path
+def generate_vcf_daemon_holder_script(node, reference_bam, run_id, include_het=True):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_vcf_daemon_holder_script."""
+    return orchestrator_jobs.generate_vcf_daemon_holder_script(node, reference_bam, run_id, include_het)
 
 
 def generate_vcf_daemon_cleanup_script(run_id, holder_job_ids, consumer_job_ids):
-    """Generate a watcher that tears holders down after all consumers settle."""
-    state_dir = get_vcf_daemon_state_dir(run_id)
-    log_dir = os.path.join(get_log_dir(), "vcf_daemon", run_id)
-    script_dir = get_script_dir()
-    os.makedirs(state_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(
-        script_dir, f"vcf_daemon_cleanup_{_vcf_daemon_safe_token(run_id)}.sbatch")
-    holders = " ".join(str(x) for x in holder_job_ids if str(x).isdigit())
-    consumers = " ".join(str(x) for x in consumer_job_ids if str(x).isdigit())
-    sentinel = os.path.join(state_dir, "TEARDOWN")
-    script = f'''#!/bin/bash
-#SBATCH --job-name=tetvcf_cleanup
-#SBATCH --output={log_dir}/cleanup_%j.out
-#SBATCH --error={log_dir}/cleanup_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=2G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-#SBATCH --chdir={AGGREGATE_ROOT}
-
-set -euo pipefail
-{module_block()}
-
-HOLDERS=({holders})
-CONSUMERS=({consumers})
-SENTINEL="{sentinel}"
-HOST_FAILED=0
-
-job_live() {{
-    local state
-    state="$(squeue -h -j "$1" -o '%T' 2>/dev/null || true)"
-    [[ "$state" =~ (PENDING|RUNNING|CONFIGURING|COMPLETING|RESIZING) ]]
-}}
-
-job_invalid_dependency() {{
-    local reason
-    reason="$(squeue -h -j "$1" -o '%r' 2>/dev/null || true)"
-    [[ "$reason" == *DependencyNeverSatisfied* || "$reason" == *InvalidDependency* ]]
-}}
-
-echo "Watching VCF consumers: ${{CONSUMERS[*]}}"
-echo "Watching VCF holders: ${{HOLDERS[*]}}"
-mkdir -p "{state_dir}"
-
-while true; do
-    ACTIVE=0
-    for holder in "${{HOLDERS[@]}}"; do
-        if ! job_live "$holder"; then
-            echo "ERROR: VCF holder job $holder ended before consumer completion" >&2
-            HOST_FAILED=1
-        fi
-    done
-    if [[ "$HOST_FAILED" -ne 0 ]]; then
-        for consumer in "${{CONSUMERS[@]}}"; do
-            job_live "$consumer" && scancel "$consumer" 2>/dev/null || true
-        done
-        break
-    fi
-    for consumer in "${{CONSUMERS[@]}}"; do
-        if job_invalid_dependency "$consumer"; then
-            echo "Canceling consumer $consumer with unsatisfiable dependency" >&2
-            scancel "$consumer" 2>/dev/null || true
-            continue
-        fi
-        job_live "$consumer" && ACTIVE=1
-    done
-    [[ "$ACTIVE" -eq 0 ]] && break
-    sleep 10
-done
-
-touch "$SENTINEL"
-echo "All VCF consumers settled; teardown sentinel planted: $SENTINEL"
-
-DEADLINE=$(( $(date +%s) + {VCF_DAEMON_CLEANUP_WAIT_SECONDS} ))
-while true; do
-    LIVE=0
-    for holder in "${{HOLDERS[@]}}"; do
-        job_live "$holder" && LIVE=1
-    done
-    [[ "$LIVE" -eq 0 ]] && break
-    if [[ $(date +%s) -ge "$DEADLINE" ]]; then
-        echo "WARNING: holder cleanup exceeded {VCF_DAEMON_CLEANUP_WAIT_SECONDS}s; using scancel backstop" >&2
-        for holder in "${{HOLDERS[@]}}"; do
-            job_live "$holder" && scancel "$holder" 2>/dev/null || true
-        done
-        SCANCEL_DEADLINE=$(( $(date +%s) + 120 ))
-        while true; do
-            STILL_LIVE=0
-            for holder in "${{HOLDERS[@]}}"; do
-                job_live "$holder" && STILL_LIVE=1
-            done
-            [[ "$STILL_LIVE" -eq 0 ]] && break
-            [[ $(date +%s) -ge "$SCANCEL_DEADLINE" ]] && break
-            sleep 2
-        done
-        break
-    fi
-    sleep 5
-done
-
-sleep 5
-for holder in "${{HOLDERS[@]}}"; do
-    if job_live "$holder"; then
-        echo "ERROR: VCF holder $holder remained live after teardown" >&2
-        HOST_FAILED=1
-    fi
-done
-
-ALL_JOBS="$(printf '%s\n' "${{HOLDERS[@]}}" "${{CONSUMERS[@]}}" | awk 'NF' | paste -sd, -)"
-if [[ -n "$ALL_JOBS" ]]; then
-    sacct -j "$ALL_JOBS" --format=JobID%-14,JobName%-32,NodeList%-12,State%-20,ExitCode%-10,Elapsed%-12,MaxRSS%-12 2>/dev/null || true
-fi
-
-if [[ "$HOST_FAILED" -ne 0 ]]; then
-    echo "ERROR: managed VCF daemon lifecycle ended with a holder failure" >&2
-    exit 1
-fi
-echo "Managed VCF daemon lifecycle completed and run-scoped segments were released"
-'''
-    with open(script_path, "w") as handle:
-        handle.write(script)
-    os.chmod(script_path, 0o755)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_vcf_daemon_cleanup_script."""
+    return orchestrator_jobs.generate_vcf_daemon_cleanup_script(run_id, holder_job_ids, consumer_job_ids)
 
 
 def resolve_process_script(script_name):
@@ -3482,7 +3165,8 @@ def resolve_process_script(script_name):
     Therefore generated sbatch files must use the deployed shared install path,
     not /home/b/... or the directory containing this orchestrator.
     """
-    installed = os.path.join(SOFTWARE_BIN, script_name)
+    owner_bin = TET_MITO_BIN if script_name.startswith("mt_") else SOFTWARE_BIN
+    installed = os.path.join(owner_bin, script_name)
     if os.path.isfile(installed):
         return installed
     return os.path.join("/__MISSING_CELLBOUNCER_HELPER_SCRIPT__", script_name)
@@ -3496,8 +3180,7 @@ def required_posthoc_scripts():
     ]
 
 
-def required_hybrid_scripts():
-    return [resolve_process_script("hybrid_posthoc_reconcile.py")]
+required_hybrid_scripts = legacy.required_hybrid_scripts
 
 
 def required_mt_population_scripts():
@@ -3551,20 +3234,7 @@ def required_tetra_refine_scripts():
     return [resolve_process_script("run_tetra_refine_for_library.py")]
 
 
-def species_profile_alias_block(out_prefix):
-    """Shell block that standardizes species-native contam output naming.
-
-    tet_contam_estimate writes the native mixture profile to .contam_prof.
-    Downstream orchestration wants the unambiguous species alias .species_prof.
-    Create the alias after successful species-native runs without requiring a
-    C++ rewrite.
-    """
-    return (
-        f'if [[ -f "{out_prefix}.contam_prof" && ! -e "{out_prefix}.species_prof" ]]; then\n'
-        f'    ln -sf "{out_prefix}.contam_prof" "{out_prefix}.species_prof"\n'
-        f'    echo "Created species profile alias: {out_prefix}.species_prof -> {out_prefix}.contam_prof"\n'
-        f'fi'
-    )
+species_profile_alias_block = legacy.species_profile_alias_block
 
 
 # =============================================================================
@@ -3843,411 +3513,17 @@ def check_output_exists(lib_num, cond_abbrev, assignment_source="demux"):
 # =============================================================================
 
 def generate_condf_script(vcf_key, force=False):
-    """Generate sbatch script for .condf generation for one VCF set.
-
-    Returns (script_path, condf_output_path).
-    """
-    condf_path = CONDF_PATHS[vcf_key]
-    job_name = f"condf_{vcf_key}"
-    log_dir = get_log_dir()
-    script_dir = get_script_dir()
-
-    binary = os.path.join(SOFTWARE_BIN, "demux_parallel")
-
-    # Build validation block: wait for this run's node-local daemon readiness.
-    shm_segment = SHARED_VCF[vcf_key]
-    validation_block = vcf_segment_wait_block([shm_segment])
-
-    # Build skip/cleanup behavior. A forced CONDF refresh removes the old
-    # artifact before demux_parallel runs so the result is genuinely rebuilt,
-    # rather than relying on the binary to overwrite an existing file.
-    skip_block = ""
-    force_cleanup_block = ""
-    if force:
-        force_cleanup_block = (
-            f'echo "Removing stale CONDF before regeneration: {condf_path}"\n'
-            f'rm -f "{condf_path}"\n'
-        )
-    else:
-        skip_block = (
-            f'if [[ -s "{condf_path}" ]]; then\n'
-            f'    echo "✅ .condf already exists: {condf_path}"\n'
-            f'    echo "Skipping (use --regenerate-condf or --force to regenerate)"\n'
-            f'    exit 0\n'
-            f'fi\n'
-        )
-
-    shm_name = SHARED_VCF[vcf_key]
-    # demux_parallel --dump_conditional appends ".condf" to the -o prefix,
-    # so strip the .condf extension from condf_path to get the correct output.
-    condf_prefix = condf_path
-    if condf_prefix.endswith(".condf"):
-        condf_prefix = condf_prefix[:-6]
-    command = f'{binary} --dump_conditional -o "{condf_prefix}" --shared_vcf {shm_name} -t 160'
-
-    # Output validation
-    out_val = (
-        f'if [[ ! -s "{condf_path}" ]]; then\n'
-        f'    echo "❌ ERROR: Expected output missing: {condf_path}"\n'
-        f'    exit 1\n'
-        f'fi\n'
-        f'echo "✅ .condf generated: {condf_path}"'
-    )
-
-    daemon_node_line = f"#SBATCH --nodelist={DAEMON_NODELIST}" if DAEMON_NODELIST else ""
-    condf_cpus = 95 if MANAGED_VCF_READY_FILE else 96
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task={condf_cpus}
-#SBATCH --mem=512G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{daemon_node_line}
-
-set -euo pipefail
-{module_block()}
-
-echo "================================================================"
-echo "STAGE 1 CONDF: .condf generation"
-echo "  VCF set: {vcf_key}"
-echo "  Shared VCF: {SHARED_VCF[vcf_key]}"
-echo "  Output: {condf_path}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-echo ""
-
-# Ensure output directory exists
-mkdir -p "{CONDF_DIR}"
-
-# Validate shared memory segment
-{validation_block}
-
-# Skip if output already exists, or remove it for an explicit refresh
-{skip_block}{force_cleanup_block}
-echo "Running: {command}"
-echo ""
-
-{command}
-
-echo ""
-# Validate output
-{out_val}
-echo "Finished: $(date)"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path, condf_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_condf_script."""
+    return orchestrator_jobs.generate_condf_script(vcf_key, force)
 
 
 # =============================================================================
 # Stage 2 DEMUX: Demux (per library)
 # =============================================================================
 
-def generate_demux_script(
-        lib_num, condf_job_ids=None, force=False, het_enabled=False,
-        individual_only=False, filtered_threads=80,
-        resume_failed_raw=False, require_pileup=False):
-    """Generate one-library DEMUX work.
-
-    Normal production uses one fused ``demux_parallel`` invocation and one BAM
-    traversal for filtered assignments plus raw empty-drop counts. The explicit
-    recovery option uses one raw-only traversal only when the complete required
-    filtered bundle already exists; otherwise it falls back to the fused recount.
-    """
-    job_name = f"demux_lib{lib_num}"
-    log_dir = get_log_dir()
-    script_dir = get_script_dir()
-    binary = os.path.join(SOFTWARE_BIN, "demux_parallel")
-    bam = get_bam_path(lib_num)
-    out_dir = get_demux_dir(lib_num)
-    prefix_filtered = get_demux_prefix(lib_num)
-    prefix_raw = os.path.join(out_dir, f"lib{lib_num}_raw")
-    filtered_bc = get_filtered_barcodes(lib_num)
-    el = get_expected_lines(lib_num)
-    demux_exclusive_line = (
-        "" if MANAGED_VCF_READY_FILE else "#SBATCH --exclusive")
-    daemon_node_line = (
-        f"#SBATCH --nodelist={DAEMON_NODELIST}" if DAEMON_NODELIST else "")
-    dep_line = ""
-    if condf_job_ids:
-        dep_line = "#SBATCH --dependency=afterok:" + ":".join(
-            str(job_id) for job_id in condf_job_ids)
-
-    daemon_segments = [SHARED_VCF["interindiv_20M"]]
-    if not individual_only:
-        if het_enabled:
-            daemon_segments.append(SHARED_VCF["interindiv_het_10M"])
-        daemon_segments.append(SHARED_VCF["species_20M"])
-    daemon_ready_block = vcf_segment_wait_block(daemon_segments)
-
-    if individual_only:
-        val_lines = []
-        for required_file in [bam, filtered_bc, el]:
-            val_lines.append(
-                f'if [[ ! -s "{required_file}" ]]; then\n'
-                f'    echo "ERROR: Required file missing or empty: {required_file}"\n'
-                f'    exit 1\n'
-                f'fi')
-        validation_block = "\n".join(val_lines)
-        expected = [prefix_filtered + suffix for suffix in (
-            ".counts", ".assignments", ".summary", ".diagnostics.gz",
-            ".runner_ups.gz", ".samples")]
-        if require_pileup:
-            expected.extend(prefix_filtered + suffix for suffix in (
-                ".pileup_sites.tsv.gz", ".pileup_obs.tsv.gz",
-                ".pileup_molecules.tsv.gz"))
-        skip_block = ""
-        if not force:
-            skip_block = f'''if {shell_nonempty_files_test(expected)}; then
-    echo "Complete individual-only demux outputs already exist for lib{lib_num}"
-    echo "Skipping (use --force to rerun)"
-    exit 0
-fi
-'''
-        count_policy = (
-            "--force_recount" if (force or require_pileup)
-            else "--reuse_counts")
-        pileup_argument = (
-            f'--dump_pileup "{prefix_filtered}" '
-            if require_pileup else "")
-        command = (
-            f'{binary} -b "{bam}" -o "{prefix_filtered}" '
-            f'--shared_vcf {SHARED_VCF["interindiv_20M"]} -f '
-            f'--barcodes "{filtered_bc}" -I "{el}" '
-            f'--dump_selection_audit {pileup_argument}'
-            f'{count_policy} -t {filtered_threads}')
-        checks = "\n".join(
-            f'if [[ ! -s "{path}" ]]; then\n'
-            f'    echo "ERROR: Expected output missing or empty: {path}"\n'
-            f'    MISSING=$((MISSING + 1))\n'
-            f'fi'
-            for path in expected)
-        info = LIB_INFO.get(lib_num, {})
-        script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task={max(16, filtered_threads)}
-#SBATCH --mem=1000G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{demux_exclusive_line}
-{daemon_node_line}
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-
-echo "================================================================"
-echo "STAGE 2 DEMUX: Individual-only demux lib{lib_num}"
-echo "  Batch: {info.get('batch', '?')}  Type: {info.get('lib_type', '?')}"
-echo "  Tets: {info.get('tets', '?')}  Dips: {info.get('dips', '?')}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "  Main individual panel: enabled"
-echo "  HET panel: disabled"
-echo "  Species panel: disabled"
-echo "  Raw output: disabled"
-echo "  Pileup sidecars: {'required by selected identity stage' if require_pileup else 'not requested'}"
-echo "  Selection audit: enabled"
-echo "================================================================"
-
-mkdir -p "{out_dir}"
-{daemon_ready_block}
-{validation_block}
-{skip_block}echo "=== FILTERED INDIVIDUAL DEMUX ({filtered_threads} threads) ==="
-echo "Running: {command}"
-{command}
-
-echo "=== OUTPUT VALIDATION ==="
-MISSING=0
-{checks}
-if [[ "${{MISSING}}" -gt 0 ]]; then
-    echo "ERROR: lib{lib_num} individual-only demux failed: ${{MISSING}} output files missing"
-    exit 1
-fi
-echo "lib{lib_num} individual-only demux completed successfully"
-echo "Finished: $(date)"
-"""
-        os.makedirs(log_dir, exist_ok=True)
-        os.makedirs(script_dir, exist_ok=True)
-        script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-        with open(script_path, "w") as handle:
-            handle.write(script)
-        os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-                 stat.S_IROTH | stat.S_IXOTH)
-        return script_path
-
-    local_condf_interindiv = get_local_condf_path(lib_num, "interindiv_20M")
-    condf_interindiv_source = (
-        local_condf_interindiv
-        if check_file_exists(local_condf_interindiv)
-        else CONDF_PATHS["interindiv_20M"])
-    val_files = [bam, filtered_bc, el, PANEL_METADATA, condf_interindiv_source]
-    validation_block = "\n".join(
-        f'if [[ ! -s "{path}" ]]; then\n'
-        f'    echo "ERROR: Required file missing or empty: {path}"\n'
-        f'    exit 1\n'
-        f'fi'
-        for path in val_files)
-
-    filtered_paths = demux_filtered_bundle_paths(
-        lib_num, require_pileup=require_pileup)
-    raw_paths = demux_raw_bundle_paths(lib_num)
-    complete_paths = filtered_paths + raw_paths
-    filtered_test = shell_nonempty_files_test(filtered_paths)
-    complete_test = shell_nonempty_files_test(complete_paths)
-    recovery_active = bool(resume_failed_raw and not force)
-    skip_block = ""
-    if not force and not recovery_active:
-        skip_block = f'''if {complete_test}; then
-    echo "Complete fused DEMUX bundle already exists for lib{lib_num}"
-    echo "Skipping (use --force to rerun)"
-    exit 0
-fi
-'''
-
-    shm_interindiv = SHARED_VCF["interindiv_20M"]
-    shm_species = SHARED_VCF["species_20M"]
-    het_argument = (
-        f'--shared_het_vcf {SHARED_VCF["interindiv_het_10M"]} '
-        if het_enabled else "")
-    pileup_argument = (
-        f'--dump_pileup "{prefix_filtered}" '
-        if require_pileup else "")
-    fused_command = (
-        f'{binary} -b "{bam}" -o "{prefix_filtered}" '
-        f'--raw_output_prefix "{prefix_raw}" '
-        f'--shared_vcf {shm_interindiv} '
-        f'--barcodes "{filtered_bc}" -I "{el}" '
-        f'--species_shared_vcf {shm_species} '
-        f'--species_counts_output --species_assignment_output '
-        f'--panel_metadata "{PANEL_METADATA}" '
-        f'--species_panel_mode count_only --dump_selection_audit '
-        f'{het_argument}{pileup_argument}-f --force_recount '
-        f'-t {filtered_threads}')
-    raw_recovery_command = (
-        f'{binary} -b "{bam}" -o "{prefix_raw}" '
-        f'--shared_vcf {shm_interindiv} -I "{el}" '
-        f'--species_shared_vcf {shm_species} '
-        f'--species_counts_output '
-        f'--panel_metadata "{PANEL_METADATA}" '
-        f'--species_panel_mode count_only --skip_assignment '
-        f'-f --force_recount -t {filtered_threads}')
-
-    if force:
-        count_block = f'''echo "=== FUSED FILTERED + RAW DEMUX ({filtered_threads} threads) ==="
-echo "Running: {fused_command}"
-{fused_command}'''
-    elif recovery_active:
-        count_block = f'''if {filtered_test}; then
-    echo "=== RAW-ONLY DEMUX RECOVERY ({filtered_threads} threads) ==="
-    echo "Complete required filtered bundle found; preserving it"
-    echo "Running: {raw_recovery_command}"
-    {raw_recovery_command}
-else
-    echo "Required filtered bundle is incomplete; running one normal fused recount"
-    echo "Running: {fused_command}"
-    {fused_command}
-fi'''
-    else:
-        count_block = f'''echo "=== FUSED FILTERED + RAW DEMUX ({filtered_threads} threads) ==="
-echo "Running: {fused_command}"
-{fused_command}'''
-
-    local_condf_het = get_local_condf_path(lib_num, "interindiv_het_10M")
-    local_condf_species = get_local_condf_path(lib_num, "species_20M")
-    het_condf_copy = (
-        f'if [[ -s "{CONDF_PATHS["interindiv_het_10M"]}" && ! -s "{local_condf_het}" ]]; then cp -p "{CONDF_PATHS["interindiv_het_10M"]}" "{local_condf_het}"; fi\n'
-        if het_enabled else "")
-    symlink_block = (
-        f'echo "=== POST-DEMUX SELF-CONTAINED LINKS ==="\n'
-        f'if [[ ! -s "{local_condf_interindiv}" ]]; then cp -p "{condf_interindiv_source}" "{local_condf_interindiv}"; fi\n'
-        f'{het_condf_copy}'
-        f'if [[ -s "{CONDF_PATHS["species_20M"]}" && ! -s "{local_condf_species}" ]]; then cp -p "{CONDF_PATHS["species_20M"]}" "{local_condf_species}"; fi\n'
-        f'ln -sfn "demux_input_20M.condf" "{prefix_filtered}.condf"\n'
-        f'ln -sfn "demux_input_20M.condf" "{prefix_raw}.condf"\n'
-        f'ln -sfn "$(basename \"{prefix_filtered}.samples\")" "{prefix_raw}.samples"\n'
-        f'ln -sfn "$(basename \"{prefix_filtered}.species_samples\")" "{prefix_raw}.species_samples"\n'
-        f'ln -sfn "$(basename \"{prefix_filtered}.species_condf\")" "{prefix_raw}.species_condf"\n'
-        f'ln -sfn "$(basename \"{prefix_filtered}.species_condf_basis.tsv\")" "{prefix_raw}.species_condf_basis.tsv"\n'
-        f'echo "Local CONDF copies and relative prefix links are ready"')
-
-    out_check_block = "\n".join(
-        f'if [[ ! -s "{path}" ]]; then\n'
-        f'    echo "ERROR: Expected output missing or empty: {path}"\n'
-        f'    MISSING=$((MISSING + 1))\n'
-        f'fi'
-        for path in complete_paths)
-    info = LIB_INFO.get(lib_num, {})
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task={max(16, filtered_threads)}
-#SBATCH --mem=1000G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{demux_exclusive_line}
-{daemon_node_line}
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-
-echo "================================================================"
-echo "STAGE 2 DEMUX: Demux lib{lib_num}"
-echo "  Batch: {info.get('batch', '?')}  Type: {info.get('lib_type', '?')}"
-echo "  Tets: {info.get('tets', '?')}  Dips: {info.get('dips', '?')}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "  HET VCF panel: {'enabled by explicit opt-in' if het_enabled else 'disabled'}"
-echo "  DEMUX threads: {filtered_threads}"
-echo "  Normal counting: one fused filtered/raw traversal"
-echo "  Raw-only recovery: {'enabled when the filtered bundle is complete' if recovery_active else 'disabled'}"
-echo "  Selection audit: enabled"
-echo "  Pileup sidecars: {'required by selected identity stage' if require_pileup else 'not requested'}"
-echo "================================================================"
-
-mkdir -p "{out_dir}"
-{daemon_ready_block}
-{validation_block}
-{skip_block}{count_block}
-
-{symlink_block}
-
-echo "=== OUTPUT VALIDATION ==="
-MISSING=0
-{out_check_block}
-if [[ "${{MISSING}}" -gt 0 ]]; then
-    echo "ERROR: lib{lib_num} demux failed: ${{MISSING}} output files missing"
-    exit 1
-fi
-echo "lib{lib_num} demux completed successfully"
-echo "Finished: $(date)"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as handle:
-        handle.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+def generate_demux_script(lib_num, condf_job_ids=None, force=False, het_enabled=False, individual_only=False, filtered_threads=80, resume_failed_raw=False, require_pileup=False):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_demux_script."""
+    return orchestrator_jobs.generate_demux_script(lib_num, condf_job_ids, force, het_enabled, individual_only, filtered_threads, resume_failed_raw, require_pileup)
 
 
 # =============================================================================
@@ -4258,7 +3534,7 @@ def get_atac_demux_bam(lib_num, args):
     """Return the configured ATAC BAM for one selected library."""
     return os.path.join(
         os.path.abspath(args.atac_demux_atac_root),
-        f"Tet_2025_Multiome-ATAC_{lib_num}", "atac.bam")
+        f"{ATAC_LIB_PREFIX}{lib_num}", "atac.bam")
 
 
 def get_atac_demux_whitelist(lib_num, args):
@@ -4412,118 +3688,8 @@ def _atac_demux_input_errors(inputs):
 
 
 def generate_atac_demux_script(lib_num, args, inputs=None):
-    """Generate one unpinned direct-BCF ATAC demux worker."""
-    inputs = inputs or resolve_atac_demux_inputs(lib_num, args)
-    output_root = os.path.abspath(args.atac_demux_output_root)
-    output_dir = get_atac_demux_dir(lib_num, args)
-    prefix = get_atac_demux_prefix(lib_num, args)
-    log_dir = os.path.join(output_root, "logs")
-    script_dir = os.path.join(output_root, "slurm_scripts")
-    job_name = f"atac_demux_lib{lib_num}"
-    expected = [prefix + suffix for suffix in ATAC_DEMUX_REQUIRED_SUFFIXES]
-
-    input_checks = [
-        (inputs["demux_parallel"], "-x"),
-        *((inputs[label], "-r") for label in (
-            "bam", "bai", "whitelist", "main_vcf", "main_csi", "roster")),
-    ]
-    validation_block = "\n".join(
-        f'if [[ ! -s {shlex.quote(path)} || ! {test_op} {shlex.quote(path)} ]]; then\n'
-        f'    echo "ERROR: Required ATAC demux input missing, empty, or unreadable: {path}" >&2\n'
-        f'    exit 1\n'
-        f'fi'
-        for path, test_op in input_checks)
-    skip_block = ""
-    if not args.force:
-        conditions = " && ".join(
-            f"[[ -s {shlex.quote(path)} ]]" for path in expected)
-        skip_block = (
-            f"if {conditions}; then\n"
-            f'    echo "Complete ATAC demux outputs already exist for lib{lib_num}"\n'
-            f'    echo "Skipping (use --force to rerun)"\n'
-            f"    exit 0\n"
-            f"fi\n")
-
-    command = [
-        inputs["demux_parallel"],
-        "-b", inputs["bam"],
-        "-o", prefix,
-        "-v", inputs["main_vcf"],
-        "--barcodes", inputs["whitelist"],
-        "-I", inputs["roster"],
-        "--qual", str(args.atac_demux_variant_qual),
-        "--doublet_rate", str(args.atac_demux_doublet_rate),
-        "--error_ref", str(args.atac_demux_error_ref),
-        "--error_alt", str(args.atac_demux_error_alt),
-        "--error_sigma", str(args.atac_demux_error_sigma),
-        "--min-mapq", str(args.atac_demux_min_mapq),
-        "--exclude-flags", f"0x{args.atac_demux_exclude_flags:X}",
-        "--n_runner_ups", str(args.atac_demux_runner_ups),
-        "--close_threshold", str(args.atac_demux_close_threshold),
-        "--diagnostics",
-        "--dump_selection_audit",
-        "--disable_conditional",
-        "--force_recount",
-        "--threads", str(args.atac_demux_threads),
-    ]
-    rendered_command = shlex.join(command)
-    output_checks = "\n".join(
-        f'if [[ ! -s {shlex.quote(path)} ]]; then\n'
-        f'    echo "ERROR: Expected ATAC demux output missing or empty: {path}" >&2\n'
-        f'    MISSING=$((MISSING + 1))\n'
-        f'fi'
-        for path in expected)
-
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={args.atac_demux_time}
-#SBATCH --cpus-per-task={args.atac_demux_cpus}
-#SBATCH --mem={args.atac_demux_memory}
-#SBATCH --partition={args.atac_demux_partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{module_block()}
-
-echo "================================================================"
-echo "ATAC_DEMUX: direct-BCF demux lib{lib_num}"
-echo "  BAM: {inputs['bam']}"
-echo "  Whitelist: {inputs['whitelist']}"
-echo "  Roster: {inputs['roster']}"
-echo "  Main BCF: {inputs['main_vcf']}"
-echo "  Output: {prefix}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-echo ""
-
-mkdir -p {shlex.quote(output_dir)}
-
-{validation_block}
-
-{skip_block}{rendered_command}
-
-echo ""
-echo "=== OUTPUT VALIDATION ==="
-MISSING=0
-{output_checks}
-if [[ "${{MISSING}}" -gt 0 ]]; then
-    echo "ERROR: lib{lib_num} ATAC demux failed: ${{MISSING}} output files missing or empty" >&2
-    exit 1
-fi
-
-echo "lib{lib_num} ATAC demux completed successfully"
-echo "Finished: $(date)"
-'''
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    _write_if_changed(script_path, script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_atac_demux_script."""
+    return orchestrator_jobs.generate_atac_demux_script(lib_num, args, inputs)
 
 
 def run_atac_demux(args, lib_nums):
@@ -4603,1415 +3769,100 @@ def run_atac_demux(args, lib_nums):
 # JOINT_DOUBLET: all-library candidate discovery and frozen scoring
 # =============================================================================
 
-JOINT_DOUBLET_TASK_FIELDS = (
-    "library", "output_dir", "rna_barcodes", "rna_features", "rna_matrix",
-    "rna_samples", "rna_assignments", "rna_diagnostics", "rna_runner_ups",
-    "rna_pileup_sites", "rna_pileup_observations", "atac_fragments",
-    "atac_bam", "atac_samples", "atac_assignments", "atac_diagnostics",
-    "atac_runner_ups", "reconciled_assignments", "reconciled_cells",
-    "technical_candidates", "ploidy_calls", "ambient_rates",
-    "ambient_profile", "pool_combinations", "atac_pileup_prefix",
-    "rna_manifest", "atac_manifest", "rna_scores", "atac_scores",
-)
-
-
-def _joint_doublet_runtime_block(modules, commands, python_imports=""):
-    """Return the exact module and executable audit required by cluster policy."""
-    lines = ["module purge"]
-    lines.extend(f"module load {module}" for module in modules)
-    lines.append("module list 2>&1")
-    lines.extend(f"command -v {command}" for command in commands)
-    if python_imports:
-        lines.append(
-            "python3 -c " + shlex.quote(f"import {python_imports}"))
-    return "\n".join(lines)
-
-
-def _joint_doublet_task_records(args, lib_nums, output_root):
-    records = []
-    for lib_num in lib_nums:
-        library = f"lib{lib_num}"
-        output_dir = os.path.join(output_root, library)
-        rna_prefix = get_demux_prefix(lib_num)
-        atac_prefix = get_atac_demux_prefix(lib_num, args)
-        ambient_prefix = get_contam_prefix(
-            lib_num, args.joint_doublet_ambient_condition,
-            args.joint_doublet_ambient_assignment_source)
-        atac_pileup_prefix = os.path.join(
-            output_dir, f"{library}.atac_joint_pileup_v2")
-        records.append({
-            "library": library,
-            "output_dir": output_dir,
-            "rna_barcodes": get_filtered_barcodes(lib_num),
-            "rna_features": get_filtered_features(lib_num),
-            "rna_matrix": get_filtered_matrix(lib_num),
-            "rna_samples": rna_prefix + ".samples",
-            "rna_assignments": rna_prefix + ".assignments",
-            "rna_diagnostics": rna_prefix + ".diagnostics.gz",
-            "rna_runner_ups": rna_prefix + ".runner_ups.gz",
-            "rna_pileup_sites": rna_prefix + ".pileup_sites.tsv.gz",
-            "rna_pileup_observations": rna_prefix + ".pileup_obs.tsv.gz",
-            "atac_fragments": os.path.join(
-                os.path.abspath(args.atac_demux_atac_root),
-                f"Tet_2025_Multiome-ATAC_{lib_num}",
-                "atac_fragments.tsv.gz"),
-            "atac_bam": get_atac_demux_bam(lib_num, args),
-            "atac_samples": atac_prefix + ".samples",
-            "atac_assignments": atac_prefix + ".assignments",
-            "atac_diagnostics": atac_prefix + ".diagnostics.gz",
-            "atac_runner_ups": atac_prefix + ".runner_ups.gz",
-            "reconciled_assignments": os.path.join(
-                os.path.abspath(args.identity_reconciliation_root),
-                "final_assignments", f"{library}.reconciled.assignments"),
-            "reconciled_cells": os.path.join(
-                os.path.abspath(args.identity_reconciliation_root),
-                "decisions", f"{library}.reconciled_cells.tsv.gz"),
-            "technical_candidates": os.path.join(
-                os.path.abspath(args.identity_reconciliation_root),
-                "candidates", f"{library}.technical_multiplet_candidates.tsv.gz"),
-            "ploidy_calls": get_ploidy_calls_path(lib_num),
-            "ambient_rates": ambient_prefix + ".contam_rate",
-            "ambient_profile": ambient_prefix + ".contam_prof",
-            "pool_combinations": os.path.abspath(EXPECTED_POOL_METADATA),
-            "atac_pileup_prefix": atac_pileup_prefix,
-            "rna_manifest": os.path.join(
-                output_dir, f"{library}.rna_joint_manifest.tsv.gz"),
-            "atac_manifest": os.path.join(
-                output_dir, f"{library}.atac_joint_manifest.tsv.gz"),
-            "rna_scores": os.path.join(
-                output_dir, f"{library}.rna_joint_scores.tsv.gz"),
-            "atac_scores": os.path.join(
-                output_dir, f"{library}.atac_joint_scores.tsv.gz"),
-        })
-    return records
-
-
-def _joint_doublet_write_task_manifest(path, records):
-    lines = ["\t".join(JOINT_DOUBLET_TASK_FIELDS)]
-    for record in records:
-        values = [str(record[field]) for field in JOINT_DOUBLET_TASK_FIELDS]
-        if any("\t" in value or "\n" in value for value in values):
-            raise ValueError("joint-doublet task paths cannot contain tabs/newlines")
-        lines.append("\t".join(values))
-    return _write_if_changed(path, "\n".join(lines) + "\n")
-
-
-def _joint_doublet_task_loader(task_manifest):
-    variables = " ".join(JOINT_DOUBLET_TASK_FIELDS)
-    return f'''TASK_MANIFEST={shlex.quote(task_manifest)}
-TASK_LINE="$(awk -v task="$SLURM_ARRAY_TASK_ID" 'NR == task + 2 {{print; exit}}' "$TASK_MANIFEST")"
-if [[ -z "$TASK_LINE" ]]; then
-    echo "ERROR: no task row for SLURM_ARRAY_TASK_ID=$SLURM_ARRAY_TASK_ID" >&2
-    exit 1
-fi
-IFS=$'\\t' read -r {variables} <<< "$TASK_LINE"
-'''
-
-
-def _joint_doublet_array_header(
-        name, log_dir, task_count, cpus, memory, duration, partition):
-    return f'''#!/bin/bash
-#SBATCH --job-name={name}
-#SBATCH --output={log_dir}/{name}_%A_%a.out
-#SBATCH --error={log_dir}/{name}_%A_%a.err
-#SBATCH --array=0-{task_count - 1}
-#SBATCH --time={duration}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={memory}
-#SBATCH --partition={partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-'''
-
-
-def _joint_doublet_write_script(path, content):
-    _write_if_changed(path, content)
-    os.chmod(path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return path
-
-
-def _joint_doublet_render_scripts(args, records, output_root, task_manifest):
-    script_dir = os.path.join(output_root, "slurm_scripts")
-    log_dir = os.path.join(output_root, "logs")
-    os.makedirs(script_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    helper = os.path.join(SOFTWARE_BIN, "identity_reconciliation.py")
-    scorer = os.path.join(SOFTWARE_BIN, "tetra_score_calls")
-    demux = os.path.join(SOFTWARE_BIN, "demux_parallel")
-    task_count = len(records)
-    loader = _joint_doublet_task_loader(task_manifest)
-
-    prepare_name = "joint_doublet_prepare"
-    prepare = _joint_doublet_array_header(
-        prepare_name, log_dir, task_count, args.joint_doublet_prepare_cpus,
-        args.joint_doublet_prepare_memory, args.joint_doublet_time,
-        args.joint_doublet_partition)
-    prepare += _joint_doublet_runtime_block(
-        ("miniforge/3", "genomics-base/latest"),
-        ("python3", "awk", "mkdir"),
-        "argparse,bisect,csv,gzip,math,statistics") + "\n"
-    prepare += loader
-    prepare += f'''
-for required in "$rna_barcodes" "$rna_features" "$rna_matrix" \\
-    "$rna_samples" "$rna_assignments" "$rna_diagnostics" \\
-    "$rna_pileup_sites" "$rna_pileup_observations" "$atac_fragments" \\
-    "$reconciled_assignments" "$reconciled_cells" "$pool_combinations" \\
-    {shlex.quote(helper)}; do
-    if [[ ! -s "$required" ]]; then
-        echo "ERROR: required JOINT_DOUBLET input missing or empty: $required" >&2
-        exit 1
-    fi
-done
-mkdir -p "$output_dir"
-python3 {shlex.quote(helper)} joint-prepare \\
-    --library "$library" \\
-    --rna-barcodes "$rna_barcodes" \\
-    --rna-features "$rna_features" \\
-    --rna-matrix "$rna_matrix" \\
-    --rna-samples "$rna_samples" \\
-    --rna-assignments "$rna_assignments" \\
-    --rna-diagnostics "$rna_diagnostics" \\
-    --rna-runner-ups "$rna_runner_ups" \\
-    --atac-fragments "$atac_fragments" \\
-    --atac-samples "$atac_samples" \\
-    --atac-assignments "$atac_assignments" \\
-    --atac-diagnostics "$atac_diagnostics" \\
-    --atac-runner-ups "$atac_runner_ups" \\
-    --reconciled-assignments "$reconciled_assignments" \\
-    --reconciled-cells "$reconciled_cells" \\
-    --technical-candidates "$technical_candidates" \\
-    --ploidy-calls "$ploidy_calls" \\
-    --ambient-rates "$ambient_rates" \\
-    --ambient-profile "$ambient_profile" \\
-    --pool-combinations "$pool_combinations" \\
-    --max-runner-ups {args.joint_doublet_max_runner_ups} \\
-    --uncertain-llr {args.joint_doublet_uncertain_llr:.17g} \\
-    --output-dir "$output_dir"
-test -s "$output_dir/${{library}}.cell_ledger.tsv.gz"
-test -s "$rna_manifest"
-test -s "$atac_manifest"
-test -s "$output_dir/${{library}}.atac_union_barcodes.tsv"
-'''
-
-    pileup_name = "joint_doublet_atac_pileup"
-    pileup = _joint_doublet_array_header(
-        pileup_name, log_dir, task_count, args.joint_doublet_atac_cpus,
-        args.joint_doublet_atac_memory, args.joint_doublet_time,
-        args.joint_doublet_partition)
-    pileup += _joint_doublet_runtime_block(
-        ("htslib/1.20", "cellbouncer/dev"),
-        ("demux_parallel", "awk")) + "\n"
-    pileup += loader
-    pileup += f'''
-ATAC_PANEL={shlex.quote(os.path.abspath(args.joint_doublet_atac_vcf))}
-ATAC_WHITELIST="$output_dir/${{library}}.atac_union_barcodes.tsv"
-if [[ ! -s "$atac_bam" || ! -s "${{atac_bam}}.bai" || \\
-      ! -s "$ATAC_PANEL" || ! -s "${{ATAC_PANEL}}.csi" ]]; then
-    echo "ATAC pileup inputs unavailable for $library; preserving ATAC as missing evidence"
-    exit 0
-fi
-test -s "$ATAC_WHITELIST"
-'''
-    if not args.force:
-        pileup += '''if [[ -s "${atac_pileup_prefix}.pileup_sites.tsv.gz" &&
-      -s "${atac_pileup_prefix}.pileup_obs.tsv.gz" &&
-      -s "${atac_pileup_prefix}.samples" ]]; then
-    echo "ATAC joint pileup already complete for $library"
-    exit 0
-fi
-'''
-    pileup += f'''{shlex.quote(demux)} \\
-    -b "$atac_bam" \\
-    -o "$atac_pileup_prefix" \\
-    -v "$ATAC_PANEL" \\
-    --barcodes "$ATAC_WHITELIST" \\
-    --qual {args.atac_demux_variant_qual} \\
-    --error_ref {args.atac_demux_error_ref:.17g} \\
-    --error_alt {args.atac_demux_error_alt:.17g} \\
-    --error_sigma {args.atac_demux_error_sigma:.17g} \\
-    --min-mapq {args.atac_demux_min_mapq} \\
-    --exclude-flags 0x{args.atac_demux_exclude_flags:X} \\
-    --disable_conditional \\
-    --skip_assignment \\
-    --force_recount \\
-    --threads {args.joint_doublet_atac_threads} \\
-    --dump_pileup "$atac_pileup_prefix"
-test -s "${{atac_pileup_prefix}}.samples"
-test -s "${{atac_pileup_prefix}}.pileup_sites.tsv.gz"
-test -s "${{atac_pileup_prefix}}.pileup_obs.tsv.gz"
-'''
-
-    rna_name = "joint_doublet_rna_score"
-    rna = _joint_doublet_array_header(
-        rna_name, log_dir, task_count, args.joint_doublet_score_cpus,
-        args.joint_doublet_score_memory, args.joint_doublet_time,
-        args.joint_doublet_partition)
-    rna += _joint_doublet_runtime_block(
-        ("htslib/1.20", "cellbouncer/dev"),
-        ("tetra_score_calls", "awk")) + "\n"
-    rna += loader
-    if not args.force:
-        rna += '''if [[ -s "$rna_scores" ]]; then
-    echo "RNA joint scores already complete for $library"
-    exit 0
-fi
-'''
-    rna += f'''
-for required in "$rna_samples" "$rna_manifest" "$rna_pileup_sites" \\
-    "$rna_pileup_observations" {shlex.quote(scorer)}; do
-    test -s "$required"
-done
-TEMP_ROOT="${{SLURM_TMPDIR:-/tmp}}"
-{shlex.quote(scorer)} \\
-    --joint-doublet-output "$rna_scores" \\
-    --joint-doublet-manifest "$rna_manifest" \\
-    --joint-doublet-temp-dir "$TEMP_ROOT" \\
-    --samples "$rna_samples" \\
-    --pileup-sites "$rna_pileup_sites" \\
-    --pileup-observations "$rna_pileup_observations" \\
-    --libname "$library" \\
-    --modality RNA \\
-    --error_ref {args.joint_doublet_rna_error_ref:.17g} \\
-    --error_alt {args.joint_doublet_rna_error_alt:.17g} \\
-    --min_evidence {args.joint_doublet_min_evidence} \\
-    --max-second-fraction {args.joint_doublet_max_second_fraction:.17g} \\
-    --joint-folds {args.joint_doublet_folds} \\
-    --threads {args.joint_doublet_score_cpus}
-test -s "$rna_scores"
-'''
-
-    atac_name = "joint_doublet_atac_score"
-    atac = _joint_doublet_array_header(
-        atac_name, log_dir, task_count, args.joint_doublet_score_cpus,
-        args.joint_doublet_score_memory, args.joint_doublet_time,
-        args.joint_doublet_partition)
-    atac += _joint_doublet_runtime_block(
-        ("htslib/1.20", "cellbouncer/dev"),
-        ("tetra_score_calls", "awk")) + "\n"
-    atac += loader
-    atac += f'''
-if [[ ! -s "${{atac_pileup_prefix}}.samples" || \\
-      ! -s "${{atac_pileup_prefix}}.pileup_sites.tsv.gz" || \\
-      ! -s "${{atac_pileup_prefix}}.pileup_obs.tsv.gz" ]]; then
-    echo "ATAC joint evidence unavailable for $library; aggregate will retain missing modality"
-    exit 0
-fi
-test -s "$atac_manifest"
-TEMP_ROOT="${{SLURM_TMPDIR:-/tmp}}"
-{shlex.quote(scorer)} \\
-    --joint-doublet-output "$atac_scores" \\
-    --joint-doublet-manifest "$atac_manifest" \\
-    --joint-doublet-temp-dir "$TEMP_ROOT" \\
-    --samples "${{atac_pileup_prefix}}.samples" \\
-    --pileup-sites "${{atac_pileup_prefix}}.pileup_sites.tsv.gz" \\
-    --pileup-observations "${{atac_pileup_prefix}}.pileup_obs.tsv.gz" \\
-    --libname "$library" \\
-    --modality ATAC \\
-    --error_ref {args.joint_doublet_atac_error_ref:.17g} \\
-    --error_alt {args.joint_doublet_atac_error_alt:.17g} \\
-    --min_evidence {args.joint_doublet_min_evidence} \\
-    --max-second-fraction {args.joint_doublet_max_second_fraction:.17g} \\
-    --joint-folds {args.joint_doublet_folds} \\
-    --threads {args.joint_doublet_score_cpus}
-test -s "$atac_scores"
-'''
-
-    gather_name = "joint_doublet_gather"
-    aggregate_root = os.path.join(output_root, "aggregate")
-    library_args = " ".join(shlex.quote(record["library"]) for record in records)
-    gather = f'''#!/bin/bash
-#SBATCH --job-name={gather_name}
-#SBATCH --output={log_dir}/{gather_name}_%j.out
-#SBATCH --error={log_dir}/{gather_name}_%j.err
-#SBATCH --time={args.joint_doublet_time}
-#SBATCH --cpus-per-task={args.joint_doublet_gather_cpus}
-#SBATCH --mem={args.joint_doublet_gather_memory}
-#SBATCH --partition={args.joint_doublet_partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{_joint_doublet_runtime_block(
-    ("miniforge/3", "genomics-base/latest"), ("python3", "mkdir"),
-    "argparse,bisect,csv,gzip,math,statistics")}
-test -s {shlex.quote(helper)}
-mkdir -p {shlex.quote(aggregate_root)}
-python3 {shlex.quote(helper)} joint-aggregate \\
-    --input-root {shlex.quote(output_root)} \\
-    --output-root {shlex.quote(aggregate_root)} \\
-    --libraries {library_args} \\
-    --calibration-library lib{args.joint_doublet_calibration_library}
-test -s {shlex.quote(os.path.join(aggregate_root, 'joint_doublet_cell_ledger.tsv.gz'))}
-test -s {shlex.quote(os.path.join(aggregate_root, 'joint_doublet_candidate_scores.tsv.gz'))}
-test -s {shlex.quote(os.path.join(aggregate_root, 'joint_doublet_library_summary.tsv'))}
-test -s {shlex.quote(os.path.join(aggregate_root, f'library{args.joint_doublet_calibration_library}_calibration.tsv'))}
-'''
-
-    paths = {
-        "prepare": os.path.join(script_dir, prepare_name + ".sbatch"),
-        "atac_pileup": os.path.join(script_dir, pileup_name + ".sbatch"),
-        "rna_score": os.path.join(script_dir, rna_name + ".sbatch"),
-        "atac_score": os.path.join(script_dir, atac_name + ".sbatch"),
-        "gather": os.path.join(script_dir, gather_name + ".sbatch"),
-    }
-    _joint_doublet_write_script(paths["prepare"], prepare)
-    _joint_doublet_write_script(paths["atac_pileup"], pileup)
-    _joint_doublet_write_script(paths["rna_score"], rna)
-    _joint_doublet_write_script(paths["atac_score"], atac)
-    _joint_doublet_write_script(paths["gather"], gather)
-    return paths
-
-
-def _joint_doublet_submit(script_path, output_root, dependency=""):
-    command = ["sbatch", "--parsable", f"--chdir={output_root}"]
-    if dependency:
-        command.append(f"--dependency={dependency}")
-    command.append(script_path)
-    last_detail = ""
-    for attempt in (1, 2):
-        try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, check=False)
-        except OSError as exc:
-            result = None
-            last_detail = str(exc)
-        if result is not None and result.returncode == 0:
-            job_id = result.stdout.strip().split(";", 1)[0]
-            if job_id.isdigit():
-                return job_id
-            last_detail = f"unexpected sbatch response: {result.stdout.strip()!r}"
-        elif result is not None:
-            last_detail = result.stderr.strip() or result.stdout.strip()
-        if attempt == 1:
-            print(f"  WARNING: sbatch attempt 1 failed: {last_detail}; retrying")
-    raise RuntimeError(f"sbatch did not submit {script_path}: {last_detail}")
-
-
-def _joint_doublet_read_task_manifest(path):
-    """Load the deployed task manifest; its row order owns array indexing."""
-    if not os.path.isfile(path) or os.path.getsize(path) == 0:
-        raise ValueError(f"missing JOINT_DOUBLET task manifest: {path}")
-    with open(path, newline="") as handle:
-        reader = csv.DictReader(handle, delimiter="\t")
-        missing = [field for field in JOINT_DOUBLET_TASK_FIELDS
-                   if field not in (reader.fieldnames or [])]
-        if missing:
-            raise ValueError(
-                "JOINT_DOUBLET task manifest lacks fields: "
-                + ", ".join(missing))
-        rows = []
-        for task_index, row in enumerate(reader):
-            record = dict(row)
-            record["_task_index"] = task_index
-            rows.append(record)
-        return rows
-
-
-def _joint_doublet_job_record_path(output_root):
-    return os.path.join(output_root, "joint_doublet_active_jobs.json")
-
-
-def _joint_doublet_valid_job_id(value, label):
-    if value in (None, ""):
-        return None
-    value = str(value).strip()
-    if not value.isdigit():
-        raise ValueError(f"{label} must be a numeric SLURM array/job id")
-    return value
-
-
-def _joint_doublet_resolve_job_ids(args, output_root):
-    """Resolve explicit current-run ids first, then the saved run record."""
-    explicit = {
-        "rna_score": args.joint_doublet_rna_score_job_id,
-        "atac_score": args.joint_doublet_atac_score_job_id,
-        "gather": args.joint_doublet_gather_job_id,
-    }
-    saved = {}
-    record_path = _joint_doublet_job_record_path(output_root)
-    if os.path.isfile(record_path):
-        try:
-            with open(record_path) as handle:
-                payload = json.load(handle)
-            saved = payload.get("jobs", {})
-        except (OSError, ValueError, TypeError) as exc:
-            print(f"  WARNING: could not read {record_path}: {exc}")
-    resolved = {}
-    for key, label in (
-            ("rna_score", "--joint-doublet-rna-score-job-id"),
-            ("atac_score", "--joint-doublet-atac-score-job-id"),
-            ("gather", "--joint-doublet-gather-job-id")):
-        resolved[key] = _joint_doublet_valid_job_id(
-            explicit.get(key) or saved.get(key), label)
-    return resolved
-
-
-def _joint_doublet_write_job_record(output_root, jobs, action):
-    retained = {
-        key: str(value) for key, value in jobs.items()
-        if value not in (None, "")
-    }
-    payload = {
-        "schema_version": "joint_doublet_active_jobs_v1",
-        "orchestrator_release": ORCHESTRATOR_RELEASE,
-        "updated_utc": datetime.now(timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"),
-        "last_action": action,
-        "jobs": retained,
-    }
-    _write_if_changed(
-        _joint_doublet_job_record_path(output_root),
-        json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-
-def _joint_doublet_elapsed_seconds(value):
-    """Parse SLURM elapsed values MM:SS, HH:MM:SS, or D-HH:MM:SS."""
-    value = str(value).strip()
-    days = 0
-    if "-" in value:
-        day_text, value = value.split("-", 1)
-        days = int(day_text)
-    parts = [int(part) for part in value.split(":")]
-    if len(parts) == 3:
-        hours, minutes, seconds = parts
-    elif len(parts) == 2:
-        hours = 0
-        minutes, seconds = parts
-    else:
-        raise ValueError(f"unrecognized SLURM elapsed value: {value!r}")
-    return days * 86400 + hours * 3600 + minutes * 60 + seconds
-
-
-def _joint_doublet_sacct_states(job_ids):
-    """Return {(base_job_id, array_index): (state, elapsed)}."""
-    requested = sorted({str(value) for value in job_ids if value})
-    if not requested:
-        return {}
-    command = [
-        "sacct", "-n", "-P", "-j", ",".join(requested),
-        "-o", "JobID,State,Elapsed"]
-    result = subprocess.run(
-        command, capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            "sacct failed: " + (result.stderr.strip() or result.stdout.strip()))
-    states = {}
-    requested_set = set(requested)
-    for line in result.stdout.splitlines():
-        fields = line.split("|")
-        if len(fields) < 3:
-            continue
-        match = re.fullmatch(r"([0-9]+)_([0-9]+)", fields[0].strip())
-        if not match or match.group(1) not in requested_set:
-            continue
-        state = fields[1].strip().split()[0].rstrip("+")
-        states[(match.group(1), int(match.group(2)))] = (
-            state, fields[2].strip())
-    return states
-
-
-def _joint_doublet_squeue_tasks(job_id):
-    """Return active array elements as (job_id, index, state, elapsed)."""
-    result = subprocess.run(
-        ["squeue", "-h", "-r", "-j", str(job_id),
-         "-o", "%i|%T|%M"],
-        capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            "squeue failed: " + (result.stderr.strip() or result.stdout.strip()))
-    rows = []
-    for line in result.stdout.splitlines():
-        fields = line.split("|")
-        if len(fields) != 3:
-            continue
-        task_id = fields[0].strip()
-        match = re.fullmatch(re.escape(str(job_id)) + r"_([0-9]+)", task_id)
-        if match:
-            rows.append((task_id, int(match.group(1)),
-                         fields[1].strip(), fields[2].strip()))
-    return rows
-
-
-def _joint_doublet_job_active(job_id):
-    if not job_id:
-        return False
-    result = subprocess.run(
-        ["squeue", "-h", "-j", str(job_id), "-o", "%i"],
-        capture_output=True, text=True, check=False)
-    return result.returncode == 0 and bool(result.stdout.strip())
-
-
-def _joint_doublet_existing_records(output_root, lib_nums):
-    manifest = os.path.join(output_root, "joint_doublet_tasks.tsv")
-    records = _joint_doublet_read_task_manifest(manifest)
-    selected = {f"lib{value}" for value in lib_nums}
-    return [record for record in records if record["library"] in selected]
-
-
-def _joint_doublet_status(args, records, output_root, jobs):
-    score_jobs = [jobs.get("rna_score"), jobs.get("atac_score")]
-    states = _joint_doublet_sacct_states(score_jobs)
-    rna_complete = []
-    atac_complete = []
-    paired_complete = []
-    print("library\tRNA_job\tRNA_file\tATAC_job\tATAC_file\tpaired_complete")
-    for record in records:
-        task_index = record["_task_index"]
-        rna_state = states.get(
-            (jobs.get("rna_score"), task_index), ("UNKNOWN", ""))[0]
-        atac_state = states.get(
-            (jobs.get("atac_score"), task_index), ("UNKNOWN", ""))[0]
-        rna_file = os.path.isfile(record["rna_scores"]) and os.path.getsize(
-            record["rna_scores"]) > 0
-        atac_file = os.path.isfile(record["atac_scores"]) and os.path.getsize(
-            record["atac_scores"]) > 0
-        rna_ready = rna_state == "COMPLETED" and rna_file
-        atac_ready = atac_state == "COMPLETED" and atac_file
-        paired = rna_ready and atac_ready
-        library = record["library"]
-        if rna_ready:
-            rna_complete.append(library)
-        if atac_ready:
-            atac_complete.append(library)
-        if paired:
-            paired_complete.append(library)
-        print(
-            f"{library}\t{rna_state}\t{int(rna_file)}\t"
-            f"{atac_state}\t{int(atac_file)}\t{int(paired)}")
-    print()
-    print("RNA_COMPLETE=" + ",".join(rna_complete))
-    print("ATAC_COMPLETE=" + ",".join(atac_complete))
-    print("PAIRED_COMPLETE=" + ",".join(paired_complete))
-    calibration_name = f"lib{args.joint_doublet_calibration_library}"
-    print("CALIBRATION_RNA_READY=" + str(calibration_name in rna_complete))
-    print("CALIBRATION_ATAC_READY=" + str(calibration_name in atac_complete))
-    _joint_doublet_write_job_record(output_root, jobs, "STATUS")
-    return 0
-
-
-def _joint_doublet_trim(args, records, output_root, jobs):
-    if args.joint_doublet_min_running_hours < 0:
-        raise ValueError("--joint-doublet-min-running-hours must be nonnegative")
-    protected = set(args.joint_doublet_protected_libraries or []) | {25}
-    threshold = args.joint_doublet_min_running_hours * 3600.0
-    task_to_library = {
-        record["_task_index"]: int(record["library"][3:])
-        for record in records}
-    modalities = (
-        ("RNA", jobs.get("rna_score")),
-        ("ATAC", jobs.get("atac_score")))
-    if args.joint_doublet_trim_modality != "BOTH":
-        modalities = tuple(
-            item for item in modalities
-            if item[0] == args.joint_doublet_trim_modality)
-    to_cancel = []
-    print("decision\tmodality\tlibrary\tjob_task\tstate\telapsed\treason")
-    for modality, job_id in modalities:
-        if not job_id:
-            raise ValueError(
-                f"{modality} trim requires its JOINT_DOUBLET score job id")
-        for task_id, task_index, state, elapsed in _joint_doublet_squeue_tasks(job_id):
-            library = task_to_library.get(task_index)
-            if library is None:
-                print(
-                    f"KEEP\t{modality}\tUNKNOWN\t{task_id}\t{state}\t"
-                    f"{elapsed}\tTASK_NOT_IN_MANIFEST")
-                continue
-            if library in protected:
-                decision, reason = "KEEP", "PROTECTED_LIBRARY"
-            elif state == "COMPLETING":
-                decision, reason = "KEEP", "COMPLETING"
-            elif state == "RUNNING":
-                try:
-                    old_enough = _joint_doublet_elapsed_seconds(elapsed) >= threshold
-                except ValueError:
-                    decision, reason = (
-                        "KEEP", "UNPARSEABLE_ELAPSED_LEFT_ALONE")
-                else:
-                    if old_enough:
-                        decision, reason = "KEEP", "AT_OR_ABOVE_THRESHOLD"
-                    else:
-                        decision, reason = "CANCEL", "BELOW_THRESHOLD"
-            elif state in {"PENDING", "CONFIGURING"}:
-                decision, reason = "CANCEL", "NOT_STARTED"
-            else:
-                decision, reason = "KEEP", "STATE_LEFT_ALONE"
-            print(
-                f"{decision}\t{modality}\tlib{library}\t{task_id}\t"
-                f"{state}\t{elapsed}\t{reason}")
-            if decision == "CANCEL":
-                to_cancel.append(task_id)
-    if not args.submit:
-        print(f"Dry run: {len(to_cancel)} task(s) would be cancelled")
-        return 0
-    if to_cancel:
-        result = subprocess.run(
-            ["scancel"] + to_cancel,
-            capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            raise RuntimeError(
-                "scancel failed: "
-                + (result.stderr.strip() or result.stdout.strip()))
-        print(f"Cancelled {len(to_cancel)} JOINT_DOUBLET task(s)")
-        gather_id = jobs.get("gather")
-        if gather_id and _joint_doublet_job_active(gather_id):
-            result = subprocess.run(
-                ["scancel", gather_id],
-                capture_output=True, text=True, check=False)
-            if result.returncode == 0:
-                print(f"Cancelled obsolete full gather {gather_id}")
-            else:
-                print(
-                    f"  WARNING: could not cancel gather {gather_id}: "
-                    + (result.stderr.strip() or result.stdout.strip()))
-    _joint_doublet_write_job_record(output_root, jobs, "TRIM")
-    return 0
-
-
-def _joint_doublet_partial_worker(args, records, output_root, jobs):
-    if not jobs.get("rna_score") or not jobs.get("atac_score"):
-        raise ValueError(
-            "PARTIAL_GATHER_WORKER requires RNA and ATAC score job ids")
-    partial_root = os.path.abspath(args.joint_doublet_partial_output_root)
-    os.makedirs(partial_root, exist_ok=True)
-    states = _joint_doublet_sacct_states(
-        [jobs["rna_score"], jobs["atac_score"]])
-    selected = []
-    status_lines = [
-        "library\trna_state\trna_file\tatac_state\tatac_file\tselected"]
-    for record in records:
-        task_index = record["_task_index"]
-        rna_state = states.get(
-            (jobs["rna_score"], task_index), ("UNKNOWN", ""))[0]
-        atac_state = states.get(
-            (jobs["atac_score"], task_index), ("UNKNOWN", ""))[0]
-        rna_file = os.path.isfile(record["rna_scores"]) and os.path.getsize(
-            record["rna_scores"]) > 0
-        atac_file = os.path.isfile(record["atac_scores"]) and os.path.getsize(
-            record["atac_scores"]) > 0
-        paired = (
-            rna_state == "COMPLETED" and rna_file and
-            atac_state == "COMPLETED" and atac_file)
-        if paired:
-            selected.append(record["library"])
-        status_lines.append(
-            f"{record['library']}\t{rna_state}\t{int(rna_file)}\t"
-            f"{atac_state}\t{int(atac_file)}\t{int(paired)}")
-    _write_if_changed(
-        os.path.join(partial_root, "partial_gather_selection.tsv"),
-        "\n".join(status_lines) + "\n")
-    calibration_name = f"lib{args.joint_doublet_calibration_library}"
-    if calibration_name not in selected:
-        raise ValueError(
-            f"Library {args.joint_doublet_calibration_library} lacks completed "
-            "RNA+ATAC scores; paired calibrated "
-            "partial gather cannot run")
-    if not selected:
-        raise ValueError("no paired-complete JOINT_DOUBLET libraries found")
-    helper = os.path.join(SOFTWARE_BIN, "identity_reconciliation.py")
-    command = [
-        sys.executable, helper, "joint-aggregate",
-        "--input-root", output_root,
-        "--output-root", partial_root,
-        "--libraries"] + selected + [
-            "--calibration-library", calibration_name]
-    print("PARTIAL_GATHER_LIBRARIES=" + ",".join(selected))
-    print("PARTIAL_GATHER_OUTPUT_ROOT=" + partial_root)
-    result = subprocess.run(command, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"joint-aggregate exited with status {result.returncode}")
-    required = (
-        "joint_doublet_cell_ledger.tsv.gz",
-        "joint_doublet_candidate_scores.tsv.gz",
-        "joint_doublet_library_summary.tsv",
-        f"library{args.joint_doublet_calibration_library}_calibration.tsv")
-    missing = [name for name in required
-               if not os.path.isfile(os.path.join(partial_root, name)) or
-               os.path.getsize(os.path.join(partial_root, name)) == 0]
-    if missing:
-        raise RuntimeError(
-            "partial gather did not create: " + ", ".join(missing))
-    print("PARTIAL_GATHER_COMPLETE")
-    return 0
-
-
-def _joint_doublet_partial_submit(args, records, output_root, jobs, lib_nums):
-    if not jobs.get("rna_score") or not jobs.get("atac_score"):
-        raise ValueError(
-            "PARTIAL_GATHER requires --joint-doublet-rna-score-job-id and "
-            "--joint-doublet-atac-score-job-id, or a saved active-job record")
-    calibration_name = f"lib{args.joint_doublet_calibration_library}"
-    calibration_record = next(
-        (record for record in records if record["library"] == calibration_name),
-        None)
-    if calibration_record is None:
-        raise ValueError(
-            "PARTIAL_GATHER requires the selected calibration library in "
-            "--libraries")
-    calibration_index = calibration_record["_task_index"]
-    calibration_states = _joint_doublet_sacct_states([jobs["atac_score"]])
-    calibration_state = calibration_states.get(
-        (jobs["atac_score"], calibration_index), ("UNKNOWN", ""))[0]
-    calibration_file = calibration_record["atac_scores"]
-    calibration_file_ready = (
-        os.path.isfile(calibration_file) and os.path.getsize(calibration_file) > 0)
-    calibration_task = f"{jobs['atac_score']}_{calibration_index}"
-    active_states = {"PENDING", "CONFIGURING", "RUNNING", "COMPLETING"}
-    if calibration_state == "COMPLETED":
-        if not calibration_file_ready:
-            raise ValueError(
-                f"Calibration-library ATAC task {calibration_task} completed but its "
-                f"score file is missing or empty: {calibration_file}")
-        dependency = ""
-        calibration_note = (
-            f"already complete ({calibration_task}); submitting immediately")
-    elif calibration_state in active_states:
-        dependency = f"afterok:{calibration_task}"
-        calibration_note = (
-            f"active ({calibration_task}, {calibration_state}); waiting with "
-            f"{dependency}")
-    elif calibration_state == "UNKNOWN" and calibration_file_ready:
-        dependency = ""
-        calibration_note = (
-            f"output already present; SLURM history unavailable for "
-            f"{calibration_task}; submitting immediately")
-    else:
-        raise ValueError(
-            f"Calibration-library ATAC calibration is not usable: task "
-            f"{calibration_task} state={calibration_state}, "
-            f"score_file_ready={int(calibration_file_ready)}, "
-            f"score_file={calibration_file}")
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    partial_root = os.path.abspath(
-        args.joint_doublet_partial_output_root or os.path.join(
-            output_root, "partial_gathers", f"paired_{timestamp}"))
-    script_dir = os.path.join(output_root, "slurm_scripts")
-    log_dir = os.path.join(output_root, "logs")
-    os.makedirs(script_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    script_path = os.path.join(
-        script_dir, f"joint_doublet_partial_gather_{timestamp}.sbatch")
-    orchestrator = os.path.abspath(__file__)
-    worker_command = [
-        "python3", orchestrator,
-        "--stage", JOINT_DOUBLET_STAGE,
-        "--libraries"] + [str(value) for value in lib_nums] + [
-        "--joint-doublet-action", "PARTIAL_GATHER_WORKER",
-        "--joint-doublet-output-root", output_root,
-        "--joint-doublet-partial-output-root", partial_root,
-        "--joint-doublet-rna-score-job-id", jobs["rna_score"],
-        "--joint-doublet-atac-score-job-id", jobs["atac_score"],
-        "--analysis-output-root", os.path.abspath(args.analysis_output_root)]
-    script = f'''#!/bin/bash
-#SBATCH --job-name=joint_doublet_partial
-#SBATCH --output={log_dir}/joint_doublet_partial_%j.out
-#SBATCH --error={log_dir}/joint_doublet_partial_%j.err
-#SBATCH --time={args.joint_doublet_time}
-#SBATCH --cpus-per-task={args.joint_doublet_gather_cpus}
-#SBATCH --mem={args.joint_doublet_gather_memory}
-#SBATCH --partition={args.joint_doublet_partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{_joint_doublet_runtime_block(
-    ("miniforge/3", "genomics-base/latest"), ("python3",),
-    "argparse,bisect,csv,gzip,math,statistics")}
-{" ".join(shlex.quote(value) for value in worker_command)}
-'''
-    _joint_doublet_write_script(script_path, script)
-    print("JOINT_DOUBLET PARTIAL_GATHER")
-    print("  Selection: paired-complete libraries at worker start")
-    print(f"  Calibration status: {calibration_note}")
-    print(f"  Calibration dependency: {dependency or 'none'}")
-    print(f"  Partial output root: {partial_root}")
-    print(f"  Script: {script_path}")
-    if not args.submit:
-        print("  Dry run: script rendered; no job submitted")
-        return 0
-    partial_job = _joint_doublet_submit(
-        script_path, output_root, dependency)
-    jobs = dict(jobs)
-    jobs["partial_gather"] = partial_job
-    _joint_doublet_write_job_record(output_root, jobs, "PARTIAL_GATHER")
-    print(f"  Submitted partial_gather={partial_job}")
-    return 0
-
-
-def _joint_doublet_analysis_paths(args):
-    gather_root = os.path.abspath(
-        args.joint_doublet_partial_output_root or "")
-    if not args.joint_doublet_partial_output_root:
-        raise ValueError(
-            "ANALYZE requires --joint-doublet-partial-output-root pointing "
-            "to one completed gather")
-    analysis_root = os.path.abspath(
-        args.joint_doublet_analysis_output_root or os.path.join(
-            gather_root, "post_gather_analysis"))
-    return gather_root, analysis_root
-
-
-def _joint_doublet_analysis_validate_inputs(gather_root, calibration_library):
-    required = (
-        "joint_doublet_cell_ledger.tsv.gz",
-        "joint_doublet_candidate_scores.tsv.gz",
-        "joint_doublet_library_summary.tsv",
-        f"library{calibration_library}_calibration.tsv")
-    missing = [
-        os.path.join(gather_root, name) for name in required
-        if not os.path.isfile(os.path.join(gather_root, name)) or
-        os.path.getsize(os.path.join(gather_root, name)) == 0]
-    if missing:
-        raise ValueError(
-            "ANALYZE gather is incomplete; missing or empty: "
-            + ", ".join(missing))
-
-
-def _joint_doublet_analysis_worker(args):
-    gather_root, analysis_root = _joint_doublet_analysis_paths(args)
-    _joint_doublet_analysis_validate_inputs(
-        gather_root, args.joint_doublet_calibration_library)
-    os.makedirs(analysis_root, exist_ok=True)
-    helper = os.path.join(SOFTWARE_BIN, "identity_reconciliation.py")
-    command = [
-        sys.executable, helper, "joint-analyze",
-        "--input-root", gather_root,
-        "--output-root", analysis_root]
-    print("JOINT_DOUBLET_ANALYSIS_INPUT_ROOT=" + gather_root)
-    print("JOINT_DOUBLET_ANALYSIS_OUTPUT_ROOT=" + analysis_root)
-    result = subprocess.run(command, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"joint-analyze exited with status {result.returncode}")
-    required = (
-        "JOINT_DOUBLET_ANALYSIS_COMPLETE",
-        "joint_doublet_post_gather_report.md",
-        "joint_doublet_library_diagnostics.tsv",
-        "joint_doublet_cell_diagnostics.tsv.gz",
-        "joint_doublet_candidate_status_summary.tsv",
-        "joint_doublet_stratified_summary.tsv",
-        "joint_doublet_ranked_review_cells.tsv.gz",
-        "joint_doublet_analysis_manifest.json")
-    missing = [name for name in required
-               if not os.path.isfile(os.path.join(analysis_root, name)) or
-               os.path.getsize(os.path.join(analysis_root, name)) == 0]
-    if missing:
-        raise RuntimeError(
-            "post-gather analysis did not create: " + ", ".join(missing))
-    print("JOINT_DOUBLET_ANALYSIS_COMPLETE")
-    return 0
-
-
-def _joint_doublet_analysis_submit(args, output_root, lib_nums):
-    gather_root, analysis_root = _joint_doublet_analysis_paths(args)
-    _joint_doublet_analysis_validate_inputs(
-        gather_root, args.joint_doublet_calibration_library)
-    script_dir = os.path.join(output_root, "slurm_scripts")
-    log_dir = os.path.join(output_root, "logs")
-    os.makedirs(script_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    script_path = os.path.join(
-        script_dir, f"joint_doublet_analysis_{timestamp}.sbatch")
-    orchestrator = os.path.abspath(__file__)
-    worker_command = [
-        "python3", orchestrator,
-        "--stage", JOINT_DOUBLET_STAGE,
-        "--libraries"] + [str(value) for value in lib_nums] + [
-        "--joint-doublet-action", "ANALYZE_WORKER",
-        "--joint-doublet-output-root", output_root,
-        "--joint-doublet-partial-output-root", gather_root,
-        "--joint-doublet-analysis-output-root", analysis_root,
-        "--analysis-output-root", os.path.abspath(args.analysis_output_root)]
-    script = f'''#!/bin/bash
-#SBATCH --job-name=joint_doublet_analysis
-#SBATCH --output={log_dir}/joint_doublet_analysis_%j.out
-#SBATCH --error={log_dir}/joint_doublet_analysis_%j.err
-#SBATCH --time={args.joint_doublet_time}
-#SBATCH --cpus-per-task={args.joint_doublet_analysis_cpus}
-#SBATCH --mem={args.joint_doublet_analysis_memory}
-#SBATCH --partition={args.joint_doublet_partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{_joint_doublet_runtime_block(
-    ("miniforge/3", "genomics-base/latest"), ("python3",),
-    "argparse,bisect,csv,gzip,json,math,statistics")}
-{" ".join(shlex.quote(value) for value in worker_command)}
-'''
-    _joint_doublet_write_script(script_path, script)
-    print("JOINT_DOUBLET ANALYZE")
-    print("  Mode: one-pass post-gather diagnostics; no BAM/fragment rescoring")
-    print(f"  Gather input root: {gather_root}")
-    print(f"  Analysis output root: {analysis_root}")
-    print(f"  Script: {script_path}")
-    if not args.submit:
-        print("  Dry run: script rendered; no job submitted")
-        return 0
-    analysis_job = _joint_doublet_submit(script_path, output_root)
-    print(f"  Submitted analysis={analysis_job}")
-    return 0
-
-
-def _joint_doublet_scheduler_resource_errors(args):
-    errors = []
-    for option in (
-            "joint_doublet_prepare_cpus", "joint_doublet_atac_cpus",
-            "joint_doublet_score_cpus", "joint_doublet_gather_cpus",
-            "joint_doublet_analysis_cpus",
-            "joint_doublet_validation_worker_cpus",
-            "joint_doublet_repair_cpus", "joint_doublet_repair_threads"):
-        if getattr(args, option) < 1 or getattr(args, option) > 256:
-            errors.append("--" + option.replace("_", "-") +
-                          " must be in [1,256]")
-    if args.joint_doublet_repair_threads > args.joint_doublet_repair_cpus:
-        errors.append(
-            "--joint-doublet-repair-threads cannot exceed repair CPUs")
-    for option in (
-            "joint_doublet_prepare_memory", "joint_doublet_atac_memory",
-            "joint_doublet_score_memory", "joint_doublet_gather_memory",
-            "joint_doublet_analysis_memory",
-            "joint_doublet_validation_worker_memory",
-            "joint_doublet_repair_memory"):
-        if not re.fullmatch(r"[1-9][0-9]*[KMGTP]", str(
-                getattr(args, option)).upper()):
-            errors.append("--" + option.replace("_", "-") +
-                          " must be a Slurm memory token such as 128G")
-    if not re.fullmatch(
-            r"(?:[0-9]+-)?[0-9]{2}:[0-9]{2}:[0-9]{2}",
-            args.joint_doublet_time):
-        errors.append(
-            "--joint-doublet-time must be a Slurm duration such as 7-00:00:00")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+",
-                        args.joint_doublet_partition):
-        errors.append("--joint-doublet-partition contains unsafe characters")
-    return errors
-
-
-def _joint_doublet_model_parameter_errors(args):
-    errors = []
-    if not 0 < args.joint_doublet_max_second_fraction <= 1:
-        errors.append("--joint-doublet-max-second-fraction must be in (0,1]")
-    if args.joint_doublet_min_evidence < 0:
-        errors.append("--joint-doublet-min-evidence must be nonnegative")
-    for label, ref_error, alt_error in (
-            ("RNA", args.joint_doublet_rna_error_ref,
-             args.joint_doublet_rna_error_alt),
-            ("ATAC", args.joint_doublet_atac_error_ref,
-             args.joint_doublet_atac_error_alt)):
-        if (not 0 <= ref_error <= 1 or not 0 <= alt_error <= 1 or
-                ref_error + alt_error >= 1):
-            errors.append(
-                f"JOINT_DOUBLET {label} errors must be in [0,1] and sum below 1")
-    return errors
-
-
-def _joint_doublet_option_errors(args):
-    errors = (_joint_doublet_scheduler_resource_errors(args) +
-              _joint_doublet_model_parameter_errors(args))
-    for option, value in (
-            ("--joint-doublet-output-root", args.joint_doublet_output_root),
-            ("--joint-doublet-atac-vcf", args.joint_doublet_atac_vcf)):
-        if not value or not os.path.isabs(value):
-            errors.append(f"{option} must be an absolute path")
-    if args.joint_doublet_atac_threads < 2:
-        errors.append("--joint-doublet-atac-threads must be at least 2")
-    if args.joint_doublet_atac_cpus < args.joint_doublet_atac_threads:
-        errors.append(
-            "--joint-doublet-atac-cpus must be at least --joint-doublet-atac-threads")
-    if args.joint_doublet_folds < 2:
-        errors.append("--joint-doublet-folds must be at least 2")
-    if args.joint_doublet_max_runner_ups < 1:
-        errors.append("--joint-doublet-max-runner-ups must be positive")
-    return errors
-
-
-def _joint_doublet_validation_action(args, lib_nums):
-    """Invoke the validation control plane from one explicit tool root."""
-    helper_root = os.path.abspath(
-        args.joint_doublet_tool_bin_root or os.path.dirname(__file__))
-    helper = os.path.join(helper_root, "joint_doublet_validation.py")
-    if not os.path.isfile(helper):
-        raise ValueError(
-            "validation helper is absent from --joint-doublet-tool-bin-root: " + helper)
-    action = args.joint_doublet_action
-    mapped = {
-        "VALIDATION_PREFLIGHT": "preflight",
-        "VALIDATE_EXISTING": "run-stage",
-        "DERIVATIVE_RESCORE": "run-stage",
-        "REPAIR_MOLECULE_SIDECARS": "run-repair",
-        "DERIVATIVE_STATUS": "status",
-        "DERIVATIVE_RESUME": "resume",
-        "VALIDATION_FINALIZE": "finalize-checkpoint",
-        "NO_RESCORE_REANALYSIS": "no-rescore-reanalysis",
-        "NO_RESCORE_STATUS": "no-rescore-status",
-        "TARGETED_BENCHMARK_LAUNCH": "targeted-benchmark-launch",
-        "TARGETED_BENCHMARK_STATUS": "targeted-benchmark-status",
-        "TARGETED_BENCHMARK_RESUME": "targeted-benchmark-resume",
-        "TARGETED_REPROJECT": "targeted-reproject",
-        "TARGETED_LAUNCH": "targeted-launch",
-        "TARGETED_STATUS": "targeted-status",
-        "TARGETED_RESUME": "targeted-resume",
-    }[action]
-    command = [sys.executable, helper, mapped]
-    targeted_mapped = {
-        "targeted-benchmark-launch", "targeted-benchmark-status",
-        "targeted-benchmark-resume", "targeted-reproject",
-        "targeted-launch", "targeted-status", "targeted-resume",
-    }
-    if mapped not in {"no-rescore-reanalysis", "no-rescore-status"} | \
-            targeted_mapped:
-        command.extend([
-            "--validation-root", os.path.abspath(
-                args.joint_doublet_validation_root or "")])
-    if mapped == "preflight":
-        required = {
-            "--joint-doublet-source-output-root":
-                args.joint_doublet_source_output_root,
-            "--joint-doublet-partial-output-root":
-                args.joint_doublet_partial_output_root,
-            "--joint-doublet-validation-root":
-                args.joint_doublet_validation_root,
-        }
-        missing = [name for name, value in required.items()
-                   if not value or not os.path.isabs(value)]
-        if missing:
-            raise ValueError("absolute paths required: " + ", ".join(missing))
-        command.extend([
-            "--libraries", *[str(value) for value in lib_nums],
-            "--source-output-root", args.joint_doublet_source_output_root,
-            "--partial-output-root", args.joint_doublet_partial_output_root,
-            "--calibration-library", str(args.joint_doublet_calibration_library),
-            "--evidence-mode", args.joint_doublet_evidence_mode,
-        ])
-        if args.joint_doublet_heldout_libraries:
-            command.extend(["--heldout-libraries", *[
-                str(value) for value in args.joint_doublet_heldout_libraries]])
-        if args.joint_doublet_regression_libraries:
-            command.extend(["--regression-libraries", *[
-                str(value) for value in args.joint_doublet_regression_libraries]])
-    elif mapped == "run-stage":
-        required = {
-            "--joint-doublet-source-output-root":
-                args.joint_doublet_source_output_root,
-            "--joint-doublet-output-root": args.joint_doublet_output_root,
-            "--joint-doublet-validation-root":
-                args.joint_doublet_validation_root,
-            "--joint-doublet-tool-bin-root": args.joint_doublet_tool_bin_root,
-        }
-        if action == "VALIDATE_EXISTING":
-            required["--joint-doublet-partial-output-root"] = \
-                args.joint_doublet_partial_output_root
-        missing = [name for name, value in required.items()
-                   if not value or not os.path.isabs(value)]
-        if missing:
-            raise ValueError("absolute paths required: " + ", ".join(missing))
-        command.extend([
-            "--workflow-action", action,
-            "--libraries", *[str(value) for value in lib_nums],
-            "--source-output-root", args.joint_doublet_source_output_root,
-            "--stage-root", args.joint_doublet_output_root,
-            "--tool-bin-root", args.joint_doublet_tool_bin_root,
-            "--calibration-library", str(args.joint_doublet_calibration_library),
-            "--evidence-mode", args.joint_doublet_evidence_mode,
-            "--score-cpus", str(args.joint_doublet_score_cpus),
-            "--score-memory", args.joint_doublet_score_memory,
-            "--score-max-concurrent", str(args.joint_doublet_score_max_concurrent),
-            "--worker-cpus", str(args.joint_doublet_validation_worker_cpus),
-            "--worker-memory", args.joint_doublet_validation_worker_memory,
-            "--worker-max-concurrent",
-                str(args.joint_doublet_validation_max_concurrent),
-            "--gather-cpus", str(args.joint_doublet_gather_cpus),
-            "--gather-memory", args.joint_doublet_gather_memory,
-            "--analysis-cpus", str(args.joint_doublet_analysis_cpus),
-            "--analysis-memory", args.joint_doublet_analysis_memory,
-            "--time", args.joint_doublet_time,
-            "--partition", args.joint_doublet_partition,
-        ])
-        if args.joint_doublet_partial_output_root:
-            command.extend(["--partial-output-root",
-                            args.joint_doublet_partial_output_root])
-        if args.joint_doublet_heldout_libraries:
-            command.extend(["--heldout-libraries", *map(
-                str, args.joint_doublet_heldout_libraries)])
-        if args.joint_doublet_regression_libraries:
-            command.extend(["--regression-libraries", *map(
-                str, args.joint_doublet_regression_libraries)])
-        if args.joint_doublet_frozen_spec:
-            command.extend(["--frozen-spec", args.joint_doublet_frozen_spec])
-        if args.joint_doublet_temp_root:
-            command.extend(["--temp-root", args.joint_doublet_temp_root])
-        if args.submit:
-            command.append("--submit")
-    elif mapped == "run-repair":
-        required = {
-            "--joint-doublet-output-root": args.joint_doublet_output_root,
-            "--joint-doublet-validation-root": args.joint_doublet_validation_root,
-            "--joint-doublet-repair-plan": args.joint_doublet_repair_plan,
-            "--joint-doublet-tool-bin-root": args.joint_doublet_tool_bin_root,
-        }
-        missing = [name for name, value in required.items()
-                   if not value or not os.path.isabs(value)]
-        if missing:
-            raise ValueError("absolute paths required: " + ", ".join(missing))
-        command.extend([
-            "--libraries", *[str(value) for value in lib_nums],
-            "--stage-root", args.joint_doublet_output_root,
-            "--repair-plan", args.joint_doublet_repair_plan,
-            "--tool-bin-root", args.joint_doublet_tool_bin_root,
-            "--repair-cpus", str(args.joint_doublet_repair_cpus),
-            "--repair-threads", str(args.joint_doublet_repair_threads),
-            "--repair-memory", args.joint_doublet_repair_memory,
-            "--repair-max-concurrent", str(args.joint_doublet_repair_max_concurrent),
-            "--time", args.joint_doublet_time,
-            "--partition", args.joint_doublet_partition,
-        ])
-        if args.joint_doublet_temp_root:
-            command.extend(["--temp-root", args.joint_doublet_temp_root])
-        if args.submit:
-            command.append("--submit")
-    elif mapped == "no-rescore-reanalysis":
-        required = {
-            "--joint-doublet-source-output-root":
-                args.joint_doublet_source_output_root,
-            "--joint-doublet-partial-output-root":
-                args.joint_doublet_partial_output_root,
-            "--joint-doublet-task-search-root":
-                args.joint_doublet_task_search_root,
-            "--joint-doublet-output-root": args.joint_doublet_output_root,
-            "--joint-doublet-targeted-output-root":
-                args.joint_doublet_targeted_output_root,
-            "--joint-doublet-tool-bin-root": args.joint_doublet_tool_bin_root,
-            "--joint-doublet-frozen-spec": args.joint_doublet_frozen_spec,
-        }
-        missing = [name for name, value in required.items()
-                   if not value or not os.path.isabs(value)]
-        if missing:
-            raise ValueError("absolute paths required: " + ", ".join(missing))
-        command.extend([
-            "--workflow-action", action,
-            "--libraries", *[str(value) for value in lib_nums],
-            "--source-output-root", args.joint_doublet_source_output_root,
-            "--partial-output-root", args.joint_doublet_partial_output_root,
-            "--task-search-root", args.joint_doublet_task_search_root,
-            "--stage-root", args.joint_doublet_output_root,
-            "--targeted-output-root", args.joint_doublet_targeted_output_root,
-            "--tool-bin-root", args.joint_doublet_tool_bin_root,
-            "--frozen-spec", args.joint_doublet_frozen_spec,
-            "--frozen-comparisons", args.joint_doublet_frozen_comparisons or args.joint_doublet_frozen_spec,
-            "--targeted-input-manifest", args.joint_doublet_targeted_input_manifest or "",
-            "--calibration-library", str(args.joint_doublet_calibration_library),
-            "--evidence-mode", args.joint_doublet_evidence_mode,
-            "--analysis-cpus", str(args.joint_doublet_analysis_cpus),
-            "--analysis-memory", args.joint_doublet_analysis_memory,
-            "--score-cpus", str(args.joint_doublet_score_cpus),
-            "--score-memory", args.joint_doublet_score_memory,
-            "--worker-cpus", str(args.joint_doublet_validation_worker_cpus),
-            "--worker-memory", args.joint_doublet_validation_worker_memory,
-            "--gather-cpus", str(args.joint_doublet_gather_cpus),
-            "--gather-memory", args.joint_doublet_gather_memory,
-            "--rna-error-ref", str(args.joint_doublet_rna_error_ref),
-            "--rna-error-alt", str(args.joint_doublet_rna_error_alt),
-            "--atac-error-ref", str(args.joint_doublet_atac_error_ref),
-            "--atac-error-alt", str(args.joint_doublet_atac_error_alt),
-            "--min-evidence", str(args.joint_doublet_min_evidence),
-            "--max-second-fraction",
-                str(args.joint_doublet_max_second_fraction),
-            "--time", args.joint_doublet_time,
-            "--partition", args.joint_doublet_partition,
-        ])
-        if args.submit:
-            command.append("--submit")
-    elif mapped == "no-rescore-status":
-        if not args.joint_doublet_output_root or not os.path.isabs(
-                args.joint_doublet_output_root):
-            raise ValueError(
-                "NO_RESCORE_STATUS requires absolute --joint-doublet-output-root")
-        command.extend([
-            "--stage-root", args.joint_doublet_output_root,
-            "--calibration-library", "25",
-        ])
-    elif mapped in targeted_mapped:
-        required = {
-            "--joint-doublet-targeted-output-root":
-                args.joint_doublet_targeted_output_root,
-            "--joint-doublet-tool-bin-root": args.joint_doublet_tool_bin_root,
-        }
-        missing = [name for name, value in required.items()
-                   if not value or not os.path.isabs(value)]
-        if missing:
-            raise ValueError("absolute paths required: " + ", ".join(missing))
-        command.extend([
-            "--targeted-output-root", args.joint_doublet_targeted_output_root,
-            "--tool-bin-root", args.joint_doublet_tool_bin_root,
-            "--calibration-library", "25",
-        ])
-        if mapped in {
-                "targeted-benchmark-launch", "targeted-benchmark-resume",
-                "targeted-launch", "targeted-resume"}:
-            if not args.submit:
-                raise ValueError(f"{action} requires explicit --submit")
-            command.append("--submit")
-        elif mapped == "targeted-reproject" and args.submit:
-            raise ValueError("TARGETED_REPROJECT never accepts --submit")
-    elif mapped in {"status", "resume"}:
-        if not args.joint_doublet_validation_root or not os.path.isabs(
-                args.joint_doublet_validation_root):
-            raise ValueError("--joint-doublet-validation-root must be absolute")
-        if args.joint_doublet_output_root:
-            if not os.path.isabs(args.joint_doublet_output_root):
-                raise ValueError("--joint-doublet-output-root must be absolute")
-            command.extend(["--stage-root", args.joint_doublet_output_root])
-        if mapped == "resume":
-            if not args.joint_doublet_output_root:
-                raise ValueError("DERIVATIVE_RESUME requires --joint-doublet-output-root")
-            if args.submit:
-                command.append("--submit")
-    elif mapped == "finalize-checkpoint":
-        if args.joint_doublet_frozen_spec:
-            command.extend(["--frozen-spec", args.joint_doublet_frozen_spec])
-    print("JOINT_DOUBLET " + action)
-    print("  Validation helper: " + helper)
-    print("  Command: " + " ".join(shlex.quote(value) for value in command))
-    result = subprocess.run(command, check=False)
-    return result.returncode
-
-
-def run_joint_doublet(args, lib_nums):
-    """Run or manage the all-library joint-doublet workflow."""
-    # The pilot calibration design is frozen to Library 25.  Keep this check
-    # before any action can resolve, stat, or open a project data path.
-    if args.joint_doublet_calibration_library != 25:
-        print("  ERROR: this joint-doublet pilot requires calibration Library 25")
-        return 1
-    action = args.joint_doublet_action
-    validation_actions = {
-        "VALIDATION_PREFLIGHT", "VALIDATE_EXISTING", "DERIVATIVE_RESCORE",
-        "REPAIR_MOLECULE_SIDECARS", "DERIVATIVE_STATUS", "DERIVATIVE_RESUME",
-        "VALIDATION_FINALIZE", "NO_RESCORE_REANALYSIS", "NO_RESCORE_STATUS",
-        "TARGETED_BENCHMARK_LAUNCH", "TARGETED_BENCHMARK_STATUS",
-        "TARGETED_BENCHMARK_RESUME", "TARGETED_REPROJECT",
-        "TARGETED_LAUNCH", "TARGETED_STATUS", "TARGETED_RESUME",
-    }
-    if action in validation_actions:
-        resource_errors = (_joint_doublet_scheduler_resource_errors(args) +
-                           _joint_doublet_model_parameter_errors(args))
-        if resource_errors:
-            for error in resource_errors:
-                print(f"  ERROR: {error}")
-            return 1
-        if args.joint_doublet_calibration_library not in lib_nums or \
-                args.joint_doublet_calibration_library in {19, 35, 38}:
-            print("  ERROR: calibration library must be requested and unprotected")
-            return 1
-        try:
-            return _joint_doublet_validation_action(args, lib_nums)
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"  ERROR: JOINT_DOUBLET {action} failed: {exc}")
-            return 1
-    output_root = os.path.abspath(
-        args.joint_doublet_output_root or
-        os.path.join(AGGREGATE_ROOT, "joint_doublet"))
-    args.joint_doublet_output_root = output_root
-    if action != "FULL":
-        try:
-            if action == "ANALYZE":
-                return _joint_doublet_analysis_submit(
-                    args, output_root, lib_nums)
-            if action == "ANALYZE_WORKER":
-                return _joint_doublet_analysis_worker(args)
-            records = _joint_doublet_existing_records(
-                output_root, lib_nums)
-            if not records:
-                raise ValueError(
-                    "no selected libraries occur in the existing "
-                    "JOINT_DOUBLET task manifest")
-            jobs = _joint_doublet_resolve_job_ids(args, output_root)
-            if action == "STATUS":
-                return _joint_doublet_status(
-                    args, records, output_root, jobs)
-            if action == "TRIM":
-                return _joint_doublet_trim(
-                    args, records, output_root, jobs)
-            if action == "PARTIAL_GATHER":
-                if args.joint_doublet_calibration_library not in lib_nums:
-                    raise ValueError(
-                        "PARTIAL_GATHER requires the selected calibration "
-                        "library in --libraries")
-                return _joint_doublet_partial_submit(
-                    args, records, output_root, jobs, lib_nums)
-            if action == "PARTIAL_GATHER_WORKER":
-                if not args.joint_doublet_partial_output_root:
-                    raise ValueError(
-                        "PARTIAL_GATHER_WORKER requires its managed output root")
-                return _joint_doublet_partial_worker(
-                    args, records, output_root, jobs)
-            raise ValueError(f"unsupported JOINT_DOUBLET action: {action}")
-        except (OSError, RuntimeError, ValueError) as exc:
-            print(f"  ERROR: JOINT_DOUBLET {action} failed: {exc}")
-            return 1
-
-    if args.joint_doublet_calibration_library not in lib_nums:
-        print("ERROR: JOINT_DOUBLET requires the selected calibration library")
-        return 1
-    errors = _joint_doublet_option_errors(args)
-    if errors:
-        for error in errors:
-            print(f"  ERROR: {error}")
-        return 1
-    os.makedirs(output_root, exist_ok=True)
-    records = _joint_doublet_task_records(args, lib_nums, output_root)
-    for record in records:
-        os.makedirs(record["output_dir"], exist_ok=True)
-    task_manifest = _joint_doublet_write_task_manifest(
-        os.path.join(output_root, "joint_doublet_tasks.tsv"), records)
-    scripts = _joint_doublet_render_scripts(
-        args, records, output_root, task_manifest)
-
-    print("=" * 72)
-    print("JOINT_DOUBLET")
-    print(f"  Libraries: {' '.join(record['library'] for record in records)}")
-    print(f"  Calibration: lib{args.joint_doublet_calibration_library} only")
-    print("  Frozen evaluation: lib35 lib38")
-    print("  Pathological holdout interpreted last: lib19")
-    print(f"  Output root: {output_root}")
-    print(f"  Task manifest: {task_manifest}")
-    for name, path in scripts.items():
-        print(f"  {name}: {path}")
-    if not args.submit:
-        print("  Dry run: scripts rendered; no jobs submitted")
-        return 0
-    try:
-        prepare_id = _joint_doublet_submit(
-            scripts["prepare"], output_root)
-        pileup_id = _joint_doublet_submit(
-            scripts["atac_pileup"], output_root,
-            f"aftercorr:{prepare_id}")
-        rna_id = _joint_doublet_submit(
-            scripts["rna_score"], output_root,
-            f"aftercorr:{prepare_id}")
-        atac_id = _joint_doublet_submit(
-            scripts["atac_score"], output_root,
-            f"aftercorr:{pileup_id}")
-        gather_id = _joint_doublet_submit(
-            scripts["gather"], output_root,
-            f"afterok:{rna_id}:{atac_id}")
-    except (OSError, RuntimeError, ValueError) as exc:
-        print(f"  ERROR: JOINT_DOUBLET submission failed: {exc}")
-        return 1
-    print(
-        "  Submitted: "
-        f"prepare={prepare_id}, atac_pileup={pileup_id}, "
-        f"rna_score={rna_id}, atac_score={atac_id}, gather={gather_id}")
-    _joint_doublet_write_job_record(output_root, {
-        "prepare": prepare_id,
-        "atac_pileup": pileup_id,
-        "rna_score": rna_id,
-        "atac_score": atac_id,
-        "gather": gather_id,
-    }, "FULL")
-    return 0
+JOINT_DOUBLET_TASK_FIELDS = doublet.JOINT_DOUBLET_TASK_FIELDS
+
+
+_joint_doublet_runtime_block = doublet._joint_doublet_runtime_block
+
+
+_joint_doublet_task_records = doublet._joint_doublet_task_records
+
+
+_joint_doublet_write_task_manifest = doublet._joint_doublet_write_task_manifest
+
+
+_joint_doublet_task_loader = doublet._joint_doublet_task_loader
+
+
+_joint_doublet_array_header = doublet._joint_doublet_array_header
+
+
+_joint_doublet_write_script = doublet._joint_doublet_write_script
+
+
+_joint_doublet_render_scripts = doublet._joint_doublet_render_scripts
+
+
+_joint_doublet_submit = doublet._joint_doublet_submit
+
+
+_joint_doublet_read_task_manifest = doublet._joint_doublet_read_task_manifest
+
+
+_joint_doublet_job_record_path = doublet._joint_doublet_job_record_path
+
+
+_joint_doublet_valid_job_id = doublet._joint_doublet_valid_job_id
+
+
+_joint_doublet_resolve_job_ids = doublet._joint_doublet_resolve_job_ids
+
+
+_joint_doublet_write_job_record = doublet._joint_doublet_write_job_record
+
+
+_joint_doublet_elapsed_seconds = doublet._joint_doublet_elapsed_seconds
+
+
+_joint_doublet_sacct_states = doublet._joint_doublet_sacct_states
+
+
+_joint_doublet_squeue_tasks = doublet._joint_doublet_squeue_tasks
+
+
+_joint_doublet_job_active = doublet._joint_doublet_job_active
+
+
+_joint_doublet_existing_records = doublet._joint_doublet_existing_records
+
+
+_joint_doublet_status = doublet._joint_doublet_status
+
+
+_joint_doublet_trim = doublet._joint_doublet_trim
+
+
+_joint_doublet_partial_worker = doublet._joint_doublet_partial_worker
+
+
+_joint_doublet_partial_submit = doublet._joint_doublet_partial_submit
+
+
+_joint_doublet_analysis_paths = doublet._joint_doublet_analysis_paths
+
+
+_joint_doublet_analysis_validate_inputs = doublet._joint_doublet_analysis_validate_inputs
+
+
+_joint_doublet_analysis_worker = doublet._joint_doublet_analysis_worker
+
+
+_joint_doublet_analysis_submit = doublet._joint_doublet_analysis_submit
+
+
+_joint_doublet_scheduler_resource_errors = doublet._joint_doublet_scheduler_resource_errors
+
+
+_joint_doublet_model_parameter_errors = doublet._joint_doublet_model_parameter_errors
+
+
+_joint_doublet_option_errors = doublet._joint_doublet_option_errors
+
+
+_joint_doublet_validation_action = doublet._joint_doublet_validation_action
+
+
+run_joint_doublet = doublet.run_joint_doublet
 
 
 # =============================================================================
@@ -6019,217 +3870,8 @@ def run_joint_doublet(args, lib_nums):
 # =============================================================================
 
 def generate_empty_drops_script(lib_num, demux_job_id=None, force=False):
-    """Generate sbatch script for empty drops estimation on one library.
-
-    Runs tet_ambient_profile twice: --interindividual then --interspecies.
-    Uses the RAW barcode counts (from the fused DEMUX traversal) so that empty droplets
-    are present in the .counts file. The tool partitions barcodes into
-    "cell" (in filtered list) and "empty" (not in filtered list).
-
-    Returns script_path.
-    """
-    job_name = f"empty_lib{lib_num}"
-    log_dir = get_log_dir()
-    script_dir = get_script_dir()
-
-    binary = os.path.join(SOFTWARE_BIN, "tet_ambient_profile")
-    out_dir = get_demux_dir(lib_num)
-    raw_prefix = os.path.join(out_dir, f"lib{lib_num}_raw")
-    prefix_filtered = get_demux_prefix(lib_num)
-    condf_interindiv = raw_prefix + ".condf"
-    # Native species empty-drop estimation must use the per-library
-    # species-native condf generated by demux_parallel. The centralized
-    # CONDF_PATHS["species_20M"] artifact is the old individual-shaped condf
-    # from --dump_conditional and will fail the dimensional guard.
-    condf_species = raw_prefix + ".species_condf"
-    filtered_bc = get_filtered_barcodes(lib_num)
-    el = get_expected_lines(lib_num)
-    if el is None:
-        raise FileNotFoundError(f"lib{lib_num}: expected_lines file required for EMPTY_DROPS")
-    species_el = get_species_expected_lines(lib_num)
-    if species_el is None:
-        raise FileNotFoundError(f"lib{lib_num}: species expected_lines file required for EMPTY_DROPS")
-    decompressed_bc = os.path.join(out_dir, "filtered_barcodes.tsv")
-
-    out_indiv = raw_prefix + ".contam_prof_empty"
-    out_species = raw_prefix + ".species_prof_empty"
-
-    # SLURM dependency
-    dep_line = ""
-    if demux_job_id is not None:
-        dep_line = f"#SBATCH --dependency=afterok:{demux_job_id}"
-
-    # Self-healing repair uses only the self-contained demux directory.
-    # The migrated production layout stores demux_input_20M.condf locally and
-    # both filtered/raw prefix links resolve to that file.
-    local_condf_interindiv = get_local_condf_path(lib_num, "interindiv_20M")
-    symlink_repair_block = (
-        f'FILTERED_PREFIX="{prefix_filtered}"\n'
-        f'RAW_PREFIX="{raw_prefix}"\n'
-        f'LOCAL_CONDF="{local_condf_interindiv}"\n'
-        f'if [[ -s "${{LOCAL_CONDF}}" && ! -e "${{FILTERED_PREFIX}}.condf" ]]; then\n'
-        f'    ln -sfn "demux_input_20M.condf" "${{FILTERED_PREFIX}}.condf"\n'
-        f'    echo "Created missing local link: ${{FILTERED_PREFIX}}.condf -> demux_input_20M.condf"\n'
-        f'fi\n'
-        f'if [[ -s "${{LOCAL_CONDF}}" && ! -e "${{RAW_PREFIX}}.condf" ]]; then\n'
-        f'    ln -sfn "demux_input_20M.condf" "${{RAW_PREFIX}}.condf"\n'
-        f'    echo "Created missing local link: ${{RAW_PREFIX}}.condf -> demux_input_20M.condf"\n'
-        f'fi\n'
-        f'if [[ -f "${{FILTERED_PREFIX}}.species_condf" && ! -e "${{RAW_PREFIX}}.species_condf" ]]; then\n'
-        f'    ln -sfn "${{FILTERED_PREFIX##*/}}.species_condf" "${{RAW_PREFIX}}.species_condf"\n'
-        f'    echo "Created missing symlink: ${{RAW_PREFIX}}.species_condf -> ${{FILTERED_PREFIX}}.species_condf"\n'
-        f'fi\n'
-        f'if [[ -f "${{FILTERED_PREFIX}}.species_samples" && ! -e "${{RAW_PREFIX}}.species_samples" ]]; then\n'
-        f'    ln -sfn "${{FILTERED_PREFIX##*/}}.species_samples" "${{RAW_PREFIX}}.species_samples"\n'
-        f'    echo "Created missing symlink: ${{RAW_PREFIX}}.species_samples -> ${{FILTERED_PREFIX}}.species_samples"\n'
-        f'fi\n'
-        f'if [[ -f "${{FILTERED_PREFIX}}.samples" && ! -e "${{RAW_PREFIX}}.samples" ]]; then\n'
-        f'    ln -sfn "${{FILTERED_PREFIX##*/}}.samples" "${{RAW_PREFIX}}.samples"\n'
-        f'    echo "Created missing symlink: ${{RAW_PREFIX}}.samples -> ${{FILTERED_PREFIX}}.samples"\n'
-        f'fi'
-    )
-
-    # Validation block: check raw prefix files (produced by fused DEMUX + symlinks)
-    val_files = [
-        raw_prefix + ".counts",
-        raw_prefix + ".condf",
-        raw_prefix + ".samples",
-        raw_prefix + ".species_counts",
-        raw_prefix + ".species_condf",
-        raw_prefix + ".species_samples",
-        filtered_bc,
-        el,
-        species_el,
-        PANEL_METADATA,
-    ]
-    val_lines = []
-    for vf in val_files:
-        val_lines.append(
-            f'if [[ ! -f "{vf}" ]]; then\n'
-            f'    echo "❌ ERROR: Required file missing: {vf}"\n'
-            f'    exit 1\n'
-            f'fi')
-    validation_block = "\n".join(val_lines)
-
-    # Skip check
-    skip_block = ""
-    if not force:
-        skip_block = (
-            f'if [[ -f "{out_indiv}" ]] && [[ -f "{out_species}" ]]; then\n'
-            f'    echo "✅ Empty drops outputs already exist for lib{lib_num}"\n'
-            f'    echo "Skipping (use --force to rerun)"\n'
-            f'    exit 0\n'
-            f'fi\n'
-        )
-
-    # Decompress filtered barcodes for stable/reproducible input path; tet_ambient_profile can now also read gzipped barcode files directly
-    decompress_block = (
-        f'echo "Decompressing filtered barcodes..."\n'
-        f'zcat "{filtered_bc}" > "{decompressed_bc}"\n'
-        f'echo "  Wrote {decompressed_bc}"'
-    )
-
-    # tet_ambient_profile uses --ids/-i for the same expected-lines restriction
-    # that demux_parallel receives via -I.  Do not pass uppercase -I here unless
-    # the C++ CLI is extended to accept it; current production builds expose
-    # --ids/-i for this tool.
-    cmd_indiv = (
-        f'{binary} -o "{raw_prefix}" '
-        f'--filtered_barcodes "{decompressed_bc}" '
-        f'--interindividual '
-        f'--condf "{condf_interindiv}" '
-        f'--ids "{el}" '
-        f'-T "${{SLURM_CPUS_PER_TASK}}"'
-    )
-
-    cmd_species = (
-        f'{binary} -o "{raw_prefix}" '
-        f'--filtered_barcodes "{decompressed_bc}" '
-        f'--interspecies '
-        f'--condf "{condf_species}" '
-        f'--ids "{species_el}" '
-        f'--panel_metadata "{PANEL_METADATA}" '
-        f'-T "${{SLURM_CPUS_PER_TASK}}"'
-    )
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=64G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-
-echo "================================================================"
-echo "STAGE 3 EMPTY_DROPS: Empty drops estimation lib{lib_num}"
-echo "  Raw prefix: {raw_prefix}"
-echo "  Individual expected lines: {el}"
-echo "  Species expected lines: {species_el}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-echo ""
-
-# Repair missing symlinks if DEMUX crashed before its symlink step
-{symlink_repair_block}
-
-echo ""
-# Validate inputs
-{validation_block}
-
-# Skip if outputs exist
-{skip_block}
-# Decompress filtered barcodes for a stable local input path
-{decompress_block}
-
-echo ""
-echo "=== Interindividual ambient profile ==="
-echo "Running: {cmd_indiv}"
-echo ""
-
-{cmd_indiv}
-
-echo ""
-echo "=== Interspecies ambient profile ==="
-echo "Running: {cmd_species}"
-echo ""
-
-{cmd_species}
-
-echo ""
-# Validate outputs
-MISSING=0
-if [[ ! -f "{out_indiv}" ]]; then
-    echo "❌ ERROR: Expected output missing: {out_indiv}"
-    MISSING=$((MISSING + 1))
-fi
-if [[ ! -f "{out_species}" ]]; then
-    echo "❌ ERROR: Expected output missing: {out_species}"
-    MISSING=$((MISSING + 1))
-fi
-if [[ "${{MISSING}}" -gt 0 ]]; then
-    echo "❌ ERROR: lib{lib_num} empty drops failed: ${{MISSING}} output files missing"
-    exit 1
-fi
-
-echo "✅ lib{lib_num} empty drops completed successfully"
-echo "Finished: $(date)"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_empty_drops_script."""
+    return orchestrator_jobs.generate_empty_drops_script(lib_num, demux_job_id, force)
 
 
 # =============================================================================
@@ -6244,7 +3886,8 @@ def build_contam_command(lib_num, cond, assignment_source="demux",
     Returns the full command string.
     """
     mode = cond["mode"]
-    binary_name = "legacy2c_contam_estimate" if mode == LEGACY2C_MODE else "tet_contam_estimate"
+    binary_name = ("tet_contam_estimate" if mode in (1, 3) else
+                   legacy.contam_binary_name(mode))
     binary = os.path.join(SOFTWARE_BIN, binary_name)
     prefix = get_demux_prefix(lib_num)
     arm_inputs = dict(input_overrides) if input_overrides else (
@@ -6327,32 +3970,6 @@ def build_contam_command(lib_num, cond, assignment_source="demux",
                f'--ambient_candidates "{individual_candidates}" '
                f'--condf "{condf_interindiv}" '
                f'--profile_restarts {PROFILE_RESTARTS}')
-    elif mode == "1+SR":
-        cmd = (f'{binary} -o "{out_prefix}" --interindividual -X "{el}" '
-               f'--ambient_candidates "{individual_candidates}" '
-               f'--condf "{condf_interindiv}" '
-               f'--species_regularize --allow_legacy_species_regularize -P "{PANEL_METADATA}" '
-               f'--profile_restarts {PROFILE_RESTARTS}')
-    elif mode == LEGACY2C_MODE:
-        variant = cond["legacy2c_variant"]
-        cmd = (f'{binary} --variant {variant} '
-               f'--output_prefix "{out_prefix}" '
-               f'--receiver_lines "{el}" '
-               f'--ambient_candidates "{individual_candidates}" '
-               f'--strict_condf '
-               f'--run_class production '
-               f'--assignments_basis library '
-               f'--expected_lines_basis library '
-               f'--ambient_candidates_basis library '
-               f'--run_contract "{out_prefix}.run_contract.json"')
-        if variant == "tet_aware":
-            cmd += f' --min_signal_gap {LEGACY2C_MIN_SIGNAL_GAP:.2f}'
-    elif mode == 2:
-        cmd = (f'{binary} -o "{out_prefix}" --interspecies '
-               f'-X "{species_el}" '
-               f'--species_condf "{species_condf}" '
-               f'-P "{PANEL_METADATA}" '
-               f'--profile_restarts {PROFILE_RESTARTS}')
     elif mode == 3:
         if fixed_ambient:
             # A frozen profile replaces, rather than supplements, the Mode-3
@@ -6368,24 +3985,10 @@ def build_contam_command(lib_num, cond, assignment_source="demux",
                    f'--condf "{condf_interindiv}" '
                    f'--warm_start "{ed_ind}" '
                    f'--profile_restarts {PROFILE_RESTARTS}')
-    elif mode == 4:
-        ed_sp = get_empty_drops_species(lib_num)
-        cmd = (f'{binary} -o "{out_prefix}" --interspecies '
-               f'-X "{species_el}" '
-               f'--species_condf "{species_condf}" '
-               f'-P "{PANEL_METADATA}" '
-               f'--warm_start "{ed_sp}" '
-               f'--profile_restarts {PROFILE_RESTARTS}')
-    elif mode == 5:
-        ed_sp = get_empty_drops_species(lib_num)
-        cmd = (f'{binary} -o "{out_prefix}" --interspecies '
-               f'-X "{species_el}" '
-               f'--species_condf "{species_condf}" '
-               f'-P "{PANEL_METADATA}" '
-               f'--fixed_ambient "{ed_sp}" '
-               f'--profile_restarts {PROFILE_RESTARTS}')
     else:
-        raise ValueError(f"Unknown mode: {mode}")
+        cmd = legacy.build_contam_mode_command(
+            lib_num, cond, binary, out_prefix, el, individual_candidates,
+            condf_interindiv, species_el, species_condf)
 
     if cond.get("final_ck_condition") or arm_inputs:
         cmd += (
@@ -6405,758 +4008,9 @@ def build_contam_command(lib_num, cond, assignment_source="demux",
     return cmd
 
 
-def generate_contam_script(lib_num, cond, dep_job_id=None, force=False,
-                           assignment_source="demux"):
-    """Generate sbatch script for contamination estimation.
-
-    dep_job_id should be the DEMUX stage job (for non-warm-start conditions) or
-    EMPTY_DROPS stage job (for warm-start conditions).
-
-    Returns script_path.
-    """
-    abbrev = cond["abbrev"]
-    arm_inputs = (
-        identity_ambient_arm_inputs(lib_num, assignment_source)
-        if assignment_source in IDENTITY_AMBIENT_ARMS else None
-    )
-    if assignment_source in IDENTITY_AMBIENT_ARMS and arm_inputs is None:
-        raise ValueError(
-            f"cannot generate non-applicable {assignment_source} for lib{lib_num}")
-    assignment_basis = (
-        arm_inputs["assignment_basis"] if arm_inputs else assignment_source)
-    source_suffix = "" if assignment_source == "demux" else f"_{assignment_source}"
-    job_name = f"qc_{abbrev}{source_suffix}_lib{lib_num}"
-    if arm_inputs:
-        # Keep SLURM's display name compact while preserving the descriptive
-        # output/log directory names.
-        job_name = f"qc_{abbrev}_arm{arm_inputs['arm']}_lib{lib_num}"
-        log_dir = os.path.join(
-            get_log_dir(), abbrev, IDENTITY_AMBIENT_DIRNAME,
-            _identity_ambient_candidate_set(), assignment_source)
-    else:
-        log_dir = os.path.join(get_log_dir(), abbrev, assignment_source)
-    script_dir = get_script_dir()
-
-    out_dir = get_contam_dir(lib_num, abbrev, assignment_source)
-    out_prefix = get_contam_prefix(lib_num, abbrev, assignment_source)
-    arm_contract_path = out_prefix + ".identity_ambient_arm.tsv"
-    prefix = get_demux_prefix(lib_num)
-    selected_assignments = get_contam_assignments_path(
-        lib_num, assignment_source)
-    demux_assignments = prefix + ".assignments"
-
-    # SLURM dependency
-    dep_line = ""
-    if dep_job_id is not None:
-        dep_line = f"#SBATCH --dependency=afterok:{dep_job_id}"
-
-    # Build validation block for upstream files
-    val_files = []
-    if cond["mode"] in (2, 4, 5):
-        for ext in [".species_counts", ".species_condf", ".species_samples", ".species_assignments", ".samples"]:
-            val_files.append(prefix + ext)
-        val_files.append(selected_assignments)
-        val_files.append(PANEL_METADATA)
-    else:
-        for ext in [".counts", ".condf", ".samples"]:
-            val_files.append(prefix + ext)
-        val_files.append(selected_assignments)
-    if assignment_basis == "reconciled":
-        # Reconciled exports use NA for unchanged-cell scores. The
-        # contamination model requires a positive numeric confidence for every
-        # row, so the job recovers the original demux LLR before launching the
-        # estimator. This is also needed by native species comparison runs.
-        val_files.append(demux_assignments)
-    if cond["mode"] in (2, 4, 5):
-        el = get_species_expected_lines(lib_num)
-    else:
-        el = (
-            arm_inputs["receiver_lines"] if arm_inputs else
-            get_expected_lines(lib_num))
-    if el:
-        val_files.append(el)
-    if cond["mode"] in (1, 3, "1+SR", LEGACY2C_MODE):
-        val_files.append(
-            arm_inputs["ambient_candidates"] if arm_inputs else
-            get_individual_ambient_candidates(lib_num))
-    if arm_inputs:
-        val_files.extend([
-            arm_inputs["scrutiny_cells"], arm_inputs["context_path"],
-        ])
-
-    if cond["mode"] == "1+SR":
-        val_files.append(PANEL_METADATA)
-        if cond["needs_species_counts"]:
-            val_files.append(get_species_counts(lib_num))
-            val_files.append(get_species_condf(lib_num))
-            val_files.append(prefix + ".species_samples")
-    if cond["needs_empty_drops"] == "individual":
-        val_files.append(get_empty_drops_indiv(lib_num))
-    elif cond["needs_empty_drops"] in ("species", "species_fixed"):
-        val_files.append(get_empty_drops_species(lib_num))
-
-    val_lines = []
-    for vf in val_files:
-        val_lines.append(
-            f'if [[ ! -f "{vf}" ]]; then\n'
-            f'    echo "❌ ERROR: Required upstream file missing: {vf}"\n'
-            f'    exit 1\n'
-            f'fi')
-    validation_block = "\n".join(val_lines)
-
-    # Skip check
-    skip_block = ""
-    early_arm_completion_block = ""
-    if not force:
-        if cond.get("runner") == "geometry_gated":
-            required = (
-                ".contam_rate", ".contam_prof", ".allele_ratio",
-                ".contam_diagnostics.tsv", ".profile_fit_diagnostics.tsv",
-                ".condf_coverage.tsv", ".run_contract.json",
-                ".geometry_gate_audit.tsv",
-            )
-            tests = " && ".join(
-                f'[[ -s "{out_prefix}{suffix}" ]]' for suffix in required)
-            skip_block = (
-                f'if {tests}; then\n'
-                f'    echo "✅ Complete geometry-gated outputs already exist: {out_prefix}"\n'
-                f'    echo "Skipping (use --force to rerun)"\n'
-                f'    exit 0\n'
-                f'fi\n'
-            )
-        elif cond.get("final_ck_condition"):
-            required = (
-                ".contam_rate", ".contam_prof", ".allele_ratio",
-                ".contam_diagnostics.tsv", ".profile_fit_diagnostics.tsv",
-                ".condf_coverage.tsv", ".run_contract.json",
-            )
-            tests = " && ".join(
-                f'[[ -s "{out_prefix}{suffix}" ]]' for suffix in required)
-            skip_block = (
-                f'if {tests}; then\n'
-                f'    echo "✅ Complete final CK outputs already exist: {out_prefix}"\n'
-                f'    echo "Skipping (use --force to rerun)"\n'
-                f'    exit 0\n'
-                f'fi\n'
-            )
-        elif cond["mode"] == LEGACY2C_MODE:
-            skip_block = (
-                f'if [[ -f "{out_prefix}.contam_rate" ]] && '
-                f'[[ -f "{out_prefix}.contam_prof" ]] && '
-                f'[[ -f "{out_prefix}.decontam.assignments" ]] && '
-                f'[[ -f "{out_prefix}.legacy2c_candidates.txt" ]] && '
-                f'[[ -f "{out_prefix}.condf_coverage.tsv" ]] && '
-                f'[[ -f "{out_prefix}.profile_fit_diagnostics.tsv" ]] && '
-                f'[[ -f "{out_prefix}.legacy2c_diagnostics.tsv" ]] && '
-                f'[[ -f "{out_prefix}.run_contract.json" ]]; then\n'
-                f'    echo "✅ Complete legacy2c outputs already exist: {out_prefix}"\n'
-                f'    echo "Skipping (use --force to rerun)"\n'
-                f'    exit 0\n'
-                f'fi\n'
-            )
-        elif cond["mode"] in (2, 4, 5, "1+SR"):
-            skip_block = (
-                f'if [[ -f "{out_prefix}.contam_rate" ]] && '
-                f'([[ -f "{out_prefix}.species_prof" ]] || [[ -f "{out_prefix}.contam_prof" ]]); then\n'
-                f'    echo "✅ Outputs already exist: {out_prefix}.contam_rate and native species profile"\n'
-                f'    echo "Skipping (use --force to rerun)"\n'
-                f'    exit 0\n'
-                f'fi\n'
-            )
-        else:
-            skip_block = (
-                f'if [[ -f "{out_prefix}.contam_rate" ]] && '
-                f'[[ -f "{out_prefix}.contam_prof" ]]; then\n'
-                f'    echo "✅ Outputs already exist: {out_prefix}.contam_rate and .contam_prof"\n'
-                f'    echo "Skipping (use --force to rerun)"\n'
-                f'    exit 0\n'
-                f'fi\n'
-            )
-    if arm_inputs and not force:
-        required = [
-            ".contam_rate", ".contam_prof", ".allele_ratio",
-            ".contam_diagnostics.tsv", ".cell_source_profile.tsv",
-            ".profile_fit_diagnostics.tsv", ".condf_coverage.tsv",
-            ".run_contract.json", ".decontam.assignments",
-            ".identity_ambient_arm.tsv",
-        ]
-        if cond.get("runner") == "geometry_gated":
-            required.append(".geometry_gate_audit.tsv")
-        tests = " && ".join(
-            f'[[ -s "{out_prefix}{suffix}" ]]' for suffix in required)
-        any_artifact = " || ".join(
-            f'[[ -e "{out_prefix}{suffix}" ]]' for suffix in required)
-        early_arm_completion_block = f'''
-if {tests}; then
-    if awk -F '\t' -v candidate_set='{arm_inputs['candidate_set']}' -v fingerprint='{arm_inputs['plan_fingerprint']}' '
-        NR == 1 {{ for (i=1; i<=NF; i++) column[$i]=i; next }}
-        NR == 2 {{
-            rows++
-            ok = (column["candidate_set"] && column["plan_fingerprint"] &&
-                  column["assignment_update_mode"] &&
-                  column["assignment_score_basis"] &&
-                  $(column["candidate_set"]) == candidate_set &&
-                  $(column["plan_fingerprint"]) == fingerprint &&
-                  $(column["assignment_update_mode"]) == "iterative_frozen" &&
-                  $(column["assignment_score_basis"]) == "original_demux_all_arms")
-        }}
-        NR > 2 {{ rows++ }}
-        END {{ exit !(ok && rows == 1) }}
-    ' "{arm_contract_path}"; then
-        echo "✅ Complete four-arm output already exists for plan {arm_inputs['plan_fingerprint']}: {out_prefix}"
-        echo "Skipping (use --force to rerun)"
-        exit 0
-    fi
-    echo "❌ ERROR: existing four-arm output belongs to a different comparison plan" >&2
-    echo "Current plan: {arm_inputs['plan_fingerprint']} ({arm_inputs['candidate_set']})" >&2
-    echo "Rerun with --force to replace only this isolated arm output." >&2
-    exit 1
-fi
-if {any_artifact}; then
-    echo "❌ ERROR: incomplete/stale four-arm artifacts exist without a matching completion contract: {out_prefix}" >&2
-    echo "Rerun with --force to replace only this isolated arm output." >&2
-    exit 1
-fi
-'''
-        # Four-arm completion is checked before output-side assignment links
-        # are created, so a dry reuse cannot mutate a completed result bundle.
-        skip_block = ""
-
-    # Expose only the native input bundle needed by the selected mode. A
-    # reconciliation export cannot be linked directly because unchanged rows
-    # may carry "NA" in the numeric LLR column. Four-arm comparison overlays
-    # already carry the original demux LLR for every cell; legacy reconciled
-    # runs retain their historical score-recovery behavior.
-    if assignment_basis == "reconciled":
-        assignment_input_block = f'''prepared_assignments="{out_prefix}.assignments"
-prepared_tmp="${{prepared_assignments}}.tmp.${{SLURM_JOB_ID:-$$}}"
-rm -f "${{prepared_tmp}}"
-if ! awk '
-BEGIN {{ FS="[[:space:]]+"; OFS="\\t" }}
-function numeric(x) {{
-    return x ~ /^[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$/
-}}
-NR == FNR {{
-    if (NF >= 4 && numeric($4) && ($4 + 0) > 0) original_llr[$1] = $4
-    next
-}}
-NF != 4 {{
-    printf "ERROR: reconciled assignment line %d has %d columns; expected 4\\n", FNR, NF > "/dev/stderr"
-    bad = 1
-    next
-}}
-{{
-    score = $4
-    if (!numeric(score) || (score + 0) <= 0) {{
-        if (!($1 in original_llr)) {{
-            printf "ERROR: no positive original demux LLR for reconciled barcode %s (line %d)\\n", $1, FNR > "/dev/stderr"
-            bad = 1
-            next
-        }}
-        score = original_llr[$1]
-        inherited++
-    }} else {{
-        reconciled_score++
-    }}
-    # The compatibility export can use A+A to retain a post-hoc biological
-    # homotetraploid classification. CellBouncer assignments encode donor
-    # genotype, not biological ploidy, so pass A/S rather than A+A/D. Preserve
-    # true heterotypic A+B identities as D.
-    model_identity = $2
-    n_components = split($2, identity_components, "+")
-    if (n_components == 2 && identity_components[1] == identity_components[2]) {{
-        model_identity = identity_components[1]
-    }}
-    assignment_type = (index(model_identity, "+") > 0) ? "D" : "S"
-    if ($2 != model_identity || $3 != assignment_type) normalized_type++
-    print $1, model_identity, assignment_type, score
-    written++
-}}
-END {{
-    if (written == 0) {{
-        print "ERROR: no usable reconciled assignment rows were produced" > "/dev/stderr"
-        bad = 1
-    }}
-    if (bad) exit 42
-    printf "Prepared %d reconciled assignments: %d reconciliation scores, %d inherited demux LLRs, %d genotype-type normalizations\\n", written, reconciled_score, inherited, normalized_type > "/dev/stderr"
-}}
-' "{demux_assignments}" "{selected_assignments}" > "${{prepared_tmp}}"; then
-    rm -f "${{prepared_tmp}}"
-    exit 1
-fi
-mv -f "${{prepared_tmp}}" "${{prepared_assignments}}"'''
-        if (assignment_source == "reconciled" and
-                cond["mode"] in (1, 3, "1+SR", LEGACY2C_MODE)):
-            reconciled_expected = out_prefix + ".reconciled_expected_lines.txt"
-            assignment_input_block += f'''
-prepared_expected="{reconciled_expected}"
-expected_tmp="${{prepared_expected}}.tmp.${{SLURM_JOB_ID:-$$}}"
-rm -f "${{expected_tmp}}"
-{{
-    awk 'NF && $1 !~ /^#/ {{ print $1 }}' "{el}"
-    awk 'NF >= 2 {{ print $2 }}' "${{prepared_assignments}}"
-}} | awk 'NF && !seen[$0]++' > "${{expected_tmp}}"
-if [[ ! -s "${{expected_tmp}}" ]]; then
-    echo "ERROR: reconciled receiver expected-lines roster is empty" >&2
-    rm -f "${{expected_tmp}}"
-    exit 1
-fi
-mv -f "${{expected_tmp}}" "${{prepared_expected}}"
-echo "Prepared reconciled receiver roster: $(wc -l < "${{prepared_expected}}") identities" >&2'''
-    else:
-        assignment_input_block = (
-            f'ln -sf "{selected_assignments}" "{out_prefix}.assignments"')
-
-    symlink_cmds = []
-    if cond["mode"] in (2, 4, 5):
-        for ext in [".species_assignments", ".species_counts", ".species_condf", ".species_samples"]:
-            src = prefix + ext
-            dst = out_prefix + ext
-            symlink_cmds.append(f'ln -sf "{src}" "{dst}"')
-        # Also expose the original individual assignments/sample list to
-        # tet_contam_estimate.  Native species mode uses these only to derive
-        # weighted endogenous species composition vectors, e.g.
-        # Chinobo-mCherry+JOS3C1 -> B:0.25,C:0.25,O:0.5.
-        symlink_cmds.append(assignment_input_block)
-        src = prefix + ".samples"
-        dst = out_prefix + ".samples"
-        symlink_cmds.append(f'ln -sf "{src}" "{dst}"')
-    else:
-        symlink_cmds.append(assignment_input_block)
-        for ext in [".counts", ".condf", ".samples"]:
-            src = prefix + ext
-            dst = out_prefix + ext
-            symlink_cmds.append(f'ln -sf "{src}" "{dst}"')
-        if cond["mode"] == "1+SR":
-            for ext in [".species_counts", ".species_condf", ".species_samples"]:
-                src = prefix + ext
-                dst = out_prefix + ext
-                symlink_cmds.append(f'ln -sf "{src}" "{dst}"')
-    symlink_block = "\n".join(symlink_cmds)
-
-    command = build_contam_command(
-        lib_num, cond, assignment_source=assignment_source)
-
-    # --force must remove stale estimator outputs before launching.
-    # Both estimator binaries refuse to overwrite existing .contam_prof/.contam_rate
-    # when it is running from already-counted demux files, so orchestrator-level
-    # force has to clean only output artifacts while preserving input symlinks
-    # such as .counts/.condf/.samples/.species_counts/.species_condf.
-    force_cleanup_block = ""
-    if force:
-        cleanup_targets = [
-            out_prefix + ".contam_prof",
-            out_prefix + ".contam_rate",
-            out_prefix + ".species_prof",
-            out_prefix + ".allele_ratios",
-            out_prefix + ".allele_ratios.tsv",
-            out_prefix + ".allele_ratios.tsv.gz",
-            out_prefix + ".cell_contam.tsv",
-            out_prefix + ".cell_contam.tsv.gz",
-            out_prefix + ".diagnostics.tsv",
-            out_prefix + ".diagnostics.tsv.gz",
-            out_prefix + ".pass1.contam_prof",
-            out_prefix + ".pass1.contam_rate",
-            out_prefix + ".pass1.decontam.assignments",
-            out_prefix + ".pass1.species_prof",
-            out_prefix + ".model_fit.tsv",
-            out_prefix + ".profile_fit_diagnostics.tsv",
-            out_prefix + ".condf_coverage.tsv",
-            out_prefix + ".contam_diagnostics.tsv",
-            out_prefix + ".contam_diagnostics.tsv.gz",
-            out_prefix + ".class_residuals.tsv",
-            out_prefix + ".class_residuals.tsv.gz",
-            out_prefix + ".cell_source_profile.tsv",
-            out_prefix + ".cell_source_profile.tsv.gz",
-            out_prefix + ".run_contract.json",
-            out_prefix + ".decontam.assignments",
-            out_prefix + ".legacy2c_candidates.txt",
-            out_prefix + ".legacy2c_diagnostics.tsv",
-            out_prefix + ".geometry_gate_audit.tsv",
-            out_prefix + ".allele_ratio",
-            out_prefix + ".identity_ambient_arm.tsv",
-        ]
-        quoted = " ".join(f'"{x}"' for x in cleanup_targets)
-        endpoint_cleanup = ""
-        if cond.get("runner") == "geometry_gated":
-            endpoint_cleanup = (
-                f'rm -f "{out_prefix}.geometry_base_endpoint".*\n'
-                f'rm -f "{out_prefix}.geometry_fallback_endpoint".*\n'
-            )
-        force_cleanup_block = (
-            'echo "=== FORCE CLEANUP: stale contamination-estimator outputs ==="\n'
-            f'rm -f {quoted}\n'
-            f'{endpoint_cleanup}'
-        )
-
-    # Output validation
-    expected_outputs = [out_prefix + ".contam_rate", out_prefix + ".contam_prof"]
-    if cond.get("runner") == "geometry_gated":
-        expected_outputs.extend([
-            out_prefix + ".allele_ratio",
-            out_prefix + ".contam_diagnostics.tsv",
-            out_prefix + ".profile_fit_diagnostics.tsv",
-            out_prefix + ".condf_coverage.tsv",
-            out_prefix + ".run_contract.json",
-            out_prefix + ".geometry_gate_audit.tsv",
-        ])
-    if cond.get("final_ck_condition") and cond.get("runner") != "geometry_gated":
-        expected_outputs.extend([
-            out_prefix + ".allele_ratio",
-            out_prefix + ".contam_diagnostics.tsv",
-            out_prefix + ".profile_fit_diagnostics.tsv",
-            out_prefix + ".condf_coverage.tsv",
-            out_prefix + ".run_contract.json",
-        ])
-    if cond["mode"] == LEGACY2C_MODE:
-        expected_outputs.extend([
-            out_prefix + ".decontam.assignments",
-            out_prefix + ".legacy2c_candidates.txt",
-            out_prefix + ".condf_coverage.tsv",
-            out_prefix + ".profile_fit_diagnostics.tsv",
-            out_prefix + ".legacy2c_diagnostics.tsv",
-            out_prefix + ".run_contract.json",
-        ])
-    if cond["mode"] in (2, 4, 5, "1+SR"):
-        expected_outputs.append(out_prefix + ".species_prof")
-    if arm_inputs:
-        expected_outputs.extend([
-            out_prefix + ".allele_ratio",
-            out_prefix + ".contam_diagnostics.tsv",
-            out_prefix + ".cell_source_profile.tsv",
-            out_prefix + ".profile_fit_diagnostics.tsv",
-            out_prefix + ".condf_coverage.tsv",
-            out_prefix + ".run_contract.json",
-            out_prefix + ".decontam.assignments",
-            arm_contract_path,
-        ])
-        if cond.get("runner") == "geometry_gated":
-            expected_outputs.append(out_prefix + ".geometry_gate_audit.tsv")
-        expected_outputs = list(dict.fromkeys(expected_outputs))
-    out_check_lines = []
-    output_test = "-s" if arm_inputs else "-f"
-    for ef in expected_outputs:
-        out_check_lines.append(
-            f'if [[ ! {output_test} "{ef}" ]]; then\n'
-            f'    echo "❌ ERROR: Expected output missing or empty: {ef}"\n'
-            f'    MISSING=$((MISSING + 1))\n'
-            f'fi')
-    out_check_block = "\n".join(out_check_lines)
-
-    info = LIB_INFO.get(lib_num, {})
-    mode_desc = {1: "Interindividual", "1+SR": "Interindividual+SR",
-                 LEGACY2C_MODE: "Legacy two-component compatibility",
-                 2: "Interspecies", 3: "Interindividual+WS",
-                 4: "Interspecies+WS", 5: "Interspecies+FixedEmpty"}
-    if cond.get("runner") == "geometry_gated":
-        mode_desc[1] = "Interindividual CK geometry-gated"
-
-    # For native species outputs, create an explicit .species_prof alias after
-    # tet_contam_estimate writes the native profile to .contam_prof.
-    species_alias_block = ""
-    if cond["mode"] in (2, 4, 5, "1+SR"):
-        species_alias_block = species_profile_alias_block(out_prefix)
-
-    arm_plan_guard_function = ""
-    arm_plan_guard_call = ""
-    arm_validation_block = ""
-    arm_echo_block = ""
-    if arm_inputs:
-        assignment_context_key = (
-            "demux_assignments"
-            if arm_inputs["assignment_basis"] == "demux" else
-            "reconciled_assignments")
-        if assignment_source in {"demux_original", "demux_augmented"}:
-            receiver_context_key = "original_receiver_lines"
-        elif assignment_source == "reconciled_augmented":
-            receiver_context_key = "augmented_receiver_lines"
-        else:
-            receiver_context_key = "replacement_receiver_lines"
-        candidate_context_key = (
-            "original_ambient_candidates"
-            if assignment_source == "demux_original" else
-            "augmented_ambient_candidates"
-            if assignment_source in {
-                "demux_augmented", "reconciled_augmented"} else
-            "replacement_ambient_candidates")
-        arm_plan_guard_function = f'''
-validate_identity_ambient_plan() {{
-    python3 - "{arm_inputs['context_path']}" \
-        "{arm_inputs['candidate_set']}" "{arm_inputs['plan_fingerprint']}" \
-        "{assignment_context_key}" "{selected_assignments}" \
-        "{receiver_context_key}" "{arm_inputs['receiver_lines']}" \
-        "{candidate_context_key}" "{arm_inputs['ambient_candidates']}" \
-        "{arm_inputs['scrutiny_cells']}" <<'PY'
-import hashlib
-import json
-import os
-import sys
-
-(context_path, candidate_set, fingerprint, assignment_key, assignments,
- receiver_key, receivers, candidate_key, candidates, scrutiny) = sys.argv[1:]
-with open(context_path, "r", encoding="utf-8") as handle:
-    context = json.load(handle)
-if context.get("candidate_set") != candidate_set:
-    raise SystemExit("ERROR: four-arm context candidate set changed after submission")
-if context.get("plan_fingerprint") != fingerprint:
-    raise SystemExit("ERROR: four-arm context fingerprint changed after submission")
-for key, expected in (
-    (assignment_key, assignments),
-    (receiver_key, receivers),
-    (candidate_key, candidates),
-    ("scrutiny_cells", scrutiny),
-):
-    observed = str(context.get(key, ""))
-    if os.path.abspath(observed) != os.path.abspath(expected):
-        raise SystemExit(
-            f"ERROR: four-arm context {{key}} path changed: "
-            f"{{observed!r}} != {{expected!r}}")
-
-def digest(path):
-    value = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            value.update(block)
-    return value.hexdigest()
-
-for group in ("input_records", "plan_artifact_records"):
-    records = context.get(group)
-    if not isinstance(records, dict) or not records:
-        raise SystemExit(f"ERROR: four-arm context lacks {{group}}")
-    for name, record in records.items():
-        if not isinstance(record, dict):
-            raise SystemExit(f"ERROR: malformed {{group}} record {{name}}")
-        path = str(record.get("path", ""))
-        if (not os.path.isfile(path) or
-                os.path.getsize(path) != int(record.get("size_bytes", -1)) or
-                digest(path) != record.get("sha256")):
-            raise SystemExit(
-                f"ERROR: four-arm plan input/artifact changed: {{name}}: {{path}}")
-PY
-}}
-'''
-        arm_plan_guard_call = "validate_identity_ambient_plan"
-        arm_echo_block = (
-            f'echo "  Comparison arm: {arm_inputs["arm"]} '
-            f'({arm_inputs["label"]})"\n'
-            f'echo "  Receiver roster: {arm_inputs["receiver_lines"]}"\n'
-            f'echo "  Ambient donor roster: {arm_inputs["ambient_candidates"]}"'
-        )
-        arm_validation_block = f'''
-validate_identity_ambient_plan
-echo "=== FOUR-ARM CONTRACT VALIDATION ==="
-comparison_tmp=$(mktemp -d "${{SLURM_TMPDIR:-/tmp}}/identity-ambient-${{SLURM_JOB_ID:-$$}}.XXXXXX")
-trap 'rm -rf "$comparison_tmp"' EXIT
-awk 'NF >= 2 {{print $1 "\\t" $2}}' "{out_prefix}.assignments" | LC_ALL=C sort > "$comparison_tmp/input.tsv"
-awk 'NF >= 2 {{print $1 "\\t" $2}}' "{out_prefix}.decontam.assignments" | LC_ALL=C sort > "$comparison_tmp/final.tsv"
-if ! cmp -s "$comparison_tmp/input.tsv" "$comparison_tmp/final.tsv"; then
-    echo "❌ ERROR: --freeze_assignments invariant failed; output identities differ from the supplied arm assignments" >&2
-    diff -u "$comparison_tmp/input.tsv" "$comparison_tmp/final.tsv" | head -80 >&2 || true
-    exit 1
-fi
-if ! awk '
-NR == FNR {{ if (NF && $1 !~ /^#/) allowed[$1] = 1; next }}
-NF >= 2 && !($1 in allowed) {{
-    printf "ERROR: contamination profile donor %s is absent from arm roster\\n", $1 > "/dev/stderr"
-    bad = 1
-}}
-NF >= 2 {{ observed[$1] = 1 }}
-END {{
-    for (source in allowed) if (!(source in observed)) {{
-        printf "ERROR: arm donor %s is absent from contamination profile\\n", source > "/dev/stderr"
-        bad = 1
-    }}
-    exit bad
-}}
-' "{arm_inputs['ambient_candidates']}" "{out_prefix}.contam_prof"; then
-    exit 1
-fi
-python3 - "{out_prefix}.run_contract.json" "{out_prefix}.assignments" "{arm_inputs['receiver_lines']}" "{arm_inputs['ambient_candidates']}" "{demux_assignments}" "{out_prefix}.contam_rate" <<'PY'
-import json
-import math
-import os
-import sys
-
-contract_path, assignments, receivers, candidates, demux_assignments, rate_path = sys.argv[1:]
-with open(contract_path, "r", encoding="utf-8") as handle:
-    contract = json.load(handle)
-endpoint = contract
-if endpoint.get("assignment_update_mode") != "iterative_frozen":
-    raise SystemExit(
-        "ERROR: run contract does not prove iterative frozen assignments: "
-        + repr(endpoint.get("assignment_update_mode")))
-if endpoint.get("freeze_assignments") is not True:
-    raise SystemExit("ERROR: run contract lacks freeze_assignments=true")
-if endpoint.get("production_contract_pass") is not True:
-    raise SystemExit("ERROR: run contract lacks production_contract_pass=true")
-for basis_field in (
-        "assignments_basis", "expected_lines_basis",
-        "ambient_candidates_basis"):
-    if endpoint.get(basis_field) != "library":
-        raise SystemExit(
-            f"ERROR: run contract {{basis_field}} is not library: "
-            + repr(endpoint.get(basis_field)))
-def recorded_path(name):
-    value = endpoint.get(name)
-    return value.get("path", "") if isinstance(value, dict) else str(value or "")
-for name, expected in (
-    ("assignments", assignments),
-    ("expected_lines", receivers),
-    ("ambient_candidates", candidates),
-):
-    observed = recorded_path(name)
-    if os.path.abspath(observed) != os.path.abspath(expected):
-        raise SystemExit(
-            f"ERROR: run contract {{name}} path mismatch: {{observed!r}} != {{expected!r}}")
-
-def assignment_scores(path):
-    result = {{}}
-    with open(path, "r", encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, 1):
-            parts = raw.split()
-            if not parts:
-                continue
-            if len(parts) != 4:
-                raise SystemExit(
-                    f"ERROR: malformed assignment row {{line_number}} in {{path}}")
-            try:
-                score = float(parts[3])
-            except ValueError as exc:
-                raise SystemExit(
-                    f"ERROR: nonnumeric assignment score for {{parts[0]}} in {{path}}") from exc
-            if not math.isfinite(score):
-                raise SystemExit(
-                    f"ERROR: nonfinite assignment score for {{parts[0]}} in {{path}}")
-            result[parts[0]] = score
-    return result
-
-arm_scores = assignment_scores(assignments)
-demux_scores = assignment_scores(demux_assignments)
-if set(arm_scores) != set(demux_scores):
-    raise SystemExit("ERROR: four-arm assignment barcode universe differs from demux")
-for barcode, expected_score in demux_scores.items():
-    if not math.isclose(
-            arm_scores[barcode], expected_score, rel_tol=1e-12, abs_tol=1e-12):
-        raise SystemExit(
-            f"ERROR: four-arm LLR weight differs from demux for {{barcode}}: "
-            f"{{arm_scores[barcode]}} != {{expected_score}}")
-
-rate_barcodes = set()
-with open(rate_path, "r", encoding="utf-8") as handle:
-    for line_number, raw in enumerate(handle, 1):
-        parts = raw.split()
-        if not parts:
-            continue
-        if len(parts) < 2:
-            raise SystemExit(
-                f"ERROR: malformed contamination-rate row {{line_number}} in {{rate_path}}")
-        if parts[0] in rate_barcodes:
-            raise SystemExit(
-                f"ERROR: duplicate contamination-rate barcode {{parts[0]}}")
-        try:
-            rate = float(parts[1])
-        except ValueError as exc:
-            raise SystemExit(
-                f"ERROR: nonnumeric contamination rate for {{parts[0]}}") from exc
-        if not math.isfinite(rate):
-            raise SystemExit(
-                f"ERROR: nonfinite contamination rate for {{parts[0]}}")
-        rate_barcodes.add(parts[0])
-if rate_barcodes != set(arm_scores):
-    missing = sorted(set(arm_scores) - rate_barcodes)[:10]
-    extra = sorted(rate_barcodes - set(arm_scores))[:10]
-    raise SystemExit(
-        f"ERROR: contamination-rate barcode universe mismatch; "
-        f"missing={{missing}}, extra={{extra}}")
-PY
-arm_tmp="{arm_contract_path}.tmp.${{SLURM_JOB_ID:-$$}}"
-printf 'library\tcondition\tarm\tarm_key\tassignment_basis\troster_basis\tcandidate_set\tplan_fingerprint\tassignment_path\treceiver_lines\tambient_candidates\tscrutiny_cells\tcontext_path\tassignment_update_mode\tassignment_score_basis\n' > "$arm_tmp"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \\
-    'lib{lib_num}' '{abbrev}' '{arm_inputs['arm']}' '{assignment_source}' \\
-    '{arm_inputs['assignment_basis']}' '{arm_inputs['roster_basis']}' \\
-    '{arm_inputs['candidate_set']}' '{arm_inputs['plan_fingerprint']}' \\
-    '{selected_assignments}' '{arm_inputs['receiver_lines']}' \\
-    '{arm_inputs['ambient_candidates']}' '{arm_inputs['scrutiny_cells']}' \\
-    '{arm_inputs['context_path']}' 'iterative_frozen' \\
-    'original_demux_all_arms' >> "$arm_tmp"
-mv -f "$arm_tmp" "{arm_contract_path}"
-echo "✅ Four-arm identity/roster contract validated"
-'''
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=16G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-#SBATCH --chdir={AGGREGATE_ROOT}
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-
-{arm_plan_guard_function}
-
-echo "================================================================"
-echo "STAGE 4 CONTAM: Contamination estimation"
-echo "  Condition: {abbrev}"
-echo "  Assignment source: {assignment_source}"
-echo "  Assignment basis: {assignment_basis}"
-{arm_echo_block}
-echo "  Assignments: {selected_assignments}"
-echo "  Mode: {mode_desc.get(cond['mode'], cond['mode'])}"
-echo "  Library: lib{lib_num} (Batch {info.get('batch', '?')}, {info.get('lib_type', '?')})"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "  Output prefix: {out_prefix}"
-echo "================================================================"
-echo ""
-
-# Create output directory and symlinks
-mkdir -p "{out_dir}"
-{arm_plan_guard_call}
-{early_arm_completion_block}
-{symlink_block}
-
-# Validate upstream files
-{validation_block}
-
-# Skip if output exists
-{skip_block}
-{force_cleanup_block}
-echo "Running: {command}"
-echo ""
-
-{command}
-
-{species_alias_block}
-
-{arm_validation_block}
-
-echo ""
-echo "=== OUTPUT VALIDATION ==="
-MISSING=0
-{out_check_block}
-if [[ "${{MISSING}}" -gt 0 ]]; then
-    echo "❌ ERROR: {abbrev}/lib{lib_num} failed: ${{MISSING}} output files missing"
-    exit 1
-fi
-
-echo "✅ {abbrev}/lib{lib_num} completed successfully"
-echo "Finished: $(date)"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+def generate_contam_script(lib_num, cond, dep_job_id=None, force=False, assignment_source='demux'):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_contam_script."""
+    return orchestrator_jobs.generate_contam_script(lib_num, cond, dep_job_id, force, assignment_source)
 
 
 # =============================================================================
@@ -7169,107 +4023,8 @@ def _lib_range_for_ploidy_nn(lib_nums):
 
 
 def generate_ploidy_nn_script(lib_nums, force=False, args=None):
-    """Generate one sbatch script for NN ploidy inference over requested libraries."""
-    libs = sorted(set(lib_nums))
-    label = f"lib{libs[0]}" if len(libs) == 1 else f"lib{libs[0]}_{libs[-1]}"
-    job_name = f"ploidy_nn_{label}"
-    log_dir = os.path.join(get_log_dir(), "PLOIDY_NN")
-    script_dir = get_script_dir()
-
-    helper = resolve_process_script("run_ploidy_nn_inference.py")
-    h5ad = args.ploidy_nn_h5ad if args else PLOIDY_NN_H5AD
-    weights = args.ploidy_nn_weights if args else PLOIDY_NN_WEIGHTS
-    scaler = weights[:-3] + "_scaler.npz" if weights.endswith(".pt") else weights + "_scaler.npz"
-    out_dir = args.ploidy_calls_root if args else get_ploidy_calls_root()
-    ploidy_module = args.ploidy_nn_module if args else PLOIDY_NN_MODULE
-    qc_only = bool(args.ploidy_nn_qc_only) if args else False
-    lib_range = _lib_range_for_ploidy_nn(libs)
-
-    cmd = (
-        f'python3 "{helper}" '
-        f'--h5ad "{h5ad}" '
-        f'--weights "{weights}" '
-        f'--output_dir "{out_dir}" '
-        f'--lib_range "{lib_range}"'
-    )
-    if qc_only:
-        cmd += " --qc_only"
-    if force:
-        cmd += " --force"
-
-    output_checks = "\n".join(
-        f'if [[ ! -f "{os.path.join(out_dir, f"lib{lib}.ploidy_calls_nn.tsv")}" ]]; then\n'
-        f'    echo "❌ ERROR: Expected ploidy output missing: {os.path.join(out_dir, f"lib{lib}.ploidy_calls_nn.tsv")}"\n'
-        f'    MISSING=$((MISSING + 1))\n'
-        f'fi'
-        for lib in libs
-    )
-
-    ploidy_module_block = ""
-    if ploidy_module:
-        ploidy_module_block = f"""
-# Load the module prerequisite and then the cluster-provided ploidy inference
-# module. Do not activate conda here; Lmod requires miniforge/3 as a parent
-# module for ploidy-inference/latest on this cluster.
-module load miniforge/3
-module load "{ploidy_module}"
-"""
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=256G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-
-set -euo pipefail
-module purge
-{ploidy_module_block}
-
-mkdir -p "{log_dir}" "{out_dir}"
-
-echo "================================================================"
-echo "STAGE 5 PLOIDY_NN: optional homotypic/tetraploid NN ploidy inference"
-echo "  Libraries: {lib_range}"
-echo "  h5ad: {h5ad}"
-echo "  weights: {weights}"
-echo "  output_dir: {out_dir}"
-echo "  helper: {helper}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-for f in "{helper}" "{h5ad}" "{weights}" "{scaler}"; do
-    if [[ ! -f "$f" ]]; then
-        echo "❌ ERROR: Required PLOIDY_NN input missing: $f"
-        exit 1
-    fi
-done
-
-
-echo "Running: {cmd}"
-{cmd}
-
-MISSING=0
-{output_checks}
-if [[ "$MISSING" -gt 0 ]]; then
-    exit 1
-fi
-
-echo "✅ PLOIDY_NN completed for libraries: {lib_range}"
-echo "Finished: $(date)"
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ploidy_nn_script."""
+    return orchestrator_jobs.generate_ploidy_nn_script(lib_nums, force, args)
 
 
 # =============================================================================
@@ -7277,126 +4032,8 @@ echo "Finished: $(date)"
 # =============================================================================
 
 def generate_tetra_refine_script(lib_num, dep_job_ids=None, force=False, args=None):
-    """Generate sbatch script for tetra_refine for one library."""
-    job_name = f"tetra_refine_lib{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "TETRA_REFINE")
-    script_dir = get_script_dir()
-    helper = resolve_process_script("run_tetra_refine_for_library.py")
-    output_root = TETRA_REFINE_ROOT
-    ploidy_root = args.ploidy_calls_root if args else get_ploidy_calls_root()
-    contam_condition = args.refine_contam_condition if args else REFINE_CONTAM_CONDITION
-    external_min_prob = args.refine_external_ploidy_min_prob if args else REFINE_EXTERNAL_PLOIDY_MIN_PROB
-    demux_prefix = get_demux_prefix(lib_num)
-    expected_lines = get_expected_lines(lib_num)
-
-    deps = [str(x) for x in (dep_job_ids or []) if x]
-    dep_line = f"#SBATCH --dependency=afterok:{':'.join(deps)}" if deps else ""
-
-    cmd = (
-        f'python3 "{helper}" '
-        f'--lib {lib_num} '
-        f'--demux_prefix "{demux_prefix}" '
-        f'--expected "{expected_lines}" '
-        f'--output_root "{output_root}" '
-        f'--ploidy_calls_root "{ploidy_root}" '
-        f'--quant_root "{CONDITION_INDEX_ROOT}" '
-        f'--contam_condition "{contam_condition or ""}" '
-        f'--external_ploidy_min_prob {external_min_prob}'
-    )
-    if contam_condition:
-        cmd += (
-            f' --contam_rate "{get_contam_prefix(lib_num, contam_condition)}'
-            '.contam_rate"')
-    if args and args.require_refine_external_ploidy:
-        cmd += " --require_external_ploidy"
-    if args and args.require_refine_contam_rate:
-        cmd += " --require_contam_rate"
-    if args and args.refine_scoring_only:
-        cmd += " --scoring_only"
-
-    refined = get_refined_assignments_path(lib_num)
-    refined_simple = get_refined_simple_assignments_path(lib_num)
-    summary = get_refine_summary_path(lib_num)
-
-    force_clean = ""
-    if force:
-        out_prefix = os.path.join(output_root, f"lib{lib_num}", f"lib{lib_num}")
-        force_clean = f"""
-# --force means remove stale tetra_refine outputs only, not demux inputs.
-rm -f "{out_prefix}.refined_assignments" \
-      "{out_prefix}.refined_changed" \
-      "{out_prefix}.assignments_refined" \
-      "{out_prefix}.refine_summary"
-"""
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-
-mkdir -p "{log_dir}" "{os.path.join(output_root, f'lib{lib_num}')}"
-
-echo "================================================================"
-echo "STAGE 6 TETRA_REFINE: optional biological assignment refinement"
-echo "  Library: lib{lib_num}"
-echo "  demux_prefix: {demux_prefix}"
-echo "  expected_lines: {expected_lines}"
-echo "  output_root: {output_root}"
-echo "  ploidy_calls_root: {ploidy_root}"
-echo "  contam_condition: {contam_condition}"
-echo "  external_ploidy_min_prob: {external_min_prob}"
-echo "  helper: {helper}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-if [[ ! -f "{helper}" ]]; then
-    echo "❌ ERROR: Required TETRA_REFINE helper script missing: {helper}"
-    exit 1
-fi
-if [[ ! -x "{os.path.join(SOFTWARE_BIN, 'tetra_refine')}" ]]; then
-    echo "❌ ERROR: tetra_refine binary missing or not executable: {os.path.join(SOFTWARE_BIN, 'tetra_refine')}"
-    exit 1
-fi
-{force_clean}
-
-echo "Running: {cmd}"
-{cmd}
-
-if [[ ! -f "{refined}" ]]; then
-    echo "❌ ERROR: Expected tetra_refine output missing: {refined}"
-    exit 1
-fi
-if [[ ! -f "{summary}" ]]; then
-    echo "❌ ERROR: Expected tetra_refine summary missing: {summary}"
-    exit 1
-fi
-if [[ ! -f "{refined_simple}" ]]; then
-    echo "❌ ERROR: Expected simple refined assignments missing: {refined_simple}"
-    exit 1
-fi
-
-echo "✅ TETRA_REFINE output: {refined}"
-echo "Finished: $(date)"
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_tetra_refine_script."""
+    return orchestrator_jobs.generate_tetra_refine_script(lib_num, dep_job_ids, force, args)
 
 
 # =============================================================================
@@ -7404,180 +4041,8 @@ echo "Finished: $(date)"
 # =============================================================================
 
 def generate_posthoc_script(lib_num, dep_job_id=None, force=False):
-    """Generate sbatch script for per-cell scoring and swap audit for one library."""
-    job_name = f"posthoc_lib{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "POSTHOC")
-    script_dir = get_script_dir()
-    audit_root = get_audit_root()
-    audit_lib_dir = get_audit_lib_dir(lib_num)
-    prefix = get_demux_prefix(lib_num)
-    samples = get_default_vcf_samples_for_audit(lib_num)
-    expected_meta = get_expected_pool_metadata()
-    allowed = get_allowed_identities()
-
-    dep_line = f"#SBATCH --dependency=afterok:{dep_job_id}" if dep_job_id is not None else ""
-
-    val_files = [
-        prefix + ".counts", prefix + ".condf", prefix + ".samples",
-        prefix + ".assignments", prefix + ".diagnostics.gz", prefix + ".runner_ups.gz",
-        prefix + ".species_counts", prefix + ".species_condf", prefix + ".species_samples",
-        samples, expected_meta, PANEL_METADATA,
-    ]
-    if allowed:
-        val_files.append(allowed)
-    val_lines = []
-    for vf in val_files:
-        val_lines.append(
-            f'if [[ ! -f "{vf}" ]]; then\n'
-            f'    echo "❌ ERROR: Required POSTHOC file missing: {vf}"\n'
-            f'    exit 1\n'
-            f'fi')
-    validation_block = "\n".join(val_lines)
-
-    skip_block = ""
-    if not force:
-        skip_block = (
-            f'if [[ -f "{get_call_qc_path(lib_num)}" ]] && '
-            f'[[ -f "{get_species_qc_path(lib_num)}" ]] && '
-            f'[[ -f "{get_swap_report_path(lib_num)}" ]]; then\n'
-            f'    echo "✅ POSTHOC outputs already exist for lib{lib_num}"\n'
-            f'    echo "Skipping (use --force to rerun)"\n'
-            f'    exit 0\n'
-            f'fi\n'
-        )
-
-    allowed_args = ""
-    if allowed:
-        allowed_args = f' --allowed_identities "{allowed}" --allowed_identities_source file'
-
-    swap_audit_prepare = resolve_process_script("swap_audit_prepare.py")
-    swap_audit_summarize = resolve_process_script("swap_audit_summarize.py")
-    swap_audit_aggregate = resolve_process_script("swap_audit_aggregate.py")
-
-    prep_cmd = (
-        f'python3 "{swap_audit_prepare}" '
-        f'--vcf_samples "{samples}" '
-        f'--expected_pool_metadata "{expected_meta}" '
-        f'--demux_root "{get_demux_dir(lib_num)}" '
-        f'--audit_root "{audit_root}" '
-        f'--refined_assignments_root "{TETRA_REFINE_ROOT}" '
-        f'--libraries lib{lib_num} '
-        f'--panel_metadata "{PANEL_METADATA}" '
-        f'--overwrite{allowed_args}'
-    )
-    summarize_cmd = (
-        f'python3 "{swap_audit_summarize}" '
-        f'--lib lib{lib_num} '
-        f'--capabilities_manifest "{os.path.join(audit_lib_dir, f"lib{lib_num}.capabilities.json")}" '
-        f'--audit_root "{audit_root}" '
-        f'--expected_metadata "{expected_meta}" '
-        f'--panel_metadata "{PANEL_METADATA}" '
-        f'--out_prefix "{os.path.join(audit_lib_dir, f"lib{lib_num}")}" '
-        f'--overwrite'
-    )
-    capabilities_manifest = os.path.join(audit_lib_dir, f"lib{lib_num}.capabilities.json")
-    per_lib_score_commands = os.path.join(audit_lib_dir, f"lib{lib_num}.run_tetra_score_calls_commands.sh")
-    per_lib_audit_commands = os.path.join(audit_lib_dir, f"lib{lib_num}.run_audit_demux_parallel_commands.sh")
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=16G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-export OMP_NUM_THREADS="${{SLURM_CPUS_PER_TASK}}"
-
-mkdir -p "{log_dir}" "{audit_root}"
-
-echo "================================================================"
-echo "STAGE 7 POSTHOC: tetra_score_calls + sample-swap audit"
-echo "  Library: lib{lib_num}"
-echo "  Demux prefix: {prefix}"
-echo "  Audit root: {audit_root}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-# Validate helper scripts resolved by orchestrator at job-generation time
-for helper in "{swap_audit_prepare}" "{swap_audit_summarize}" "{swap_audit_aggregate}"; do
-    if [[ ! -f "$helper" ]]; then
-        echo "❌ ERROR: Required helper script missing: $helper"
-        exit 1
-    fi
-done
-
-{validation_block}
-
-{skip_block}
-
-echo "=== Preparing audit manifest and commands ==="
-echo "Running: {prep_cmd}"
-{prep_cmd}
-
-manifest="{capabilities_manifest}"
-score_commands="{per_lib_score_commands}"
-audit_commands="{per_lib_audit_commands}"
-
-if [[ ! -s "$manifest" ]]; then
-    echo "❌ ERROR: swap_audit_prepare did not create capabilities manifest: $manifest"
-    echo "POSTHOC preflight failed; refusing to run tetra_score_calls, audit demux, summarize, or aggregate."
-    exit 1
-fi
-
-if [[ ! -s "$score_commands" ]]; then
-    echo "❌ ERROR: swap_audit_prepare did not create per-library tetra_score_calls commands: $score_commands"
-    exit 1
-fi
-
-if [[ ! -s "$audit_commands" ]]; then
-    echo "❌ ERROR: swap_audit_prepare did not create per-library audit demux commands: $audit_commands"
-    exit 1
-fi
-
-echo "=== Running tetra_score_calls ==="
-bash "$score_commands"
-
-echo "=== Running demux reuse-count swap audit ==="
-bash "$audit_commands"
-
-echo "=== Summarizing swap audit ==="
-echo "Running: {summarize_cmd}"
-{summarize_cmd}
-
-MISSING=0
-for f in \
-    "{get_call_qc_path(lib_num)}" \
-    "{get_species_qc_path(lib_num)}" \
-    "{get_swap_report_path(lib_num)}"; do
-    if [[ ! -f "$f" ]]; then
-        echo "❌ ERROR: Expected POSTHOC output missing: $f"
-        MISSING=$((MISSING + 1))
-    else
-        echo "✅ $f"
-    fi
-done
-if [[ "$MISSING" -gt 0 ]]; then
-    exit 1
-fi
-
-echo "Finished POSTHOC lib{lib_num}: $(date)"
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_posthoc_script."""
+    return orchestrator_jobs.generate_posthoc_script(lib_num, dep_job_id, force)
 
 
 # =============================================================================
@@ -7585,90 +4050,8 @@ echo "Finished POSTHOC lib{lib_num}: $(date)"
 # =============================================================================
 
 def generate_posthoc_summary_script(lib_num, dep_job_id=None):
-    """Generate a small SLURM job that reruns only swap_audit_summarize.py."""
-    job_name = f"posthoc_summary_lib{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "POSTHOC_SUMMARY")
-    script_dir = get_script_dir()
-    audit_root = get_audit_root()
-    audit_lib_dir = get_audit_lib_dir(lib_num)
-    expected_meta = get_expected_pool_metadata()
-    manifest = os.path.join(audit_lib_dir, f"lib{lib_num}.capabilities.json")
-    out_prefix = os.path.join(audit_lib_dir, f"lib{lib_num}")
-    swap_audit_summarize = resolve_process_script("swap_audit_summarize.py")
-
-    dep_line = f"#SBATCH --dependency=afterok:{dep_job_id}" if dep_job_id is not None else ""
-    summarize_cmd = (
-        f'python3 "{swap_audit_summarize}" '
-        f'--lib lib{lib_num} '
-        f'--capabilities_manifest "{manifest}" '
-        f'--audit_root "{audit_root}" '
-        f'--expected_metadata "{expected_meta}" '
-        f'--panel_metadata "{PANEL_METADATA}" '
-        f'--out_prefix "{out_prefix}" '
-        f'--overwrite'
-    )
-    swap_report = get_swap_report_path(lib_num)
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=8G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-mkdir -p "{log_dir}" "{audit_lib_dir}"
-
-echo "================================================================"
-echo "POSTHOC_SUMMARY: existing audit outputs -> refreshed verdicts"
-echo "  Library: lib{lib_num}"
-echo "  Audit root: {audit_root}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-if [[ ! -f "{swap_audit_summarize}" ]]; then
-    echo "ERROR: Required summary helper missing: {swap_audit_summarize}"
-    exit 1
-fi
-if [[ ! -f "{manifest}" ]]; then
-    echo "ERROR: Capabilities manifest missing: {manifest}"
-    exit 1
-fi
-
-echo "Running summary-only refresh. No demux_parallel or tetra_score_calls will run."
-echo "Command: {summarize_cmd}"
-{summarize_cmd} &
-summary_pid=$!
-while kill -0 "$summary_pid" 2>/dev/null; do
-    echo "  lib{lib_num} summary still running: $(date)"
-    sleep 60
-done
-wait "$summary_pid"
-
-if [[ ! -f "{swap_report}" ]]; then
-    echo "ERROR: Expected refreshed swap report missing: {swap_report}"
-    exit 1
-fi
-
-echo "POSTHOC_SUMMARY complete for lib{lib_num}: $(date)"
-echo "  {swap_report}"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_posthoc_summary_script."""
+    return orchestrator_jobs.generate_posthoc_summary_script(lib_num, dep_job_id)
 
 
 # =============================================================================
@@ -7676,142 +4059,13 @@ echo "  {swap_report}"
 # =============================================================================
 
 def generate_unexpected_component_nn_script(lib_num, dep_job_id=None):
-    """Generate one analysis-only SLURM job for a library NN cross-check."""
-    job_name = f"unexpected_component_nn_lib{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "UNEXPECTED_COMPONENT_NN")
-    script_dir = get_script_dir()
-    audit_root = get_audit_root()
-    out_root = get_unexpected_component_nn_root()
-    libname = f"lib{lib_num}"
-    helper = resolve_process_script("analyze_unexpected_component_nn.py")
-    dep_line = f"#SBATCH --dependency=afterok:{dep_job_id}" if dep_job_id is not None else ""
-
-    swap_report = get_swap_report_path(lib_num)
-    swap_scores = os.path.join(get_audit_lib_dir(lib_num), f"{libname}.swap_scores.tsv")
-    call_qc = get_call_qc_path(lib_num)
-    nn_calls = get_ploidy_calls_path(lib_num)
-    summary_out = os.path.join(out_root, libname, f"{libname}.unexpected_component_nn_summary.tsv")
-
-    cmd = (
-        f'python3 "{helper}" '
-        f'--lib {libname} '
-        f'--audit-root "{audit_root}" '
-        f'--nn-root "{get_ploidy_calls_root()}" '
-        f'--out-root "{out_root}"'
-    )
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=8G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-mkdir -p "{log_dir}" "{out_root}/{libname}"
-
-echo "================================================================"
-echo "UNEXPECTED_COMPONENT_NN: POSTHOC genotype signal x NN P(tet)"
-echo "  Library: {libname}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-for f in "{helper}" "{swap_report}" "{swap_scores}" "{call_qc}" "{nn_calls}"; do
-    if [[ ! -f "$f" ]]; then
-        echo "ERROR: Required input missing: $f"
-        exit 1
-    fi
-done
-
-echo "Analysis only: no demux, NN inference, tetra_refine, or POSTHOC recomputation."
-echo "Running: {cmd}"
-{cmd}
-
-if [[ ! -f "{summary_out}" ]]; then
-    echo "ERROR: Expected summary missing: {summary_out}"
-    exit 1
-fi
-
-echo "UNEXPECTED_COMPONENT_NN complete for {libname}: $(date)"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_unexpected_component_nn_script."""
+    return orchestrator_jobs.generate_unexpected_component_nn_script(lib_num, dep_job_id)
 
 
 def generate_unexpected_component_nn_aggregate_script(dep_job_ids=None, libraries=None):
-    """Aggregate per-library NN cross-check outputs after all jobs finish."""
-    job_name = "unexpected_component_nn_aggregate"
-    log_dir = os.path.join(get_log_dir(), "UNEXPECTED_COMPONENT_NN")
-    script_dir = get_script_dir()
-    out_root = get_unexpected_component_nn_root()
-    helper = resolve_process_script("analyze_unexpected_component_nn.py")
-    deps = [str(x) for x in (dep_job_ids or []) if x]
-    dep_line = f"#SBATCH --dependency=afterok:{':'.join(deps)}" if deps else ""
-    lib_spec = " ".join(str(x) for x in (libraries or [])) or "1-40"
-    cmd = (
-        f'python3 "{helper}" --aggregate '
-        f'--libraries "{lib_spec}" '
-        f'--audit-root "{get_audit_root()}" '
-        f'--nn-root "{get_ploidy_calls_root()}" '
-        f'--out-root "{out_root}"'
-    )
-    aggregate_out = os.path.join(out_root, "all_libraries.unexpected_component_nn_summary.tsv")
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-mkdir -p "{log_dir}" "{out_root}"
-
-if [[ ! -f "{helper}" ]]; then
-    echo "ERROR: Required helper missing: {helper}"
-    exit 1
-fi
-
-echo "=== Aggregate unexpected-component x NN cross-check ==="
-echo "Running: {cmd}"
-{cmd}
-
-if [[ ! -f "{aggregate_out}" ]]; then
-    echo "ERROR: Expected aggregate missing: {aggregate_out}"
-    exit 1
-fi
-
-echo "Aggregate complete: {aggregate_out}"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_unexpected_component_nn_aggregate_script."""
+    return orchestrator_jobs.generate_unexpected_component_nn_aggregate_script(dep_job_ids, libraries)
 
 
 # =============================================================================
@@ -7819,886 +4073,41 @@ echo "Aggregate complete: {aggregate_out}"
 # =============================================================================
 
 def generate_posthoc_aggregate_script(dep_job_ids=None):
-    """Generate one final all-library swap-audit aggregation job."""
-    job_name = "posthoc_aggregate"
-    log_dir = os.path.join(get_log_dir(), "POSTHOC")
-    script_dir = get_script_dir()
-    audit_root = get_audit_root()
-    swap_audit_aggregate = resolve_process_script("swap_audit_aggregate.py")
-
-    deps = [str(x) for x in (dep_job_ids or []) if x]
-    dep_line = f"#SBATCH --dependency=afterok:{':'.join(deps)}" if deps else ""
-
-    aggregate_cmd = (
-        f'python3 "{swap_audit_aggregate}" '
-        f'--audit_root "{audit_root}" '
-        f'--refined_assignments_root "{TETRA_REFINE_ROOT}" '
-        f'--overwrite'
-    )
-    aggregate_output = os.path.join(audit_root, "all_libraries.swap_audit.tsv")
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-mkdir -p "{log_dir}" "{audit_root}"
-
-if [[ ! -f "{swap_audit_aggregate}" ]]; then
-    echo "ERROR: Required POSTHOC aggregation helper missing: {swap_audit_aggregate}"
-    exit 1
-fi
-
-echo "=== Final all-library POSTHOC aggregation ==="
-echo "Running: {aggregate_cmd}"
-{aggregate_cmd}
-
-if [[ ! -f "{aggregate_output}" ]]; then
-    echo "ERROR: Expected POSTHOC aggregate missing: {aggregate_output}"
-    exit 1
-fi
-
-echo "POSTHOC aggregate complete: {aggregate_output}"
-"""
-
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_posthoc_aggregate_script."""
+    return orchestrator_jobs.generate_posthoc_aggregate_script(dep_job_ids)
 
 
 # =============================================================================
 # Stage 6 HYBRID: post-hoc independent individual/species reconciliation
 # =============================================================================
 
-def generate_hybrid_script(lib_num, dep_job_ids=None, force=False,
-                           individual_condition="IND_RF",
-                           species_condition="SP_RF",
-                           fixed_species_condition="SP_FIXED_EMPTY"):
-    """Generate sbatch script for explicit post-hoc hybrid reconciliation.
-
-    This is not the legacy species_regularize path and not a C++ joint likelihood.
-    It combines outputs from independently-run native individual and species paths.
-    """
-    job_name = f"hybrid_lib{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "HYBRID")
-    script_dir = get_script_dir()
-    out_dir = get_hybrid_lib_dir(lib_num)
-    out_file = get_hybrid_summary_path(lib_num)
-
-    dep_line = ""
-    if dep_job_ids:
-        dep_ids = ":".join(str(j) for j in dep_job_ids if j is not None)
-        if dep_ids:
-            dep_line = f"#SBATCH --dependency=afterok:{dep_ids}"
-
-    val_files = [
-        get_swap_report_path(lib_num),
-        get_call_qc_path(lib_num),
-        get_species_qc_path(lib_num),
-        get_contam_prefix(lib_num, individual_condition) + ".contam_rate",
-        get_contam_prefix(lib_num, species_condition) + ".contam_rate",
-        get_contam_prefix(lib_num, species_condition) + ".species_prof",
-    ]
-    if fixed_species_condition:
-        fixed_prefix = get_contam_prefix(lib_num, fixed_species_condition)
-        val_files.extend([fixed_prefix + ".contam_rate", fixed_prefix + ".species_prof"])
-    val_lines = []
-    for vf in val_files:
-        val_lines.append(
-            f'if [[ ! -f "{vf}" ]]; then\n'
-            f'    echo "❌ ERROR: Required HYBRID input missing: {vf}"\n'
-            f'    exit 1\n'
-            f'fi')
-    validation_block = "\n".join(val_lines)
-
-    skip_block = ""
-    if not force:
-        skip_block = (
-            f'if [[ -f "{out_file}" ]]; then\n'
-            f'    echo "✅ HYBRID output already exists for lib{lib_num}: {out_file}"\n'
-            f'    echo "Skipping (use --force to rerun)"\n'
-            f'    exit 0\n'
-            f'fi\n'
-        )
-
-    hybrid_reconcile = resolve_process_script("hybrid_posthoc_reconcile.py")
-
-    # Repair explicit .species_prof aliases if native species jobs completed under
-    # a binary that wrote only .contam_prof.
-    repair_aliases = []
-    for cond_name in [species_condition, fixed_species_condition]:
-        if cond_name:
-            repair_aliases.append(species_profile_alias_block(get_contam_prefix(lib_num, cond_name)))
-    repair_species_aliases_block = "\n".join(repair_aliases)
-
-    cmd = (
-        f'python3 "{hybrid_reconcile}" '
-        f'--lib lib{lib_num} '
-        f'--audit_root "{get_audit_root()}" '
-        f'--quant_root "{CONDITION_INDEX_ROOT}" '
-        f'--individual_condition "{individual_condition}" '
-        f'--species_condition "{species_condition}" '
-        f'--fixed_species_condition "{fixed_species_condition}" '
-        f'--out "{out_file}"'
-    )
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-export PATH="{SOFTWARE_BIN}:$PATH"
-mkdir -p "{log_dir}" "{out_dir}"
-
-echo "================================================================"
-echo "STAGE 8 HYBRID: post-hoc reconciliation"
-echo "  Library: lib{lib_num}"
-echo "  Individual condition: {individual_condition}"
-echo "  Species condition: {species_condition}"
-echo "  Fixed species comparator: {fixed_species_condition}"
-echo "  Output: {out_file}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-# Validate helper script resolved by orchestrator at job-generation time
-if [[ ! -f "{hybrid_reconcile}" ]]; then
-    echo "❌ ERROR: Required helper script missing: {hybrid_reconcile}"
-    exit 1
-fi
-
-# Repair native species profile aliases before validation
-{repair_species_aliases_block}
-
-{validation_block}
-
-{skip_block}
-
-echo "Running: {cmd}"
-{cmd}
-
-if [[ ! -f "{out_file}" ]]; then
-    echo "❌ ERROR: Expected HYBRID output missing: {out_file}"
-    exit 1
-fi
-
-echo "✅ HYBRID output: {out_file}"
-echo "Finished HYBRID lib{lib_num}: $(date)"
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
+generate_hybrid_script = legacy.generate_hybrid_script
 
 
 # =============================================================================
 # Stage 9 MT_FUSION: per-cell mitochondrial ratios
 # =============================================================================
 
-def generate_mt_fusion_script(lib_num, dep_job_ids=None, force=False, args=None,
-                              prefer_future_refined=False):
-    """Generate one per-library mt_fusion_ratio SLURM job."""
-    job_name = f"mt_fusion_lib{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "MT_FUSION")
-    mt_variant = get_mt_rna_ambient_variant(args)
-    if mt_variant:
-        log_dir = os.path.join(log_dir, mt_variant)
-    script_dir = get_script_dir()
-    out_dir = get_mt_lib_dir(lib_num, args)
-    out_prefix = get_mt_prefix(lib_num, args)
-    binary = os.path.join(SOFTWARE_BIN, "mt_fusion_ratio")
-    bam = get_mt_bam_path(lib_num, args)
-    assignments = get_mt_assignments_path(
-        lib_num, args, prefer_future_refined=prefer_future_refined)
-    library_id = get_mt_library_id(lib_num, args)
-    rna_ambient_path = get_mt_rna_ambient_path(lib_num, args)
-    rna_ambient_provenance_path = (
-        get_mt_rna_ambient_provenance_path(lib_num, args)
-        if rna_ambient_path else None)
-    rna_ambient_arm_contract = None
-    rna_ambient_candidate_set = ""
-    rna_ambient_plan_fingerprint = ""
-    rna_ambient_arm = ""
-    rna_ambient_assignment_basis = ""
-    rna_ambient_roster_basis = ""
-    if (rna_ambient_path and
-            args.mt_rna_ambient_assignment_source in IDENTITY_AMBIENT_ARMS):
-        arm_inputs = identity_ambient_arm_inputs(
-            lib_num, args.mt_rna_ambient_assignment_source)
-        if arm_inputs is None:
-            raise ValueError(
-                f"RNA ambient arm {args.mt_rna_ambient_assignment_source} "
-                f"is not applicable to lib{lib_num}")
-        rna_ambient_candidate_set = arm_inputs["candidate_set"]
-        rna_ambient_plan_fingerprint = arm_inputs["plan_fingerprint"]
-        rna_ambient_arm = arm_inputs["arm"]
-        rna_ambient_assignment_basis = arm_inputs["assignment_basis"]
-        rna_ambient_roster_basis = arm_inputs["roster_basis"]
-        rna_ambient_arm_contract = get_contam_prefix(
-            lib_num, args.mt_rna_ambient_condition,
-            args.mt_rna_ambient_assignment_source,
-        ) + ".identity_ambient_arm.tsv"
+def _mt_ratio_context():
+    from types import SimpleNamespace
+    context = SimpleNamespace(**globals())
+    context.SOFTWARE_BIN = TET_MITO_BIN
+    context.module_block = lambda: ("module purge\n"
+        f"export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(RUN_PARAMETERS_PATH)}\n"
+        "module load miniforge/3 genomics-base/latest htslib/1.20 cellbouncer/dev tet-mito/dev\n"
+        "module list 2>&1")
+    return context
 
-    deps = [str(x) for x in (dep_job_ids or []) if x]
-    dep_line = f"#SBATCH --dependency=afterok:{':'.join(deps)}" if deps else ""
 
-    self_learn_rho = (
-        args.mt_rho_mode == "shrink" and
-        args.mt_rho_reference is None and
-        args.mt_pooled_rho is None
-    )
-    scratch_prefix = os.path.join(out_dir, f"lib{lib_num}.rho_learning_free")
-    scratch_ratio = scratch_prefix + ".mt_ratio.tsv"
-    learned_rho_reference = os.path.join(out_dir, f"lib{lib_num}.rho_reference.tsv")
+def generate_mt_fusion_script(lib_num, dep_job_ids=None, force=False, args=None, prefer_future_refined=False):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_mt_fusion_script."""
+    return orchestrator_jobs.generate_mt_fusion_script(lib_num, dep_job_ids, force, args, prefer_future_refined)
 
-    base_args = (
-        f'"{binary}" '
-        f'--bam "{bam}" '
-        f'--vcf "{args.mt_vcf}" '
-        f'--assignments "{assignments}" '
-        f'--library_id "{library_id}" '
-        f'--site_manifest "{args.mt_site_manifest}" '
-        f'--assay_mode {args.mt_assay_mode} '
-        f'--likelihood {args.mt_likelihood} '
-        f'--single_parent_epsilon {args.mt_single_parent_epsilon:.17g} '
-        f'--rho_low_information_molecules {args.mt_rho_low_information_molecules} '
-        f'--site_influence_mode {args.mt_site_influence_mode} '
-        f'--threads "${{SLURM_CPUS_PER_TASK}}"'
-    )
-
-    common_optional_args = ""
-    if args.mt_site_calibration:
-        common_optional_args += f' --site_calibration "{args.mt_site_calibration}"'
-    if args.mt_site_calibration_stratum_template:
-        common_optional_args += (
-            ' --site_calibration_stratum '
-            f'"{_expand_mt_template(args.mt_site_calibration_stratum_template, lib_num)}"'
-        )
-    if args.mt_mask_bed:
-        common_optional_args += f' --mt_mask_bed "{args.mt_mask_bed}"'
-    if args.mt_atac_include_singletons:
-        common_optional_args += ' --atac_include_singletons'
-    if rna_ambient_path:
-        common_optional_args += (
-            f' --rna_ambient_fraction_file "{rna_ambient_path}"'
-            f' --rna_ambient_condition "{args.mt_rna_ambient_condition}"'
-        )
-        if args.mt_rna_ambient_max is not None:
-            common_optional_args += (
-                f' --rna_ambient_qc_max {args.mt_rna_ambient_max:.17g}')
-
-    auto_empty_barcodes = (
-        args.mt_ambient_qc_max is not None and
-        not args.mt_ambient_none and
-        not args.mt_ambient_profile_template and
-        not args.mt_empty_barcodes_template
-    )
-    auto_empty_barcodes_path = os.path.join(
-        out_dir, f"lib{lib_num}.mt_empty_barcodes.txt")
-    filtered_barcodes = get_filtered_barcodes(lib_num)
-
-    final_ambient_args = ""
-    if args.mt_ambient_profile_template:
-        final_ambient_args += (
-            f' --ambient_profile "{_expand_mt_template(args.mt_ambient_profile_template, lib_num)}"'
-        )
-    elif args.mt_empty_barcodes_template:
-        final_ambient_args += (
-            f' --empty_barcodes "{_expand_mt_template(args.mt_empty_barcodes_template, lib_num)}"'
-        )
-    elif auto_empty_barcodes:
-        final_ambient_args += f' --empty_barcodes "{auto_empty_barcodes_path}"'
-    else:
-        # No mt-specific ambient source is implied by the nuclear contamination
-        # outputs. Default explicitly to the estimator's no-ambient mode when
-        # ambient QC is not requested.
-        final_ambient_args += ' --ambient_none'
-    if args.mt_ambient_qc_max is not None:
-        final_ambient_args += f' --ambient_qc_max {args.mt_ambient_qc_max:.17g}'
-
-    final_base_cmd = (
-        base_args +
-        f' --output_prefix "{out_prefix}"' +
-        ' --write_profile_grid' +
-        f' --profile_grid_step {args.mt_profile_grid_step:.17g}' +
-        common_optional_args +
-        final_ambient_args
-    )
-
-    scratch_free_cmd = (
-        base_args +
-        f' --output_prefix "{scratch_prefix}"' +
-        common_optional_args +
-        ' --rho_mode free --ambient_none'
-    )
-
-    canonical_cmd = ""
-    if not self_learn_rho:
-        canonical_cmd = (
-            final_base_cmd +
-            f' --rho_mode {args.mt_rho_mode}' +
-            f' --rho_prior_strength {args.mt_rho_prior_strength:.17g}'
-        )
-        if args.mt_rho_reference:
-            canonical_cmd += f' --rho_reference "{args.mt_rho_reference}"'
-        if args.mt_pooled_rho is not None:
-            canonical_cmd += f' --pooled_rho {args.mt_pooled_rho:.17g}'
-
-    val_files = [binary, bam, args.mt_vcf, assignments, args.mt_site_manifest]
-    if args.mt_ambient_profile_template:
-        val_files.append(_expand_mt_template(args.mt_ambient_profile_template, lib_num))
-    if args.mt_empty_barcodes_template:
-        val_files.append(_expand_mt_template(args.mt_empty_barcodes_template, lib_num))
-    if auto_empty_barcodes:
-        val_files.append(filtered_barcodes)
-    if args.mt_site_calibration:
-        val_files.append(args.mt_site_calibration)
-    if args.mt_rho_reference:
-        val_files.append(args.mt_rho_reference)
-    if args.mt_mask_bed:
-        val_files.append(args.mt_mask_bed)
-    if rna_ambient_path:
-        val_files.append(rna_ambient_path)
-    if rna_ambient_arm_contract:
-        val_files.append(rna_ambient_arm_contract)
-    validation_block = "\n".join(
-        f'if [[ ! -s "{path}" ]]; then echo "ERROR: Required MT_FUSION input missing or empty: {path}"; exit 1; fi'
-        for path in val_files
-    )
-
-    rna_ambient_contract_function = ""
-    rna_ambient_write_block = ""
-    if rna_ambient_path:
-        arm_contract_arg = rna_ambient_arm_contract or ""
-        rna_ambient_qc_max_token = (
-            "NA" if args.mt_rna_ambient_max is None else
-            format(args.mt_rna_ambient_max, ".17g"))
-        rna_ambient_contract_function = f'''
-validate_rna_ambient_provenance() {{
-    python3 - "$1" "{rna_ambient_path}" "{arm_contract_arg}" \
-        "{rna_ambient_provenance_path}" "{args.mt_rna_ambient_condition}" \
-        "{args.mt_rna_ambient_assignment_source}" \
-        "{rna_ambient_candidate_set}" "{rna_ambient_plan_fingerprint}" \
-        "lib{lib_num}" "{rna_ambient_arm}" \
-        "{rna_ambient_assignment_basis}" "{rna_ambient_roster_basis}" \
-        "{rna_ambient_qc_max_token}" "{args.mt_assignment_source}" \
-        "{assignments}" <<'PY'
-import csv
-import hashlib
-import json
-import os
-import sys
-
-(mode, rate_path, arm_contract_path, provenance_path, condition, source,
- candidate_set, plan_fingerprint, library, arm, assignment_basis,
- roster_basis, qc_max_token, mt_assignment_source, mt_assignments) = sys.argv[1:]
-
-def record(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    status = os.stat(path)
-    return {{
-        "path": os.path.abspath(path),
-        "size_bytes": int(status.st_size),
-        "sha256": digest.hexdigest(),
-    }}
-
-arm_record = None
-if arm_contract_path:
-    with open(arm_contract_path, "r", encoding="utf-8", newline="") as handle:
-        rows = list(csv.DictReader(handle, delimiter="\t"))
-    if len(rows) != 1:
-        raise SystemExit("RNA ambient arm contract must contain exactly one row")
-    row = rows[0]
-    expected = {{
-        "library": library,
-        "condition": condition,
-        "arm": arm,
-        "arm_key": source,
-        "assignment_basis": assignment_basis,
-        "roster_basis": roster_basis,
-        "candidate_set": candidate_set,
-        "plan_fingerprint": plan_fingerprint,
-        "assignment_update_mode": "iterative_frozen",
-        "assignment_score_basis": "original_demux_all_arms",
-    }}
-    for field, value in expected.items():
-        if row.get(field) != value:
-            raise SystemExit(
-                f"RNA ambient arm contract {{field}} mismatch: "
-                f"{{row.get(field)!r}} != {{value!r}}")
-    arm_record = record(arm_contract_path)
-
-payload = {{
-    "schema_version": 1,
-    "library": int(library[3:]),
-    "condition": condition,
-    "assignment_source": source,
-    "mt_assignment_source": mt_assignment_source,
-    "mt_assignments": record(mt_assignments),
-    "rna_ambient_qc_max": (
-        None if qc_max_token == "NA" else float(qc_max_token)),
-    "candidate_set": candidate_set,
-    "plan_fingerprint": plan_fingerprint,
-    "contam_rate": record(rate_path),
-    "arm_contract": arm_record,
-}}
-if mode == "check":
-    try:
-        with open(provenance_path, "r", encoding="utf-8") as handle:
-            observed = json.load(handle)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"RNA ambient provenance is unavailable: {{exc}}")
-    if observed != payload:
-        raise SystemExit("RNA ambient provenance is stale")
-elif mode == "write":
-    tmp = f"{{provenance_path}}.tmp.{{os.getpid()}}"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\\n")
-    os.replace(tmp, provenance_path)
-else:
-    raise SystemExit(f"unknown provenance mode: {{mode}}")
-PY
-}}
-'''
-        rna_ambient_write_block = "validate_rna_ambient_provenance write"
-
-    skip_block = ""
-    if not force:
-        if rna_ambient_path:
-            outputs = (
-                get_mt_ratio_path(lib_num, args),
-                get_mt_profile_path(lib_num, args),
-                get_mt_qc_path(lib_num, args),
-            )
-            complete = " && ".join(
-                f'[[ -s "{path}" ]]' for path in outputs)
-            any_artifact = " || ".join(
-                f'[[ -e "{path}" ]]' for path in
-                (*outputs, rna_ambient_provenance_path))
-            skip_block = f'''if {complete}; then
-    if validate_rna_ambient_provenance check; then
-        echo "MT_FUSION outputs already match the selected RNA ambient source for lib{lib_num}; skipping"
-        exit 0
-    fi
-    echo "ERROR: existing MT_FUSION outputs have stale RNA ambient provenance; rerun with --force" >&2
-    exit 1
-fi
-if {any_artifact}; then
-    echo "ERROR: incomplete MT_FUSION outputs/provenance exist; rerun with --force" >&2
-    exit 1
-fi
-'''
-        else:
-            skip_block = (
-                f'if [[ -s "{get_mt_ratio_path(lib_num, args)}" ]] && '
-                f'[[ -s "{get_mt_profile_path(lib_num, args)}" ]] && '
-                f'[[ -s "{get_mt_qc_path(lib_num, args)}" ]]; then\n'
-                f'    echo "MT_FUSION outputs already exist for lib{lib_num}; skipping (use --force to rerun)"\n'
-                f'    exit 0\n'
-                f'fi\n'
-            )
-
-    force_cleanup = ""
-    if force:
-        force_cleanup = (
-            f'rm -f "{out_prefix}.mt_ratio.tsv" "{out_prefix}.mt_profile.tsv.gz" '
-            f'"{out_prefix}.mt_qc.tsv" "{out_prefix}.mt_site_counts.tsv" '
-            f'"{out_prefix}.mt_ambient_profile.tsv"\n'
-        )
-        if rna_ambient_provenance_path:
-            force_cleanup += f'rm -f "{rna_ambient_provenance_path}"\n'
-        if self_learn_rho:
-            force_cleanup += (
-                f'rm -f "{learned_rho_reference}" "{scratch_prefix}".mt_*\n'
-            )
-
-    auto_empty_barcodes_block = ""
-    if auto_empty_barcodes:
-        auto_empty_barcodes_block = f"""
-echo "=== AUTO MT NON-CELL BARCODE DERIVATION ==="
-AUTO_EMPTY_BARCODES="{auto_empty_barcodes_path}"
-MT_BAM="{bam}"
-FILTERED_BARCODES="{filtered_barcodes}"
-TMP_SUFFIX="${{SLURM_JOB_ID:-$$}}"
-CHR_M_BARCODES_TMP="${{AUTO_EMPTY_BARCODES}}.chrM.${{TMP_SUFFIX}}.tmp"
-FILTERED_BARCODES_TMP="${{AUTO_EMPTY_BARCODES}}.filtered.${{TMP_SUFFIX}}.tmp"
-EMPTY_BARCODES_TMP="${{AUTO_EMPTY_BARCODES}}.new.${{TMP_SUFFIX}}.tmp"
-trap 'rm -f "$CHR_M_BARCODES_TMP" "$FILTERED_BARCODES_TMP" "$EMPTY_BARCODES_TMP"' EXIT
-
-samtools view "$MT_BAM" chrM \\
-    | awk '{{for (i = 12; i <= NF; ++i) {{if ($i ~ /^CB:Z:/) {{cb = substr($i, 6); if (cb != "") print cb; break}}}}}}' \\
-    | LC_ALL=C sort -u > "$CHR_M_BARCODES_TMP"
-
-gzip -cd "$FILTERED_BARCODES" \\
-    | awk '{{sub(/\\r$/, "", $1); if ($1 != "") print $1}}' \\
-    | LC_ALL=C sort -u > "$FILTERED_BARCODES_TMP"
-
-LC_ALL=C comm -23 "$CHR_M_BARCODES_TMP" "$FILTERED_BARCODES_TMP" > "$EMPTY_BARCODES_TMP"
-
-CHR_M_BARCODE_COUNT=$(wc -l < "$CHR_M_BARCODES_TMP")
-FILTERED_BARCODE_COUNT=$(wc -l < "$FILTERED_BARCODES_TMP")
-EMPTY_BARCODE_COUNT=$(wc -l < "$EMPTY_BARCODES_TMP")
-echo "  Unique chrM CB barcodes: $CHR_M_BARCODE_COUNT"
-echo "  Filtered-cell barcodes: $FILTERED_BARCODE_COUNT"
-echo "  Resulting non-cell barcodes: $EMPTY_BARCODE_COUNT"
-
-if [[ ! -s "$EMPTY_BARCODES_TMP" ]]; then
-    echo "ERROR: Auto-generated MT non-cell barcode list is empty for lib{lib_num}"
-    exit 1
-fi
-
-mv -f "$EMPTY_BARCODES_TMP" "$AUTO_EMPTY_BARCODES"
-rm -f "$CHR_M_BARCODES_TMP" "$FILTERED_BARCODES_TMP"
-trap - EXIT
-echo "  Wrote: $AUTO_EMPTY_BARCODES"
-echo ""
-"""
-
-    rho_learning_block = ""
-    scratch_cleanup_block = ""
-    if self_learn_rho:
-        rho_learning_block = f"""
-echo "=== SAME-LIBRARY RHO REFERENCE LEARNING ==="
-SCRATCH_PREFIX="{scratch_prefix}"
-SCRATCH_RATIO="{scratch_ratio}"
-RHO_REFERENCE="{learned_rho_reference}"
-rm -f "$RHO_REFERENCE" "$SCRATCH_PREFIX".mt_*
-
-echo "Running scratch free-rho fit: {scratch_free_cmd}"
-{scratch_free_cmd}
-
-if [[ ! -s "$SCRATCH_RATIO" ]]; then
-    echo "ERROR: Rho-learning scratch ratio output missing or empty: $SCRATCH_RATIO"
-    exit 1
-fi
-
-echo "Building same-library rho reference: $RHO_REFERENCE"
-set +e
-python3 - "$SCRATCH_RATIO" "$RHO_REFERENCE" "{args.mt_assay_mode}" "{library_id}" <<'PY'
-import csv
-import math
-import statistics
-import sys
-from collections import defaultdict
-
-ratio_path, out_path, assay_mode, library_id = sys.argv[1:5]
-
-by_pair = defaultdict(list)
-all_rho = []
-
-with open(ratio_path, newline="") as handle:
-    reader = csv.DictReader(handle, delimiter="\\t")
-    fieldnames = set(reader.fieldnames or [])
-    required = {{
-        "canonical_parent1",
-        "canonical_parent2",
-        "converged",
-    }}
-    missing = required - fieldnames
-    rho_column = (
-        "rho" if "rho" in fieldnames else
-        "overdispersion_rho" if "overdispersion_rho" in fieldnames else
-        None
-    )
-    if missing or rho_column is None:
-        if rho_column is None:
-            missing = set(missing)
-            missing.add("rho/overdispersion_rho")
-        raise SystemExit(
-            "rho-learning scratch output missing required column(s): "
-            + ", ".join(sorted(missing))
-        )
-
-    for row in reader:
-        converged = str(row.get("converged", "")).strip().lower()
-        if converged not in {{"1", "true", "yes"}}:
-            continue
-
-        try:
-            rho = float(row[rho_column])
-        except (TypeError, ValueError):
-            continue
-
-        if not math.isfinite(rho):
-            continue
-
-        p1 = str(row["canonical_parent1"]).strip()
-        p2 = str(row["canonical_parent2"]).strip()
-        if not p1 or not p2:
-            continue
-
-        by_pair[(p1, p2)].append(rho)
-        all_rho.append(rho)
-
-if not all_rho:
-    raise SystemExit(2)
-
-with open(out_path, "w", newline="") as handle:
-    writer = csv.writer(handle, delimiter="\\t", lineterminator="\\n")
-    writer.writerow([
-        "assay_mode",
-        "library_id",
-        "canonical_parent1",
-        "canonical_parent2",
-        "rho",
-    ])
-
-    for p1, p2 in sorted(by_pair):
-        writer.writerow([
-            assay_mode,
-            library_id,
-            p1,
-            p2,
-            format(statistics.median(by_pair[(p1, p2)]), ".17g"),
-        ])
-
-    writer.writerow([
-        assay_mode,
-        library_id,
-        "*",
-        "*",
-        format(statistics.median(all_rho), ".17g"),
-    ])
-PY
-RHO_BUILD_STATUS=$?
-set -e
-
-if [[ "$RHO_BUILD_STATUS" -eq 0 ]]; then
-    if [[ ! -s "$RHO_REFERENCE" ]]; then
-        echo "ERROR: Same-library rho reference builder returned success but output is missing/empty: $RHO_REFERENCE"
-        exit 1
-    fi
-    echo "  Learned same-library rho reference: $RHO_REFERENCE"
-    FINAL_RHO_ARGS=(--rho_mode shrink --rho_reference "$RHO_REFERENCE" --rho_prior_strength {args.mt_rho_prior_strength:.17g})
-elif [[ "$RHO_BUILD_STATUS" -eq 2 ]]; then
-    rm -f "$RHO_REFERENCE"
-    echo "WARNING: No eligible converged finite-rho cells for lib{lib_num}; final canonical fit will use rho_mode=free."
-    echo "WARNING: No cross-library rho reference will be borrowed."
-    FINAL_RHO_ARGS=(--rho_mode free --rho_prior_strength {args.mt_rho_prior_strength:.17g})
-else
-    echo "ERROR: Same-library rho reference construction failed with exit code $RHO_BUILD_STATUS"
-    exit "$RHO_BUILD_STATUS"
-fi
-
-echo "Running final canonical MT_FUSION with rho args: ${{FINAL_RHO_ARGS[*]}}"
-{final_base_cmd} "${{FINAL_RHO_ARGS[@]}}"
-"""
-        scratch_cleanup_block = f"""
-echo "Final canonical MT_FUSION outputs validated; removing noncanonical rho-learning scratch outputs."
-rm -f "{scratch_prefix}".mt_*
-"""
-    else:
-        rho_learning_block = f"""
-echo "Running: {canonical_cmd}"
-{canonical_cmd}
-"""
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-module load samtools/1.20
-
-mkdir -p "{log_dir}" "{out_dir}"
-
-{rna_ambient_contract_function}
-
-echo "================================================================"
-echo "STAGE 9 MT_FUSION: per-cell mitochondrial parental ratios"
-echo "  Library: lib{lib_num}"
-echo "  Manifest library_id: {library_id}"
-echo "  Assignments: {assignments}"
-echo "  Assay: {args.mt_assay_mode}"
-echo "  RNA ambient condition: {args.mt_rna_ambient_condition or 'disabled'}"
-echo "  RNA ambient rates: {rna_ambient_path or 'disabled'}"
-echo "  Output prefix: {out_prefix}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-{validation_block}
-{skip_block}{force_cleanup}
-{auto_empty_barcodes_block}
-{rho_learning_block}
-for f in "{get_mt_ratio_path(lib_num, args)}" "{get_mt_profile_path(lib_num, args)}" "{get_mt_qc_path(lib_num, args)}"; do
-    if [[ ! -s "$f" ]]; then
-        echo "ERROR: Expected MT_FUSION output missing or empty: $f"
-        exit 1
-    fi
-done
-{rna_ambient_write_block}
-{scratch_cleanup_block}
-echo "MT_FUSION complete for lib{lib_num}: $(date)"
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
 
 def generate_mt_population_script(lib_nums, dep_job_ids=None, force=False, args=None):
-    """Generate the final MT population job from reconciliation-owned metadata.
+    """Compatibility entry; implementation: orchestrator_jobs.generate_mt_population_script."""
+    return orchestrator_jobs.generate_mt_population_script(lib_nums, dep_job_ids, force, args)
 
-    The identity-reconciliation rich cell table is the cell-level authority.
-    mt_population_structure derives the mt parent pair from the ratio output and
-    uses a uniquely resolved reconciled_uid as the physical fusion replicate.
-    No workbook is opened or rebuilt by this stage.
-    """
-    libs = sorted(set(lib_nums))
-    job_name = "mt_population"
-    log_dir = os.path.join(get_log_dir(), "MT_FUSION")
-    mt_variant = get_mt_rna_ambient_variant(args)
-    if mt_variant:
-        log_dir = os.path.join(log_dir, mt_variant, "population")
-    script_dir = get_script_dir()
-    helper = resolve_process_script("mt_population_structure.py")
-    out_prefix = get_mt_population_prefix(args)
-    out_dir = os.path.dirname(out_prefix)
-    deps = [str(x) for x in (dep_job_ids or []) if x]
-    dep_line = f"#SBATCH --dependency=afterok:{':'.join(deps)}" if deps else ""
-
-    ratio_paths = [get_mt_ratio_path(lib, args) for lib in libs]
-    profile_paths = [get_mt_profile_path(lib, args) for lib in libs]
-    reconciled_paths = [get_reconciled_cells_path(lib) for lib in libs]
-    ratio_args = " ".join(f'"{x}"' for x in ratio_paths)
-    profile_args = " ".join(f'"{x}"' for x in profile_paths)
-    reconciled_args = " ".join(f'"{x}"' for x in reconciled_paths)
-    cmd = (
-        f'python3 "{helper}" '
-        f'--ratio-tsv {ratio_args} '
-        f'--profile-tsv {profile_args} '
-        f'--reconciled-cells {reconciled_args} '
-        f'--group-by "{args.mt_group_by}" '
-        f'--output-prefix "{out_prefix}" '
-        f'--meaningful-sd {args.mt_meaningful_sd:.17g} '
-        f'--min-cells {args.mt_min_cells} '
-        f'--delta-bic {args.mt_delta_bic:.17g} '
-        f'--min-component-fraction {args.mt_min_component_fraction:.17g} '
-        f'--min-component-cells {args.mt_min_component_cells} '
-        f'--min-component-separation {args.mt_min_component_separation:.17g} '
-        f'--membership-threshold {args.mt_membership_threshold:.17g} '
-        f'--min-confident-fraction {args.mt_min_confident_fraction:.17g}'
-    )
-    if args.mt_rna_ambient_max is not None:
-        cmd += f' --rna-ambient-max {args.mt_rna_ambient_max:.17g}'
-
-    required = [helper] + ratio_paths + profile_paths + reconciled_paths
-    validation_block = "\n".join(
-        f'if [[ ! -s "{path}" ]]; then echo "ERROR: Required MT population input missing or empty: {path}"; exit 1; fi'
-        for path in required
-    )
-
-    groups_out = out_prefix + ".mt_population_groups.tsv"
-    cells_out = out_prefix + ".mt_population_cells.tsv"
-    exclusions_out = out_prefix + ".mt_population_exclusions.tsv"
-    params_out = out_prefix + ".mt_population_run_parameters.tsv"
-    ambient_associations_out = (
-        out_prefix + ".mt_population_ambient_associations.tsv")
-    skip_block = ""
-    if not force:
-        skip_block = (
-            f'if [[ -s "{groups_out}" ]] && [[ -s "{cells_out}" ]] && '
-            f'[[ -s "{exclusions_out}" ]] && [[ -s "{params_out}" ]] && '
-            f'[[ -s "{ambient_associations_out}" ]]; then\n'
-            f'    echo "MT population outputs already exist; skipping (use --force to rerun)"\n'
-            f'    exit 0\n'
-            f'fi\n'
-        )
-    force_cleanup = ""
-    if force:
-        force_cleanup = f'rm -f "{out_prefix}.mt_population_"*.tsv\n'
-
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=32G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-module purge
-module load miniforge/3
-module load genomics-base/latest
-mkdir -p "{log_dir}" "{out_dir}"
-
-echo "================================================================"
-echo "STAGE 10 MT_POPULATION: reconciliation-aware mitochondrial population structure"
-echo "  Libraries: {' '.join('lib'+str(x) for x in libs)}"
-echo "  Identity reconciliation root: {get_identity_reconciliation_root()}"
-echo "  Group by: {args.mt_group_by}"
-echo "  Output prefix: {out_prefix}"
-echo "  Started: $(date)"
-echo "  Node: $(hostname)"
-echo "================================================================"
-
-{validation_block}
-{skip_block}{force_cleanup}
-echo "Running: {cmd}"
-{cmd}
-
-for f in "{groups_out}" "{cells_out}" "{exclusions_out}" "{params_out}" "{ambient_associations_out}"; do
-    if [[ ! -s "$f" ]]; then
-        echo "ERROR: Expected MT population output missing or empty: $f"
-        exit 1
-    fi
-done
-
-echo "MT population structure complete: $(date)"
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    script_path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(script_path, "w") as f:
-        f.write(script)
-    os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-             stat.S_IROTH | stat.S_IXOTH)
-    return script_path
 
 
 # =============================================================================
@@ -9074,69 +4483,14 @@ def _identity_deps(dep_job_ids):
     return f"#SBATCH --dependency=afterok:{':'.join(deps)}" if deps else ""
 
 
-def _write_identity_sbatch(
-        job_name, body, dep_job_ids=None, cpus=2, mem="8G",
-        time=SLURM_TIME, modules=None, commands=()):
-    log_dir = os.path.join(get_log_dir(), "IDENTITY_RECONCILIATION")
-    script_dir = get_script_dir()
-    dep_line = _identity_deps(dep_job_ids)
-    if modules is None:
-        modules = (
-            "miniforge/3", "genomics-base/latest",
-            "htslib/1.20", "cellbouncer/dev")
-    module_lines = "\n".join(f"module load {module}" for module in modules)
-    command_checks = "\n".join(
-        f"command -v {shlex.quote(command)} >/dev/null"
-        for command in commands)
-    script = f"""#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={mem}
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-module purge
-{module_lines}
-module list 2>&1
-{command_checks}
-export PATH="{SOFTWARE_BIN}:$PATH"
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
-free -h || true
-{body}
-"""
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(script_dir, exist_ok=True)
-    path = os.path.join(script_dir, f"{job_name}.sbatch")
-    with open(path, "w") as handle:
-        handle.write(script)
-    os.chmod(path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-    return path
+def _write_identity_sbatch(job_name, body, dep_job_ids=None, cpus=2, mem='8G', time=SLURM_TIME, modules=None, commands=()):
+    """Compatibility entry; implementation: orchestrator_jobs._write_identity_sbatch."""
+    return orchestrator_jobs._write_identity_sbatch(job_name, body, dep_job_ids, cpus, mem, time, modules, commands)
 
 
 def generate_identity_metadata_script(lib_nums, args, dep_job_ids=None):
-    root = os.path.abspath(args.identity_reconciliation_root)
-    metadata = get_identity_subdir(args, "metadata")
-    helper = _identity_helper("identity_reconciliation.py")
-    distinguishability = os.path.join(metadata, "nuclear_panel_distinguishability.tsv")
-    panel_utility = os.path.join(SOFTWARE_BIN, "nuclear_panel_distinguishability")
-    body = f'''mkdir -p "{root}" "{metadata}"
-echo "IDENTITY_METADATA: workbook -> deterministic genotype/UID contracts"
-python3 "{helper}" metadata --xlsx "{IDENTITY_LIBRARY_CONVERSIONS_XLSX}" --panel-metadata "{PANEL_METADATA}" --output-root "{metadata}"
-test -s "{os.path.join(metadata, 'library_expected_genotypes.tsv')}"
-test -s "{os.path.join(metadata, 'global_biological_lines.tsv')}"
-test -s "{os.path.join(metadata, 'global_donors.tsv')}"
-echo "IDENTITY_METADATA: deployed NoMito nuclear-panel distinguishability context"
-"{panel_utility}" --vcf "{VCF_SOURCE_PATHS['interindiv_20M']}" --output "{distinguishability}"
-test -s "{distinguishability}"
-'''
-    return _write_identity_sbatch(
-        "identity_metadata", body, dep_job_ids, cpus=1, mem="4G")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_metadata_script."""
+    return orchestrator_jobs.generate_identity_metadata_script(lib_nums, args, dep_job_ids)
 
 
 def identity_metadata_outputs_complete(args):
@@ -9151,515 +4505,56 @@ def identity_metadata_outputs_complete(args):
 
 
 def generate_identity_candidates_script(lib_num, args, dep_job_ids=None):
-    """Generate candidate hypotheses for one library only.
-
-    Candidate construction is library-local once the shared metadata contract
-    exists. Run the helper in a private per-library output directory because it
-    also emits an all_libraries.identity_events_candidates.tsv summary; direct
-    parallel writes to the shared candidate root would otherwise race.
-    """
-    out = get_identity_subdir(args, "candidates")
-    job_out = os.path.join(out, ".per_library", f"lib{lib_num}")
-    helper = _identity_helper("identity_reconciliation.py")
-    refined_arg = f'--refined-root "{TETRA_REFINE_ROOT}"' if TETRA_REFINE_ROOT else ""
-    body = f"""mkdir -p "{out}" "{job_out}"
-echo "IDENTITY_CANDIDATES lib{lib_num}: sparse hypotheses only; no ambient-RNA inputs"
-python3 "{helper}" candidates --libraries {lib_num} --demux-root "{get_demux_mapping_root()}" --audit-root "{args.identity_audit_root}" {refined_arg} --nn-root "{PLOIDY_CALLS_ROOT}" --metadata-root "{get_identity_subdir(args, 'metadata')}" --output-root "{job_out}" --top-k {args.identity_candidate_top_k} --max-candidates {args.identity_max_candidates}
-
-# Publish only this library's products into the canonical shared candidate root.
-# The helper's all-library event summary remains isolated for the aggregate job.
-for f in "{job_out}"/lib{lib_num}.*; do
-    [[ -e "$f" ]] || continue
-    mv -f "$f" "{out}/"
-done
-test -s "{get_identity_candidate_path(lib_num, args)}"
-"""
-    return _write_identity_sbatch(
-        f"identity_candidates_lib{lib_num}", body, dep_job_ids,
-        cpus=1, mem="12G")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_candidates_script."""
+    return orchestrator_jobs.generate_identity_candidates_script(lib_num, args, dep_job_ids)
 
 
 def generate_identity_candidates_aggregate_script(lib_nums, args, dep_job_ids=None):
-    """Combine per-library candidate-event summaries after parallel generation."""
-    out = get_identity_subdir(args, "candidates")
-    per_root = os.path.join(out, ".per_library")
-    final_path = os.path.join(out, "all_libraries.identity_events_candidates.tsv")
-    libs = " ".join(str(x) for x in lib_nums)
-    body = f"""mkdir -p "{out}"
-echo "IDENTITY_CANDIDATES_AGGREGATE: combine per-library event summaries"
-tmp="{final_path}.tmp.$$"
-rm -f "$tmp"
-first=1
-for n in {libs}; do
-    f="{per_root}/lib${{n}}/all_libraries.identity_events_candidates.tsv"
-    if [[ ! -s "$f" ]]; then
-        echo "ERROR: missing per-library candidate event summary: $f"
-        exit 1
-    fi
-    if [[ "$first" -eq 1 ]]; then
-        cat "$f" > "$tmp"
-        first=0
-    else
-        tail -n +2 "$f" >> "$tmp"
-    fi
-done
-mv -f "$tmp" "{final_path}"
-test -s "{final_path}"
-"""
-    return _write_identity_sbatch(
-        "identity_candidates_aggregate", body, dep_job_ids,
-        cpus=1, mem="2G", time="1:00:00")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_candidates_aggregate_script."""
+    return orchestrator_jobs.generate_identity_candidates_aggregate_script(lib_nums, args, dep_job_ids)
 
 def generate_identity_doublet_context_script(lib_nums, args, dep_job_ids=None):
-    out = get_identity_subdir(args, "doublet_context")
-    helper = _identity_helper("identity_reconciliation.py")
-    libs = " ".join(str(x) for x in lib_nums)
-    dragon = os.path.join(SOFTWARE_BIN, "doublet_dragon")
-    body = f'''mkdir -p "{out}"
-echo "IDENTITY_DOUBLET_CONTEXT: Doublet Dragon on diploid-resolvable subset; real biological fusions excluded"
-python3 "{helper}" doublet-context --libraries {libs} --metadata-root "{get_identity_subdir(args, 'metadata')}" --demux-root "{get_demux_mapping_root()}" --doublet-dragon "{dragon}" --output-root "{out}"
-'''
-    return _write_identity_sbatch(
-        "identity_doublet_context", body, dep_job_ids, cpus=1, mem="4G")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_doublet_context_script."""
+    return orchestrator_jobs.generate_identity_doublet_context_script(lib_nums, args, dep_job_ids)
 
 
 def generate_identity_nuclear_script(lib_num, args, dep_job_ids=None):
-    outdir = get_identity_subdir(args, "nuclear")
-    prefix = get_demux_prefix(lib_num)
-    cand = get_identity_candidate_path(lib_num, args)
-    score = get_identity_nuclear_score_path(lib_num, args)
-    folds = os.path.join(outdir, f"lib{lib_num}.identity_site_fold_scores.tsv.gz")
-    cmd = (
-        f'"{os.path.join(SOFTWARE_BIN, "tetra_score_calls")}" '
-        f'--counts "{prefix}.counts" --samples "{prefix}.samples" --assignments "{prefix}.assignments" '
-        f'--candidate_manifest "{cand}" --output "{score}" --site-fold-output "{folds}" '
-        f'--pileup-sites "{prefix}.pileup_sites.tsv.gz" --pileup-observations "{prefix}.pileup_obs.tsv.gz" '
-        f'--pileup-molecules "{prefix}.pileup_molecules.tsv.gz" '
-        f'--site-folds {args.identity_site_folds}')
-    body = f'''mkdir -p "{outdir}"
-echo "NUCLEAR_IDENTITY_SCORE lib{lib_num}: reconciliation hypothesis likelihoods and site folds"
-echo "Pair probabilities are deliberately deferred until reconciliation nominates an exact swap."
-{cmd}
-test -s "{score}"
-'''
-    return _write_identity_sbatch(
-        f"identity_nuclear_lib{lib_num}", body, dep_job_ids,
-        cpus=1, mem="32G")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_nuclear_script."""
+    return orchestrator_jobs.generate_identity_nuclear_script(lib_num, args, dep_job_ids)
 
 
-def generate_identity_score_pair_manifest_script(
-        lib_nums, args, dep_job_ids=None):
-    helper = _identity_helper("identity_reconciliation.py")
-    pairs = get_identity_subdir(args, "score_pairs")
-    decisions = get_identity_subdir(args, "decisions")
-    metadata = get_identity_subdir(args, "metadata")
-    validation = os.path.join(
-        get_identity_subdir(args, "validation"), "validation_summary.tsv")
-    libraries = " ".join(str(value) for value in lib_nums)
-    combined = os.path.join(
-        pairs, "all_libraries.reconciliation_score_pair_summary.tsv")
-    body = f'''mkdir -p "{pairs}"
-echo "IDENTITY_SCORE_PAIRS: original allowed demux winner versus reconciliation-nominated swap only"
-python3 "{helper}" score-pairs --libraries {libraries} --decisions-root "{decisions}" --metadata-root "{metadata}" --validation-summary "{validation}" --output-root "{pairs}"
-test -s "{combined}"
-'''
-    return _write_identity_sbatch(
-        "identity_score_pairs", body, dep_job_ids,
-        cpus=1, mem="4G")
+generate_identity_score_pair_manifest_script = legacy.generate_identity_score_pair_manifest_script
 
 
-def generate_identity_probability_score_script(
-        lib_num, args, dep_job_ids=None):
-    outdir = get_identity_subdir(args, "nuclear")
-    prefix = get_demux_prefix(lib_num)
-    pair_manifest = get_identity_score_pair_path(lib_num, args)
-    pair_summary = get_identity_score_pair_summary_path(lib_num, args)
-    hypothesis_scores = get_identity_targeted_hypothesis_score_path(
-        lib_num, args)
-    fold_scores = get_identity_targeted_fold_score_path(lib_num, args)
-    probability = get_identity_probability_path(lib_num, args)
-    provenance = get_identity_probability_provenance_path(lib_num, args)
-    scorer = os.path.join(SOFTWARE_BIN, "tetra_score_calls")
-    command = (
-        f'"{scorer}" '
-        f'--counts "{prefix}.counts" --samples "{prefix}.samples" '
-        f'--assignments "{prefix}.assignments" '
-        f'--candidate_manifest "{pair_manifest}" '
-        f'--output "{hypothesis_scores}" --site-fold-output "{fold_scores}" '
-        f'--pileup-sites "{prefix}.pileup_sites.tsv.gz" '
-        f'--pileup-observations "{prefix}.pileup_obs.tsv.gz" '
-        f'--pileup-molecules "{prefix}.pileup_molecules.tsv.gz" '
-        f'--probability-output "{probability}" '
-        f'--probability-resamples {args.identity_probability_resamples} '
-        f'--probability-seed {args.identity_probability_seed + lib_num} '
-        f'--poor-fit-residual {args.identity_poor_fit_residual} '
-        f'--site-folds {args.identity_site_folds}')
-    body = f'''mkdir -p "{outdir}"
-test -s "{pair_manifest}"
-test -s "{pair_summary}"
-pair_count=$(awk -F '\\t' '
-  NR == 1 {{ for (i = 1; i <= NF; ++i) if ($i == "n_score_pairs") column = i; next }}
-  NR == 2 {{ if (!column) exit 2; print $column; found = 1 }}
-  END {{ if (!found) exit 3 }}
-' "{pair_summary}")
-if [[ "$pair_count" == "0" ]]; then
-  echo "IDENTITY_PROBABILITY_SCORE lib{lib_num}: no reconciliation-nominated swaps; not scored"
-  rm -f "{hypothesis_scores}" "{fold_scores}" "{probability}" "{provenance}"
-  exit 0
-fi
-echo "IDENTITY_PROBABILITY_SCORE lib{lib_num}: $pair_count exact original-versus-nominated-swap pairs"
-if [[ -s "{prefix}.pileup_molecules.tsv.gz" ]]; then
-  echo "Scorer may orient QC to molecule evidence; v6.1 retains those rows as diagnostic and unevaluable"
-else
-  echo "Molecule sidecar absent; v6.1 frozen site-only QC alignment is available"
-fi
-{command}
-test -s "{hypothesis_scores}"
-test -s "{probability}"
-hash_or_na() {{
-  if [[ -s "$1" ]]; then sha256sum "$1" | awk '{{print $1}}'; else printf 'NA'; fi
-}}
-provenance_tmp="{provenance}.tmp.$$"
-{{
-  printf '%s\t' \
-    'library' 'pair_manifest' 'pair_manifest_sha256' 'pair_summary' \
-    'pair_summary_sha256' 'probability_output' 'probability_output_sha256' \
-    'counts_path' 'counts_sha256' 'samples_path' 'samples_sha256' \
-    'assignments_path' 'assignments_sha256' 'pileup_sites_path' \
-    'pileup_sites_sha256' 'pileup_observations_path' \
-    'pileup_observations_sha256' 'pileup_molecules_path' \
-    'pileup_molecules_sha256' 'scorer_binary' 'scorer_binary_sha256' \
-    'probability_resamples' 'probability_seed' 'poor_fit_residual' 'site_folds'
-  printf '%s\n' 'schema_version'
-  printf '%s\t' \
-    'lib{lib_num}' '{pair_manifest}' "$(hash_or_na '{pair_manifest}')" \
-    '{pair_summary}' "$(hash_or_na '{pair_summary}')" \
-    '{probability}' "$(hash_or_na '{probability}')" \
-    '{prefix}.counts' "$(hash_or_na '{prefix}.counts')" \
-    '{prefix}.samples' "$(hash_or_na '{prefix}.samples')" \
-    '{prefix}.assignments' "$(hash_or_na '{prefix}.assignments')" \
-    '{prefix}.pileup_sites.tsv.gz' "$(hash_or_na '{prefix}.pileup_sites.tsv.gz')" \
-    '{prefix}.pileup_obs.tsv.gz' "$(hash_or_na '{prefix}.pileup_obs.tsv.gz')" \
-    '{prefix}.pileup_molecules.tsv.gz' "$(hash_or_na '{prefix}.pileup_molecules.tsv.gz')" \
-    '{scorer}' "$(hash_or_na '{scorer}')" '{args.identity_probability_resamples}' \
-    '{args.identity_probability_seed + lib_num}' '{args.identity_poor_fit_residual}' \
-    '{args.identity_site_folds}'
-  printf '%s\n' 'identity_pair_probability_provenance_v1'
-}} > "$provenance_tmp"
-mv -f "$provenance_tmp" "{provenance}"
-test -s "{provenance}"
-'''
-    return _write_identity_sbatch(
-        f"identity_probability_lib{lib_num}", body, dep_job_ids,
-        cpus=4, mem="32G", time="1-00:00:00")
+generate_identity_probability_score_script = legacy.generate_identity_probability_score_script
 
 
-def generate_identity_probability_aggregate_script(
-        lib_nums, args, dep_job_ids=None, include_ambient=True,
-        reuse_frozen=False):
-    helper = _identity_helper("identity_probability_aggregate.py")
-    output_root = get_identity_score_output_root(args)
-    libraries = " ".join(str(value) for value in lib_nums)
-    ambient_arg = ""
-    if include_ambient and args.identity_score_ambient_root:
-        ambient_arg = (
-            f'--ambient-root "{os.path.abspath(args.identity_score_ambient_root)}" ')
-    if args.identity_score_ambient_condition:
-        ambient_arg += (
-            f'--ambient-condition "{args.identity_score_ambient_condition}" ')
-    reuse_arg = "--reuse-frozen-probabilities " if reuse_frozen else ""
-    scorer = os.path.join(SOFTWARE_BIN, "tetra_score_calls")
-    body = f'''mkdir -p "{output_root}"
-echo "IDENTITY_PROBABILITY_AGGREGATE v6.1: frozen site-aligned QC -> separated event scopes"
-python3 "{helper}" --identity-root "{os.path.abspath(args.identity_reconciliation_root)}" --libraries {libraries} --output-root "{output_root}" {ambient_arg}{reuse_arg}--scorer-binary "{scorer}"
-test -s "{os.path.join(output_root, 'cell_swap_identity_scores.tsv.gz')}"
-test -s "{os.path.join(output_root, 'library_swap_event_summary.tsv')}"
-test -s "{os.path.join(output_root, 'library_swap_event_scope_summary.tsv')}"
-test -s "{os.path.join(output_root, 'cross_library_swap_summary.tsv')}"
-test -s "{os.path.join(output_root, 'identity_score_provenance.tsv')}"
-test -s "{os.path.join(output_root, 'plot_data', 'plotting_handoff.md')}"
-'''
-    return _write_identity_sbatch(
-        "identity_probability_aggregate", body, dep_job_ids,
-        cpus=8, mem="128G", time="4:00:00")
+generate_identity_probability_aggregate_script = legacy.generate_identity_probability_aggregate_script
 
 
-def _write_candidate_axis_sbatch(
-        job_name, body, args, dep_job_ids=None, logical_dependencies=None,
-        cpus=2, mem="8G", modules=("miniforge/3", "genomics-base/latest"),
-        commands=("python3",)):
-    paths = _candidate_axis_paths(args)
-    os.makedirs(paths["logs"], exist_ok=True)
-    dependency = _identity_deps(dep_job_ids)
-    logical = ",".join(logical_dependencies or ()) or "NONE"
-    module_lines = "\n".join(f"module load {name}" for name in modules)
-    command_lines = "\n".join(
-        f"command -v {name} >/dev/null" for name in commands)
-    python_check = (
-        "python3 -c 'import argparse,csv,gzip,math,pathlib'"
-        if "python3" in commands else "")
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={paths["logs"]}/{job_name}_%j.out
-#SBATCH --error={paths["logs"]}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task={cpus}
-#SBATCH --mem={mem}
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dependency}
-# Candidate-axis logical-dependency: {logical}
-
-set -euo pipefail
-export LC_ALL=C
-export LANG=C
-module purge
-{module_lines}
-module list
-{command_lines}
-{python_check}
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
-{body}
-'''
-    path = os.path.join(paths["logs"], f"{job_name}.sbatch")
-    with open(path, "w", encoding="utf-8") as handle:
-        handle.write(script)
-    os.chmod(
-        path,
-        stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
-        stat.S_IROTH | stat.S_IXOTH,
-    )
-    syntax = subprocess.run(
-        ["bash", "-n", path], capture_output=True, text=True, check=False)
-    if syntax.returncode != 0:
-        raise RuntimeError(
-            f"candidate-axis sbatch syntax validation failed for {path}: "
-            f"{syntax.stderr.strip()}")
-    return path
+def _write_candidate_axis_sbatch(job_name, body, args, dep_job_ids=None, logical_dependencies=None, cpus=2, mem='8G', modules=('miniforge/3', 'genomics-base/latest'), commands=('python3',)):
+    """Compatibility entry; implementation: orchestrator_jobs._write_candidate_axis_sbatch."""
+    return orchestrator_jobs._write_candidate_axis_sbatch(job_name, body, args, dep_job_ids, logical_dependencies, cpus, mem, modules, commands)
 
 
-def generate_identity_candidate_axis_pairs_script(
-        lib_num, args, dep_job_ids=None):
-    paths = _candidate_axis_paths(args)
-    helper = _identity_helper("identity_reconciliation.py")
-    prefix = get_demux_prefix(lib_num)
-    parameters = _candidate_axis_frozen_parameters(args, lib_num)
-    frozen_v3_lines = []
-    for option, path in (
-            ("frozen-v3-probability",
-             get_identity_probability_path(lib_num, args)),
-            ("frozen-v3-provenance",
-             get_identity_probability_provenance_path(lib_num, args))):
-        if os.path.isfile(path):
-            frozen_v3_lines.append(
-                f"  --{option} {shlex.quote(path)} \\")
-    frozen_v3 = "\n".join(frozen_v3_lines)
-    if frozen_v3:
-        frozen_v3 += "\n"
-    validation = os.path.join(
-        get_identity_subdir(args, "validation"), "validation_summary.tsv")
-    v6_source = _identity_helper("identity_probability_aggregate.py")
-    frozen_v6 = ""
-    if args.identity_candidate_axis_v6_3_root:
-        v6_root = os.path.abspath(args.identity_candidate_axis_v6_3_root)
-        v6_cell = os.path.join(v6_root, "cell_swap_identity_scores.tsv.gz")
-        v6_review = os.path.join(v6_root, "review_only_identity_scores.tsv.gz")
-        if os.path.isfile(v6_cell) and os.path.isfile(v6_review):
-            frozen_v6 = (
-                f' --frozen-v6-3-cell {shlex.quote(v6_cell)}'
-                f' --frozen-v6-3-review-only {shlex.quote(v6_review)}'
-            )
-    targeted = ""
-    if args.identity_candidate_axis_event_id:
-        targeted = (
-            f' --event-id {shlex.quote(args.identity_candidate_axis_event_id)}'
-            f' --proposed-identity {shlex.quote(args.identity_candidate_axis_proposal)}'
-        )
-    body = f'''mkdir -p {shlex.quote(paths["pairs"])}
-python3 -B {shlex.quote(helper)} candidate-axis-pairs \\
-  --libraries {lib_num} \\
-  --decisions-root {shlex.quote(get_identity_subdir(args, "decisions"))} \\
-  --metadata-root {shlex.quote(get_identity_subdir(args, "metadata"))} \\
-  --validation-summary {shlex.quote(validation)} \\
-  --output-root {shlex.quote(paths["pairs"])} \\
-  --samples {shlex.quote(prefix + ".samples")} \\
-  --pileup-sites {shlex.quote(prefix + ".pileup_sites.tsv.gz")} \\
-  --pileup-observations {shlex.quote(prefix + ".pileup_obs.tsv.gz")} \\
-{frozen_v3}  --v6-3-source {shlex.quote(v6_source)} \\
-  --min-evidence {parameters["min_evidence"]} \\
-  --min-evidence-source {shlex.quote(parameters["min_evidence_source"])} \\
-  --poor-fit-residual {parameters["poor_fit_residual"]}{targeted}{frozen_v6}
-test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pair_source_audit.tsv"))}
-test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pairs.tsv.gz"))}
-test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pair_exclusions.tsv.gz"))}
-test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pair_summary.tsv"))}
-'''
-    return _write_candidate_axis_sbatch(
-        f"IDENTITY_CANDIDATE_AXIS_PAIRS_lib{lib_num}", body, args, dep_job_ids,
-        cpus=1, mem="4G")
+def generate_identity_candidate_axis_pairs_script(lib_num, args, dep_job_ids=None):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_candidate_axis_pairs_script."""
+    return orchestrator_jobs.generate_identity_candidate_axis_pairs_script(lib_num, args, dep_job_ids)
 
 
-def generate_identity_candidate_axis_score_script(
-        lib_num, args, dep_job_ids=None):
-    paths = _candidate_axis_paths(args)
-    aggregate_helper = _identity_helper("identity_candidate_axis_aggregate.py")
-    scorer = os.path.join(SOFTWARE_BIN, "tetra_score_calls")
-    prefix = get_demux_prefix(lib_num)
-    parameters = _candidate_axis_frozen_parameters(args, lib_num)
-    pair_manifest = os.path.join(
-        paths["pairs"], f"lib{lib_num}.candidate_axis_pairs.tsv.gz")
-    pair_summary = os.path.join(
-        paths["pairs"], f"lib{lib_num}.candidate_axis_pair_summary.tsv")
-    raw_output = os.path.join(
-        paths["scorer"], f"lib{lib_num}.candidate_axis_scores.tsv.gz")
-    provenance = os.path.join(
-        paths["scorer"], f"lib{lib_num}.candidate_axis_score_provenance.tsv")
-    body = f'''mkdir -p {shlex.quote(paths["scorer"])}
-test -s {shlex.quote(pair_manifest)}
-test -s {shlex.quote(pair_summary)}
-temp_parent="${{SLURM_TMPDIR:-/dev/shm}}"
-if [[ "$temp_parent" != /* || ! -d "$temp_parent" || ! -w "$temp_parent" ]]; then
-  echo "ERROR: candidate-axis temp parent must be an absolute writable directory: $temp_parent" >&2
-  exit 1
-fi
-temp_parent=$(realpath -e -- "$temp_parent")
-job_tmp=$(mktemp -d -- "$temp_parent/identity_candidate_axis_${{SLURM_JOB_ID:-manual}}_XXXXXX")
-if [[ "$(dirname -- "$job_tmp")" != "$temp_parent" || ! -d "$job_tmp" ]]; then
-  echo "ERROR: unsafe candidate-axis temporary child: $job_tmp" >&2
-  exit 1
-fi
-cleanup_candidate_axis_tmp() {{
-  if [[ -n "${{job_tmp:-}}" && -d "$job_tmp" && "$(dirname -- "$job_tmp")" == "$temp_parent" && "$(basename -- "$job_tmp")" == identity_candidate_axis_* ]]; then
-    rm -rf -- "$job_tmp"
-  fi
-}}
-trap cleanup_candidate_axis_tmp EXIT
-score_command=(
-  {shlex.quote(scorer)}
-  --samples {shlex.quote(prefix + ".samples")}
-  --candidate_manifest {shlex.quote(pair_manifest)}
-  --pileup-sites {shlex.quote(prefix + ".pileup_sites.tsv.gz")}
-  --pileup-observations {shlex.quote(prefix + ".pileup_obs.tsv.gz")}
-  --candidate-axis-output {shlex.quote(raw_output)}
-  --candidate-axis-temp-dir "$job_tmp"
-  --libname lib{lib_num}
-  --error_ref {parameters["error_ref"]}
-  --error_alt {parameters["error_alt"]}
-  --min_evidence {parameters["min_evidence"]}
-  --poor-fit-residual {parameters["poor_fit_residual"]}
-)
-printf -v score_command_text '%q ' "${{score_command[@]}}"
-provenance_common=(
-  --output {shlex.quote(provenance)}
-  --library lib{lib_num}
-  --command "$score_command_text"
-  --input {shlex.quote("pair_manifest=" + pair_manifest)}
-  --input {shlex.quote("pair_summary=" + pair_summary)}
-  --input {shlex.quote("samples=" + prefix + ".samples")}
-  --input {shlex.quote("pileup_sites=" + prefix + ".pileup_sites.tsv.gz")}
-  --input {shlex.quote("pileup_observations=" + prefix + ".pileup_obs.tsv.gz")}
-  --scorer-binary {shlex.quote(scorer)}
-  --temp-root "$job_tmp"
-  --error-ref {parameters["error_ref"]}
-  --error-alt {parameters["error_alt"]}
-  --min-evidence {parameters["min_evidence"]}
-  --poor-fit-residual {parameters["poor_fit_residual"]}
-)
-"${{score_command[@]}}"
-python3 -B {shlex.quote(aggregate_helper)} score-provenance \\
-  "${{provenance_common[@]}}" --raw-output {shlex.quote(raw_output)}
-test -s {shlex.quote(raw_output)}
-test -s {shlex.quote(provenance)}
-'''
-    return _write_candidate_axis_sbatch(
-        f"IDENTITY_CANDIDATE_AXIS_SCORE_lib{lib_num}", body, args, dep_job_ids,
-        logical_dependencies=(f"IDENTITY_CANDIDATE_AXIS_PAIRS_lib{lib_num}",),
-        cpus=1, mem="64G",
-        modules=("miniforge/3", "genomics-base/latest", "htslib/1.20", "cellbouncer/dev"),
-        commands=(
-            "tetra_score_calls", "python3", "realpath", "mktemp",
-            "dirname", "basename", "rm"))
+def generate_identity_candidate_axis_score_script(lib_num, args, dep_job_ids=None):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_candidate_axis_score_script."""
+    return orchestrator_jobs.generate_identity_candidate_axis_score_script(lib_num, args, dep_job_ids)
 
 
-def generate_identity_candidate_axis_aggregate_script(
-        lib_nums, args, dep_job_ids=None):
-    paths = _candidate_axis_paths(args)
-    helper = _identity_helper("identity_candidate_axis_aggregate.py")
-    v6_arg = ""
-    if args.identity_candidate_axis_v6_3_root:
-        v6_root = os.path.abspath(args.identity_candidate_axis_v6_3_root)
-        if all(os.path.isfile(os.path.join(v6_root, name)) for name in (
-                "cell_swap_identity_scores.tsv.gz",
-                "review_only_identity_scores.tsv.gz")):
-            v6_arg = " --v6-3-root " + shlex.quote(v6_root)
-    targeted = ""
-    if args.identity_candidate_axis_event_id:
-        targeted = (
-            f' --event-id {shlex.quote(args.identity_candidate_axis_event_id)}'
-            f' --proposed-identity {shlex.quote(args.identity_candidate_axis_proposal)}'
-        )
-    libraries = " ".join(str(value) for value in lib_nums)
-    body = f'''python3 -B {shlex.quote(helper)} \\
-  --identity-root {shlex.quote(os.path.abspath(args.identity_reconciliation_root))} \\
-  --libraries {libraries} \\
-  --pair-root {shlex.quote(paths["pairs"])} \\
-  --score-root {shlex.quote(paths["scorer"])} \\
-  --output-root {shlex.quote(paths["aggregate"])}{targeted}{v6_arg}
-for output in \\
-  candidate_axis_cell_scores.tsv.gz \\
-  candidate_axis_event_summary.tsv \\
-  candidate_axis_event_strata_summary.tsv \\
-  candidate_axis_event_scope_summary.tsv \\
-  candidate_axis_applied_vs_retained_contrast.tsv \\
-  candidate_axis_pair_exclusions.tsv.gz \\
-  candidate_axis_provenance.tsv \\
-  candidate_axis_run_summary.tsv \\
-  candidate_axis_output_manifest.tsv; do
-  test -s {shlex.quote(paths["aggregate"])}"/$output"
-done
-'''
-    return _write_candidate_axis_sbatch(
-        "IDENTITY_CANDIDATE_AXIS_AGGREGATE", body, args, dep_job_ids,
-        logical_dependencies=tuple(
-            [f"IDENTITY_CANDIDATE_AXIS_PAIRS_lib{value}" for value in lib_nums]
-            + [f"IDENTITY_CANDIDATE_AXIS_SCORE_lib{value}" for value in lib_nums]
-        ),
-        cpus=1, mem="4G")
+def generate_identity_candidate_axis_aggregate_script(lib_nums, args, dep_job_ids=None):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_candidate_axis_aggregate_script."""
+    return orchestrator_jobs.generate_identity_candidate_axis_aggregate_script(lib_nums, args, dep_job_ids)
 
 
 def generate_identity_mt_script(lib_num, args, dep_job_ids=None):
-    outdir = get_identity_subdir(args, "mt")
-    outprefix = os.path.join(outdir, f"lib{lib_num}")
-    score = get_mt_identity_score_path(lib_num, args)
-    cand = get_identity_candidate_path(lib_num, args)
-    bam = get_bam_path(lib_num) or os.path.join(get_lib_dir(lib_num), "gex.bam")
-    binary = os.path.join(SOFTWARE_BIN, "mt_identity_score")
-    optional = _identity_helper("identity_reconciliation.py")
-    required = "1" if args.identity_require_mt else "0"
-    cmd = (
-        f'"{binary}" --bam "{bam}" --vcf "{args.mt_panel}" --candidate_manifest "{cand}" '
-        f'--library_id "lib{lib_num}" --site_manifest "{args.mt_site_manifest}" '
-        f'--haplotype_groups "{args.mt_haplotype_groups}" --haplotype_pairwise "{args.mt_haplotype_pairwise}" '
-        f'--output_prefix "{outprefix}" --threads "${{SLURM_CPUS_PER_TASK}}"')
-    body = f'''mkdir -p "{outdir}"
-required={required}
-missing=0
-for f in "{binary}" "{bam}" "{args.mt_panel}" "{args.mt_site_manifest}" "{args.mt_haplotype_pairwise}"; do
-    [[ -s "$f" ]] || missing=1
-done
-if [[ "$missing" -ne 0 ]]; then
-    if [[ "$required" -eq 1 ]]; then echo "ERROR: required mitochondrial identity evidence input missing"; exit 1; fi
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality mt --status MT_UNAVAILABLE --output "{score}"
-    exit 0
-fi
-echo "MT_IDENTITY_SCORE lib{lib_num}: one RNA chrM pass; ambient RNA is not an input"
-{cmd}
-test -s "{score}"
-'''
-    return _write_identity_sbatch(
-        f"identity_mt_lib{lib_num}", body, dep_job_ids,
-        cpus=4, mem=args.identity_mt_memory, time="1-00:00:00")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_mt_script."""
+    return orchestrator_jobs.generate_identity_mt_script(lib_num, args, dep_job_ids)
 
 
 def _identity_expand_path(template, lib_num):
@@ -9671,217 +4566,27 @@ def _identity_expand_path(template, lib_num):
 def get_identity_atac_bam(lib_num, args):
     if args.identity_atac_bam_template:
         return _identity_expand_path(args.identity_atac_bam_template, lib_num)
-    return os.path.join(args.identity_atac_root, f"Tet_2025_Multiome-ATAC_{lib_num}", "atac.bam")
+    return os.path.join(args.identity_atac_root, f"{ATAC_LIB_PREFIX}{lib_num}", "atac.bam")
 
 
 def generate_identity_atac_script(lib_num, args, dep_job_ids=None):
-    outdir = get_identity_subdir(args, "atac")
-    cand = get_identity_candidate_path(lib_num, args)
-    final_score = get_atac_identity_score_path(lib_num, args)
-    optional = _identity_helper("identity_reconciliation.py")
-    if args.identity_evidence_mode == "rna":
-        body = f'''mkdir -p "{outdir}"
-python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_NOT_REQUESTED --output "{final_score}"
-'''
-        return _write_identity_sbatch(f"identity_atac_not_requested_lib{lib_num}", body, dep_job_ids, cpus=1, mem="2G", time="1:00:00")
-
-    atac_bam = get_identity_atac_bam(lib_num, args)
-    atac_panel = args.atac_panel or ""
-    demux_prefix = get_demux_prefix(lib_num)
-    count_prefix = os.path.join(outdir, f"lib{lib_num}.atac_count")
-    raw_score = os.path.join(outdir, f"lib{lib_num}.atac_identity_scores.raw.tsv.gz")
-    qc = count_prefix + ".atac_qc.tsv"
-    explicit_map = _identity_expand_path(args.atac_barcode_map, lib_num) if args.atac_barcode_map else ""
-    auto_map = ""
-    rna_w = ""
-    atac_w = ""
-    if not explicit_map and args.rna_barcode_whitelist and args.atac_barcode_whitelist:
-        auto_map = os.path.join(outdir, f"lib{lib_num}.atac_to_rna_barcodes.tsv")
-        rna_w = _identity_expand_path(args.rna_barcode_whitelist, lib_num)
-        atac_w = _identity_expand_path(args.atac_barcode_whitelist, lib_num)
-
-    main_panel = VCF_SOURCE_PATHS["interindiv_20M"]
-    rna_bam = get_bam_path(lib_num) or os.path.join(get_lib_dir(lib_num), "gex.bam")
-    filtered = get_filtered_barcodes(lib_num)
-    demux = os.path.join(SOFTWARE_BIN, "demux_parallel")
-    scorer = os.path.join(SOFTWARE_BIN, "tetra_score_calls")
-    finalizer = _identity_helper("identity_reconciliation.py")
-    het_arg = f'--atac_het_vcf "{args.atac_het_panel}"' if args.atac_het_panel else ""
-    base_cmd = (
-        f'"{demux}" -b "{rna_bam}" -o "{count_prefix}" --vcf "{main_panel}" -f '
-        f'--barcodes "{filtered}" --atac_bam "{atac_bam}" --atac_vcf "{atac_panel}" '
-        f'{het_arg} --reuse_counts --skip_assignment -t "${{SLURM_CPUS_PER_TASK}}"'
-    )
-    direct_or_mapped = ""
-    final_map_arg = ""
-    if explicit_map:
-        final_map_arg = f'--barcode-map "{explicit_map}"'
-        direct_or_mapped = f'''if [[ ! -s "{explicit_map}" ]]; then
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_UNAVAILABLE --output "{final_score}"
-    exit 0
-fi
-if ! {base_cmd} --atac_barcode_map "{explicit_map}"; then
-    echo "ERROR: demux_parallel failed while counting requested ATAC evidence for lib{lib_num}" >&2
-    exit 1
-fi'''
-    elif auto_map:
-        final_map_arg = f'--barcode-map "{auto_map}"'
-        direct_or_mapped = f'''# Auto mode: try the expected direct RNA barcode namespace first. If that
-# overlap is inadequate, deterministically construct the paired-whitelist map
-# and retry in mapped mode. A final counting failure is a failed job.
-if ! {base_cmd}; then
-    rm -f "{count_prefix}.atac.counts" "{qc}"
-    if [[ ! -s "{rna_w}" || ! -s "{atac_w}" ]] || \\
-       ! python3 "{_identity_helper("identity_reconciliation.py")}" atac-barcode-map --rna-whitelist "{rna_w}" --atac-whitelist "{atac_w}" --output "{auto_map}"; then
-        python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_UNAVAILABLE --output "{final_score}"
-        exit 0
-    fi
-    if ! {base_cmd} --atac_barcode_map "{auto_map}"; then
-        echo "ERROR: demux_parallel failed while counting mapped ATAC evidence for lib{lib_num}" >&2
-        exit 1
-    fi
-fi'''
-    else:
-        direct_or_mapped = f'''if ! {base_cmd}; then
-    echo "ERROR: demux_parallel failed while counting requested ATAC evidence for lib{lib_num}" >&2
-    exit 1
-fi'''
-
-    body = f'''mkdir -p "{outdir}"
-if [[ -z "{atac_panel}" || ! -s "{atac_bam}" || ! -s "{main_panel}" || ! -s "{filtered}" ]]; then
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_UNAVAILABLE --output "{final_score}"
-    exit 0
-fi
-ln -sfn "{demux_prefix}.counts" "{count_prefix}.counts"
-ln -sfn "{demux_prefix}.samples" "{count_prefix}.samples"
-{direct_or_mapped}
-if ! "{scorer}" --counts "{count_prefix}.atac.counts" --samples "{demux_prefix}.samples" --assignments "{demux_prefix}.assignments" --candidate_manifest "{cand}" --score-prefix atac --output "{raw_score}"; then
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_INSUFFICIENT --output "{final_score}"
-    exit 0
-fi
-python3 "{finalizer}" atac-finalize --scores "{raw_score}" --qc "{qc}" --output "{final_score}" {final_map_arg}
-test -s "{final_score}"
-'''
-    return _write_identity_sbatch(f"identity_atac_lib{lib_num}", body, dep_job_ids, cpus=8, mem="64G", time="1-00:00:00")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_atac_script."""
+    return orchestrator_jobs.generate_identity_atac_script(lib_num, args, dep_job_ids)
 
 
 def generate_identity_reconcile_script(lib_nums, args, dep_job_ids=None):
-    helper = _identity_helper("identity_reconciliation.py")
-    libs = " ".join(str(x) for x in lib_nums)
-    decisions = get_identity_subdir(args, "decisions")
-    reports = get_identity_subdir(args, "reports")
-    auto = "--auto-apply" if args.identity_auto_apply else ""
-    atac_arg = (
-        f'--atac-root "{get_identity_subdir(args, "atac")}" '
-        if args.identity_evidence_mode == "rna-atac" else ""
-    )
-    body = f'''mkdir -p "{decisions}" "{reports}"
-echo "IDENTITY_RECONCILE: two-pass event context then one decision pass"
-python3 "{helper}" reconcile --libraries {libs} --metadata-root "{get_identity_subdir(args, 'metadata')}" --candidate-root "{get_identity_subdir(args, 'candidates')}" --doublet-context-root "{get_identity_subdir(args, 'doublet_context')}" --nuclear-root "{get_identity_subdir(args, 'nuclear')}" --mt-root "{get_identity_subdir(args, 'mt')}" {atac_arg}--nn-root "{PLOIDY_CALLS_ROOT}" --refined-root "{TETRA_REFINE_ROOT}" --refined-optional --audit-root "{args.identity_audit_root}" --demux-root "{get_demux_mapping_root()}" --panel-metadata "{PANEL_METADATA}" --panel-distinguishability "{os.path.join(get_identity_subdir(args, 'metadata'), 'nuclear_panel_distinguishability.tsv')}" --output-root "{decisions}" --reports-root "{reports}" --evidence-mode {args.identity_evidence_mode} --write-reconciled-assignments {auto}
-test -s "{os.path.join(decisions, 'all_libraries.reconciled_cells.tsv.gz')}"
-'''
-    return _write_identity_sbatch(
-        "identity_reconcile", body, dep_job_ids, cpus=1, mem="16G")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_reconcile_script."""
+    return orchestrator_jobs.generate_identity_reconcile_script(lib_nums, args, dep_job_ids)
 
 
 def generate_identity_validate_script(lib_nums, args, dep_job_ids=None):
-    helper = _identity_helper("validate_identity_reconciliation.py")
-    libs = " ".join(str(x) for x in lib_nums)
-    validation = get_identity_subdir(args, "validation")
-    atac_root = (
-        get_identity_subdir(args, "atac")
-        if args.identity_evidence_mode == "rna-atac" else "")
-    body = f'''mkdir -p "{validation}"
-echo "IDENTITY_VALIDATE: structural invariants; unresolved scientific evidence is nonfatal"
-python3 "{helper}" --libraries {libs} --demux-root "{get_demux_mapping_root()}" --metadata-root "{get_identity_subdir(args, 'metadata')}" --candidate-root "{get_identity_subdir(args, 'candidates')}" --doublet-context-root "{get_identity_subdir(args, 'doublet_context')}" --nuclear-root "{get_identity_subdir(args, 'nuclear')}" --mt-root "{get_identity_subdir(args, 'mt')}" --atac-root "{atac_root}" --decisions-root "{get_identity_subdir(args, 'decisions')}" --reports-root "{get_identity_subdir(args, 'reports')}" --evidence-mode {args.identity_evidence_mode} --output-root "{validation}"
-'''
-    return _write_identity_sbatch(
-        "identity_validate", body, dep_job_ids, cpus=1, mem="12G")
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_validate_script."""
+    return orchestrator_jobs.generate_identity_validate_script(lib_nums, args, dep_job_ids)
 
 
-def generate_identity_finalize_script(
-        lib_nums, args, candidate_axis_root="", frozen_ambient_root="",
-        four_arm_root="", dep_job_ids=None, checkpoint_only=False):
-    helper = _identity_helper("identity_reconciliation.py")
-    validator = _identity_helper("validate_identity_reconciliation.py")
-    libraries = " ".join(str(value) for value in lib_nums)
-    final_root = os.path.abspath(args.identity_reconciliation_root)
-    aggregate = os.path.join(final_root, "aggregate")
-    final_assignments = os.path.join(final_root, "final_assignments")
-    validation = get_identity_subdir(args, "validation")
-    atac_root = (
-        get_identity_subdir(args, "atac")
-        if args.identity_evidence_mode == "rna-atac" else "")
-    optional = ""
-    for option, value in (
-            ("candidate-axis-root", candidate_axis_root),
-            ("frozen-ambient-root", frozen_ambient_root),
-            ("four-arm-root", four_arm_root),
-            ("review-input", args.identity_review_input)):
-        if value:
-            optional += f" --{option} {shlex.quote(os.path.abspath(value))}"
-    if checkpoint_only:
-        optional += " --checkpoint-only"
-    assignment_tests = "\n".join(
-        f'test -s {shlex.quote(os.path.join(final_assignments, f"lib{value}.reconciled.assignments"))}'
-        for value in lib_nums)
-    body = f'''export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID:-$$}}"
-mkdir -p "$MPLCONFIGDIR" {shlex.quote(aggregate)} {shlex.quote(final_assignments)}
-python3 - <<'PY'
-import matplotlib
-PY
-echo "IDENTITY_FINALIZE: three-state assignment contract and canonical exports"
-python3 -B {shlex.quote(helper)} finalize \\
-  --libraries {libraries} \\
-  --demux-root {shlex.quote(get_demux_mapping_root())} \\
-  --candidate-root {shlex.quote(get_identity_subdir(args, "candidates"))} \\
-  --decisions-root {shlex.quote(get_identity_subdir(args, "decisions"))} \\
-  --evidence-mode {shlex.quote(args.identity_evidence_mode)} \\
-  --run-id {shlex.quote(ORCHESTRATOR_RELEASE)} \\
-  --output-root {shlex.quote(aggregate)} \\
-  --figure-root {shlex.quote(os.path.abspath(args.reconciliation_figure_root))}{optional}
-for output in \\
-  identity_reconciliation_final_cells.tsv.gz \\
-  identity_assignments.tsv.gz \\
-  identity_assignment_status_summary.tsv \\
-  identity_applied_changes.tsv \\
-  identity_review_needed.tsv.gz \\
-  identity_review_transition_summary.tsv \\
-  identity_reconciliation_downstream_safe_cells.tsv.gz \\
-  identity_reconciliation_held_changed_audit.tsv.gz \\
-  identity_reconciliation_held_changed_transition_summary.tsv \\
-  identity_reconciliation_joint_supported_held_transitions.tsv \\
-  identity_reconciliation_candidate_audit.tsv.gz \\
-  identity_reconciliation_final_events.tsv \\
-  identity_reconciliation_review_queue.tsv.gz \\
-  identity_reconciliation_run_summary.tsv; do
-  test -s {shlex.quote(aggregate)}/"$output"
-done
-{assignment_tests}
-test -s {shlex.quote(os.path.join(os.path.abspath(args.reconciliation_figure_root), "identity_reconciliation_joint_supported_held_transitions.png"))}
-test -s {shlex.quote(os.path.join(os.path.abspath(args.reconciliation_figure_root), "identity_assignment_status.png"))}
-test -s {shlex.quote(os.path.join(os.path.abspath(args.reconciliation_figure_root), "identity_line_changes.png"))}
-echo "IDENTITY_FINALIZE_VALIDATE: verify three-state derivation and canonical exports"
-python3 -B {shlex.quote(validator)} \\
-  --libraries {libraries} \\
-  --demux-root {shlex.quote(get_demux_mapping_root())} \\
-  --metadata-root {shlex.quote(get_identity_subdir(args, "metadata"))} \\
-  --candidate-root {shlex.quote(get_identity_subdir(args, "candidates"))} \\
-  --doublet-context-root {shlex.quote(get_identity_subdir(args, "doublet_context"))} \\
-  --nuclear-root {shlex.quote(get_identity_subdir(args, "nuclear"))} \\
-  --mt-root {shlex.quote(get_identity_subdir(args, "mt"))} \\
-  --atac-root {shlex.quote(atac_root)} \\
-  --decisions-root {shlex.quote(get_identity_subdir(args, "decisions"))} \\
-  --reports-root {shlex.quote(get_identity_subdir(args, "reports"))} \\
-  --evidence-mode {shlex.quote(args.identity_evidence_mode)} \\
-  --final-root {shlex.quote(final_root)} \\
-  --figure-root {shlex.quote(os.path.abspath(args.reconciliation_figure_root))} \\
-  --output-root {shlex.quote(validation)}
-'''
-    return _write_identity_sbatch(
-        "identity_finalize", body, dep_job_ids, cpus=1, mem="64G",
-        modules=("miniforge/3", "genomics-base/latest"),
-        commands=("python3",))
+def generate_identity_finalize_script(lib_nums, args, candidate_axis_root='', frozen_ambient_root='', four_arm_root='', dep_job_ids=None, checkpoint_only=False):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_finalize_script."""
+    return orchestrator_jobs.generate_identity_finalize_script(lib_nums, args, candidate_axis_root, frozen_ambient_root, four_arm_root, dep_job_ids, checkpoint_only)
 
 
 def _identity_candidate_axis_outputs_complete(args, eligible_libraries):
@@ -10550,36 +5255,9 @@ def identity_final_evidence_worker(payload):
     return 0
 
 
-def generate_identity_final_evidence_planner_script(
-        lib_nums, args, dep_job_ids=None, reuse_only=False,
-        fill_missing=False, fill_scope_libraries=None):
-    worker_args = dict(vars(args))
-    if args.identity_evidence_mode == "rna":
-        for field in (
-                "identity_atac_root", "identity_atac_bam_template",
-                "atac_panel", "atac_het_panel", "atac_barcode_map",
-                "rna_barcode_whitelist", "atac_barcode_whitelist"):
-            worker_args[field] = None
-    payload = json.dumps({
-        "libraries": list(lib_nums),
-        "args": worker_args,
-        "reuse_only": bool(reuse_only),
-        "fill_missing": bool(fill_missing),
-        "fill_scope_libraries": [
-            int(value) for value in (fill_scope_libraries or ())],
-    }, sort_keys=True, separators=(",", ":"))
-    stage_name = (
-        "IDENTITY_FINAL_EVIDENCE_ONLY" if reuse_only
-        else "IDENTITY_FINAL_EVIDENCE")
-    body = f'''echo "{stage_name}: enumerate validated events and submit only applicable evidence jobs"
-python3 -B {shlex.quote(os.path.abspath(__file__))} \\
-  --_identity-final-evidence-worker {shlex.quote(payload)}
-'''
-    return _write_identity_sbatch(
-        stage_name.lower(), body, dep_job_ids,
-        cpus=1, mem="4G",
-        modules=("miniforge/3", "genomics-base/latest"),
-        commands=("python3", "sbatch"))
+def generate_identity_final_evidence_planner_script(lib_nums, args, dep_job_ids=None, reuse_only=False, fill_missing=False, fill_scope_libraries=None):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_identity_final_evidence_planner_script."""
+    return orchestrator_jobs.generate_identity_final_evidence_planner_script(lib_nums, args, dep_job_ids, reuse_only, fill_missing, fill_scope_libraries)
 
 
 # =============================================================================
@@ -11449,99 +6127,8 @@ PY'''
 
 
 def generate_ambient_validation_profile_script(lib_num, plan, force=False):
-    """Generate the single production-roster empty-drop profile job."""
-    binary = os.path.join(SOFTWARE_BIN, "tet_ambient_profile")
-    job_name = f"ambV_profile_lib{lib_num}"
-    log_dir = os.path.join(
-        get_log_dir(), "AMBIENT_VALIDATE", f"lib{lib_num}")
-    script_path = os.path.join(get_script_dir(), f"{job_name}.sbatch")
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(get_script_dir(), exist_ok=True)
-    os.makedirs(plan["profile_dir"], exist_ok=True)
-    skip_block = ""
-    if not force and ambient_validation_profile_outputs_complete(plan):
-        skip_block = (
-            'echo "Matching fixed empty-drop profile already exists; skipping"\n'
-            "exit 0")
-    production_run = f'''echo "Fitting deterministic production empty-drop profile"
-rm -f "{plan['fixed_profile']}" "{plan['fixed_diagnostics']}"
-"{binary}" -o "{plan['raw_prefix']}" \\
-  --filtered_barcodes "{get_filtered_barcodes(lib_num)}" \\
-  --interindividual --condf "{plan['raw_prefix']}.condf" \\
-  --ids "{plan['production_roster']}" \\
-  --max_empty {AMBIENT_VALIDATION_PROFILE_MAX_EMPTY} \\
-  --seed {AMBIENT_VALIDATION_PROFILE_SEED} \\
-  --profile_starts {AMBIENT_VALIDATION_PROFILE_STARTS} \\
-  --bootstrap 0 --output "{plan['fixed_profile']}" \\
-  --diagnostics "{plan['fixed_diagnostics']}" \\
-  -T "${{SLURM_CPUS_PER_TASK}}"'''
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=8G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{module_block(AMBIENT_PYTHON_MODULES + ("htslib/1.20", "cellbouncer/dev"))}
-mkdir -p "{plan['profile_dir']}"
-{_ambient_validation_plan_guard_shell(plan)}
-{skip_block}
-
-"{binary}" --help 2>&1 | grep -F -- "--profile_starts" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile lacks --profile_starts" >&2
-    exit 2
-}}
-"{binary}" --version 2>&1 | grep -F "v{AMBIENT_PROFILE_REQUIRED_VERSION}" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile must be v{AMBIENT_PROFILE_REQUIRED_VERSION}" >&2
-    exit 2
-}}
-
-{production_run}
-awk '
-    NR == FNR {{if (NF && $1 !~ /^#/) allowed[$1]=1; next}}
-    NF >= 2 {{
-        if (!($1 in allowed)) {{
-            printf "ERROR: non-production donor %s entered fixed profile\\n", $1 > "/dev/stderr"
-            bad=1
-        }}
-        observed[$1]=1
-        mass += $2
-    }}
-    END {{
-        for (donor in allowed) if (!(donor in observed)) {{
-            printf "ERROR: production donor %s is absent from fixed profile\\n", donor > "/dev/stderr"
-            bad=1
-        }}
-        if (!(mass > 0.999 && mass < 1.001)) {{
-            printf "ERROR: fixed profile mass sum is %.12g, expected 1\\n", mass > "/dev/stderr"
-            bad=1
-        }}
-        exit bad
-    }}
-' "{plan['production_roster']}" "{plan['fixed_profile']}"
-
-test -s "{plan['fixed_profile']}"
-test -s "{plan['fixed_diagnostics']}"
-profile_starts_successful=$(awk -F '\t' \
-  '$1 == "profile_starts_successful" {{print int($2); exit}}' \
-  "{plan['fixed_diagnostics']}")
-if [[ -z "$profile_starts_successful" ]] || \
-   (( profile_starts_successful < {AMBIENT_VALIDATION_PROFILE_MIN_SUCCESSFUL_STARTS} )); then
-    echo "ERROR: no successful ambient-profile optimization start was recorded" >&2
-    exit 1
-fi
-if (( profile_starts_successful < {AMBIENT_VALIDATION_PROFILE_STARTS} )); then
-    echo "WARNING: ambient profile completed with $profile_starts_successful of {AMBIENT_VALIDATION_PROFILE_STARTS} requested starts; using the best successful fit" >&2
-fi
-echo "AMBIENT_VALIDATE fixed profile complete for lib{lib_num}"
-'''
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ambient_validation_profile_script."""
+    return orchestrator_jobs.generate_ambient_validation_profile_script(lib_num, plan, force)
 
 
 def _ambient_validation_output_cleanup(prefix):
@@ -11570,565 +6157,29 @@ def ambient_validation_fixed_outputs_complete(prefix, cond):
     return all(check_file_exists(prefix + suffix) for suffix in required)
 
 
-def generate_ambient_validation_fixed_script(
-        lib_num, cond, args, plan, dep_job_id=None, force=False):
-    if cond["mode"] not in (1, 3):
-        raise ValueError(
-            f"AMBIENT_VALIDATE supports individual modes 1/3; "
-            f"{cond['abbrev']} has mode {cond['mode']}")
-    job_name = f"ambV_fixed_{cond['abbrev']}_lib{lib_num}"
-    log_dir = os.path.join(
-        get_log_dir(), "AMBIENT_VALIDATE", cond["abbrev"], f"lib{lib_num}")
-    script_path = os.path.join(get_script_dir(), f"{job_name}.sbatch")
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(get_script_dir(), exist_ok=True)
-    dep_line = (
-        f"#SBATCH --dependency=afterok:{dep_job_id}"
-        if dep_job_id else "")
-    blocks = []
-    for arm_key, fixed_spec in AMBIENT_VALIDATION_FIXED_ARMS.items():
-        source_arm = fixed_spec["source_arm"]
-        arm_inputs = identity_ambient_arm_inputs(lib_num, source_arm)
-        prefix = get_ambient_validation_fixed_prefix(
-            lib_num, cond["abbrev"], arm_key,
-            args.reconciliation_candidate_set)
-        command = build_contam_command(
-            lib_num, cond, assignment_source=source_arm,
-            out_prefix_override=prefix,
-            fixed_ambient=plan["fixed_profile"])
-        required_suffixes = [
-            ".contam_prof", ".contam_rate", ".allele_ratio",
-            ".contam_diagnostics.tsv", ".cell_source_profile.tsv",
-            ".profile_fit_diagnostics.tsv", ".condf_coverage.tsv",
-            ".run_contract.json", ".decontam.assignments", ".model_fit.tsv",
-        ]
-        if cond.get("runner") == "geometry_gated":
-            required_suffixes.append(".geometry_gate_audit.tsv")
-        completion_tests = " && ".join(
-            f'[[ -s "{prefix}{suffix}" ]]'
-            for suffix in required_suffixes)
-        required_output_tests = "\n".join(
-            f'test -s "{prefix}{suffix}"'
-            for suffix in required_suffixes)
-        cleanup = (
-            f'rm -f {_ambient_validation_output_cleanup(prefix)}\n'
-            f'rm -f "{prefix}.geometry_base_endpoint".* '
-            f'"{prefix}.geometry_fallback_endpoint".*')
-        contract = prefix + ".fixed_ambient_validation_arm.tsv"
-        run_body = f'''{cleanup}
-ln -sfn "{plan['demux_prefix']}.counts" "{prefix}.counts"
-ln -sfn "{plan['demux_prefix']}.condf" "{prefix}.condf"
-ln -sfn "{plan['demux_prefix']}.samples" "{prefix}.samples"
-ln -sfn "{arm_inputs['assignments']}" "{prefix}.assignments"
-{command}
-grep -q $'^ambient_profile_fixed\\ttrue$' "{prefix}.model_fit.tsv" || {{
-    echo "ERROR: fixed ambient profile was not retained for {fixed_spec['arm']}" >&2
-    exit 3
-}}
-fixed_profile_sha256=$(sha256sum "{plan['fixed_profile']}" | awk '{{print $1}}')
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
-  'library' 'condition' 'arm' 'arm_key' 'fixed_profile' 'fixed_profile_sha256' 'validation_plan_fingerprint' \
-  'lib{lib_num}' '{cond['abbrev']}' '{fixed_spec['arm']}' '{arm_key}' \
-  '{plan['fixed_profile']}' "$fixed_profile_sha256" '{plan['plan_fingerprint']}' > "{contract}"
-{required_output_tests}
-'''
-        if force:
-            execution = run_body
-        else:
-            execution = f'''if {completion_tests} && \
-   [[ -s "{prefix}.fixed_ambient_validation_arm.tsv" ]] && \
-   grep -q $'^ambient_profile_fixed\\ttrue$' "{prefix}.model_fit.tsv"; then
-    current_fixed_sha256=$(sha256sum "{plan['fixed_profile']}" | awk '{{print $1}}')
-    if awk -F '\\t' -v sha="$current_fixed_sha256" '
-        NR == 1 {{for (i=1; i<=NF; i++) col[$i]=i; next}}
-        NR == 2 {{
-            rows++
-            ok=(col["fixed_profile_sha256"] &&
-                $(col["fixed_profile_sha256"]) == sha)
-        }}
-        NR > 2 {{rows++}}
-        END {{exit !(ok && rows == 1)}}
-    ' "{contract}"; then
-        echo "Complete {fixed_spec['short_label']} output uses the same frozen profile; skipping"
-    else
-        echo "Existing {fixed_spec['short_label']} output uses a stale profile; rebuilding"
-{run_body}
-    fi
-else
-{run_body}
-fi
-'''
-        block = f'''echo "Running {fixed_spec['label']}"
-mkdir -p "{os.path.dirname(prefix)}"
-{execution}
-'''
-        blocks.append(block)
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-test -s "{plan['fixed_profile']}"
-{_ambient_validation_plan_guard_shell(plan)}
-{chr(10).join(blocks)}
-echo "AMBIENT_VALIDATE frozen-profile rescoring complete for {cond['abbrev']} lib{lib_num}"
-'''
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path
+def generate_ambient_validation_fixed_script(lib_num, cond, args, plan, dep_job_id=None, force=False):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ambient_validation_fixed_script."""
+    return orchestrator_jobs.generate_ambient_validation_fixed_script(lib_num, cond, args, plan, dep_job_id, force)
 
 
 def _ambient_validation_read_two_column(path):
-    result = {}
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            parts = raw.split()
-            if len(parts) < 2 or parts[0].lower() in {"barcode", "cell"}:
-                continue
-            try:
-                value = float(parts[1])
-            except ValueError:
-                continue
-            if math.isfinite(value):
-                result[parts[0]] = value
-    return result
+    """Compatibility entry; implementation: ambient_figures._ambient_validation_read_two_column."""
+    return ambient_figures._ambient_validation_read_two_column(path)
 
 
 def ambient_validation_worker(spec_path):
-    """Aggregate fixed-profile E/F assignment contrasts across libraries."""
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-    import numpy as np
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    output_root = Path(spec["output_root"])
-    data_dir = output_root / "data"
-    figure_dir = output_root / "figures"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    figure_dir.mkdir(parents=True, exist_ok=True)
-    contrast_rows = []
-    scatter_payload = []
-
-    for library_spec in spec["libraries"]:
-        library = int(library_spec["library"])
-        with open(library_spec["scrutiny_cells"], "r", encoding="utf-8") as handle:
-            scrutiny = {
-                row["barcode"]: row["stratum"]
-                for row in csv.DictReader(handle, delimiter="\t")}
-        for condition, paths in library_spec["conditions"].items():
-            left = _ambient_validation_read_two_column(paths["E"])
-            right = _ambient_validation_read_two_column(paths["F"])
-            common = sorted(set(left) & set(right))
-            if not common:
-                raise RuntimeError(
-                    f"lib{library} {condition}: E/F have no paired cells")
-            for stratum in (
-                    "changed_target", "scrutinized_other", "background", "all"):
-                cells = [
-                    barcode for barcode in common
-                    if stratum == "all" or
-                    scrutiny.get(barcode, "background") == stratum]
-                if not cells:
-                    continue
-                lv = np.asarray([left[cell] for cell in cells], dtype=float)
-                rv = np.asarray([right[cell] for cell in cells], dtype=float)
-                delta = rv - lv
-                contrast_rows.append({
-                    "library": f"lib{library}", "condition": condition,
-                    "comparison": "fixed_profile_E_to_F", "stratum": stratum,
-                    "n_paired": len(cells),
-                    "median_demux_c": float(np.median(lv)),
-                    "median_reconciled_c": float(np.median(rv)),
-                    "median_delta_c": float(np.median(delta)),
-                    "q25_delta_c": float(np.quantile(delta, 0.25)),
-                    "q75_delta_c": float(np.quantile(delta, 0.75)),
-                    "fraction_reconciled_lower": float(np.mean(delta < 0)),
-                    "fraction_equal": float(np.mean(delta == 0)),
-                })
-                if stratum != "all":
-                    scatter_payload.extend((
-                        f"lib{library}", condition, stratum,
-                        float(left[cell]), float(right[cell])) for cell in cells)
-
-    def write_tsv(path, rows, fields=None):
-        fields = list(fields or (list(rows[0]) if rows else ()))
-        if not fields:
-            raise RuntimeError(f"no TSV schema available for {path}")
-        with open(path, "w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t",
-                                    lineterminator="\n")
-            writer.writeheader(); writer.writerows(rows)
-
-    write_tsv(
-        data_dir / "fixed_profile_assignment_contrasts.tsv", contrast_rows,
-        ("library", "condition", "comparison", "stratum", "n_paired",
-         "median_demux_c", "median_reconciled_c", "median_delta_c",
-         "q25_delta_c", "q75_delta_c", "fraction_reconciled_lower",
-         "fraction_equal"))
-
-    applicability_rows = list(spec.get("applicability", ()))
-    if applicability_rows:
-        write_tsv(
-            data_dir / "library_applicability.tsv", applicability_rows,
-            ("library", "applicable", "targets", "reason", "fixed_profile",
-             "plan_fingerprint"))
-
-    if scatter_payload:
-        fig, ax = plt.subplots(figsize=(7, 6.5))
-        palette = {"changed_target": "#CC6677", "scrutinized_other": "#4477AA", "background": "#BBBBBB"}
-        for stratum in ("background", "scrutinized_other", "changed_target"):
-            rows = [row for row in scatter_payload if row[2] == stratum]
-            if not rows:
-                continue
-            ax.scatter([row[3] for row in rows], [row[4] for row in rows],
-                       s=7 if stratum == "background" else 16,
-                       alpha=0.20 if stratum == "background" else 0.60,
-                       color=palette[stratum], label=stratum.replace("_", " "))
-        limits = ax.get_xlim(); upper = max(limits[1], ax.get_ylim()[1])
-        ax.plot([0, upper], [0, upper], color="#333333", linewidth=0.8,
-                linestyle="--")
-        ax.set_xlim(0, upper); ax.set_ylim(0, upper)
-        ax.set_xlabel("E: demux assignments, frozen empty-drop profile (c)")
-        ax.set_ylabel("F: reconciled assignments, same frozen profile (c)")
-        ax.set_title("All applicable libraries: fixed-profile assignment contrast")
-        ax.legend(frameon=False)
-        fig.tight_layout()
-        for suffix in ("pdf", "png"):
-            fig.savefig(figure_dir / f"fixed_profile_assignment_scatter.{suffix}",
-                        dpi=220, bbox_inches="tight")
-        plt.close(fig)
-
-        def kde_curve(values, grid):
-            values = np.asarray(values, dtype=float)
-            values = values[np.isfinite(values)]
-            if values.size == 0:
-                return np.zeros_like(grid)
-            spread = (
-                float(np.std(values, ddof=1)) if values.size > 1 else 0.0)
-            bandwidth = max(
-                0.005, 1.06 * spread * values.size ** (-0.2))
-            density = np.zeros_like(grid)
-            normalizer = bandwidth * math.sqrt(2.0 * math.pi) * values.size
-            for start in range(0, values.size, 2000):
-                chunk = values[start:start + 2000]
-                scaled = (grid[:, None] - chunk[None, :]) / bandwidth
-                density += np.exp(-0.5 * scaled * scaled).sum(axis=1)
-            return density / normalizer
-
-        library_conditions = sorted({
-            (row[0], row[1]) for row in scatter_payload})
-        for library_name, condition in library_conditions:
-            strata = [
-                stratum for stratum in (
-                    "changed_target", "scrutinized_other", "background")
-                if any(row[0] == library_name and row[1] == condition and
-                       row[2] == stratum for row in scatter_payload)]
-            if not strata:
-                continue
-            values_all = [
-                value for row in scatter_payload
-                if row[0] == library_name and row[1] == condition
-                for value in (row[3], row[4])]
-            upper = min(1.0, max(0.10, float(np.quantile(values_all, 0.995)) * 1.10))
-            grid = np.linspace(0.0, upper, 320)
-            fig, axes = plt.subplots(
-                len(strata), 1, figsize=(8.5, 2.55 * len(strata) + 1.3),
-                sharex=True, squeeze=False)
-            for ax, stratum in zip(axes.ravel(), strata):
-                rows = [
-                    row for row in scatter_payload
-                    if row[0] == library_name and row[1] == condition and
-                    row[2] == stratum]
-                left = [row[3] for row in rows]
-                right = [row[4] for row in rows]
-                ax.plot(grid, kde_curve(left, grid), color="#4477AA",
-                        linewidth=1.8, label="E demux / fixed empty")
-                ax.plot(grid, kde_curve(right, grid), color="#CC6677",
-                        linewidth=1.8, label="F reconciled / same profile")
-                ax.set_ylabel("Density")
-                ax.set_title(
-                    f"{stratum.replace('_', ' ')} (n={len(rows):,})",
-                    fontsize=10, loc="left")
-                ax.grid(alpha=0.18)
-            axes[0, 0].legend(frameon=False, fontsize=8, ncol=2)
-            axes[-1, 0].set_xlabel("Estimated contamination fraction (c)")
-            fig.suptitle(
-                f"{library_name}: assignment-only fixed-profile KDE\n{condition}",
-                fontsize=12, y=0.995)
-            fig.tight_layout(rect=(0, 0, 1, 0.95))
-            safe_condition = _ambient_condition_slug(condition)
-            for suffix in ("pdf", "png"):
-                fig.savefig(
-                    figure_dir /
-                    f"{library_name}_{safe_condition}_fixed_profile_kde_by_stratum.{suffix}",
-                    dpi=220, bbox_inches="tight")
-            plt.close(fig)
-
-    for condition in sorted({row["condition"] for row in contrast_rows}):
-        condition_rows = [
-            row for row in contrast_rows
-            if row["condition"] == condition and row["stratum"] != "all"]
-        libraries = sorted(
-            {row["library"] for row in condition_rows},
-            key=lambda value: int(value.removeprefix("lib")))
-        if not libraries:
-            continue
-        y = np.arange(len(libraries))
-        fig, ax = plt.subplots(
-            figsize=(9.5, max(5.0, 0.34 * len(libraries) + 2.0)))
-        palette = {
-            "changed_target": "#CC6677",
-            "scrutinized_other": "#4477AA",
-            "background": "#999999",
-        }
-        labels = {
-            "changed_target": "changed target cells",
-            "scrutinized_other": "scrutinized unchanged cells",
-            "background": "background cells",
-        }
-        for stratum in (
-                "background", "scrutinized_other", "changed_target"):
-            x = []
-            yy = []
-            for index, library_name in enumerate(libraries):
-                row = next((
-                    item for item in condition_rows
-                    if item["library"] == library_name and
-                    item["stratum"] == stratum), None)
-                if row is not None:
-                    x.append(row["median_delta_c"])
-                    yy.append(index)
-            if x:
-                ax.scatter(x, yy, s=38, color=palette[stratum],
-                           label=labels[stratum], zorder=3)
-        ax.axvline(0, color="#333333", linewidth=0.9, linestyle="--")
-        ax.set_yticks(y)
-        ax.set_yticklabels(libraries)
-        ax.invert_yaxis()
-        ax.set_xlabel("Median paired Δc (reconciled − demux)")
-        ax.set_title(f"Fixed-profile assignment effect across libraries\n{condition}")
-        ax.grid(axis="x", alpha=0.18)
-        ax.legend(frameon=False, fontsize=8)
-        fig.tight_layout()
-        safe_condition = _ambient_condition_slug(condition)
-        for suffix in ("pdf", "png"):
-            fig.savefig(
-                figure_dir /
-                f"all_libraries_{safe_condition}_fixed_profile_delta.{suffix}",
-                dpi=220, bbox_inches="tight")
-        plt.close(fig)
-
-    summary = {
-        "schema_version": 1,
-        "plan_version": AMBIENT_VALIDATION_PLAN_VERSION,
-        "applicable_libraries": sum(
-            row.get("applicable") == "yes"
-            for row in spec.get("applicability", ())),
-        "not_applicable_libraries": sum(
-            row.get("applicable") != "yes"
-            for row in spec.get("applicability", ())),
-        "contrast_rows": len(contrast_rows),
-        "interpretation": (
-            "E-to-F holds one production-roster empty-drop profile fixed. "
-            "A lower F contamination fraction therefore supports the reconciled "
-            "assignment without confounding from profile refitting. Changed target "
-            "cells are the primary evidence; scrutinized-other and background cells "
-            "are negative-control strata."),
-    }
-    _ambient_write_json(
-        output_root / "fixed_profile_validation_summary.json", summary)
-    print(f"AMBIENT_VALIDATE wrote results under {output_root}")
+    """Compatibility entry; implementation: ambient_figures.ambient_validation_worker."""
+    return ambient_figures.ambient_validation_worker(spec_path)
 
 
-def generate_ambient_validation_aggregate_script(
-        args, cond_list, plans, fixed_job_ids=None):
-    output_root = os.path.join(
-        get_ambient_plot_run_dir(args, cond_list), "fixed_profile_validation")
-    libraries = []
-    applicability = []
-    for lib_num, plan in sorted(plans.items()):
-        applicable = bool(plan.get("applicable"))
-        applicability.append({
-            "library": f"lib{lib_num}",
-            "applicable": "yes" if applicable else "no",
-            "targets": ";".join(plan.get("targets_list", ())) or "NA",
-            "reason": plan.get("skip_reason", "") or "applied donor addition",
-            "fixed_profile": plan.get("fixed_profile", "") or "NA",
-            "plan_fingerprint": plan.get("plan_fingerprint", "") or "NA",
-        })
-        if not applicable:
-            continue
-        conditions = {}
-        for cond in cond_list:
-            condition = cond["abbrev"]
-            conditions[condition] = {
-                "E": get_ambient_validation_fixed_prefix(
-                    lib_num, condition, "demux_fixed_empty") + ".contam_rate",
-                "F": get_ambient_validation_fixed_prefix(
-                    lib_num, condition, "reconciled_fixed_empty") + ".contam_rate",
-            }
-        libraries.append({
-            "library": lib_num,
-            "targets": plan["targets_list"],
-            "scrutiny_cells": plan["scrutiny_cells"],
-            "fixed_profile": plan["fixed_profile"],
-            "plan_fingerprint": plan["plan_fingerprint"],
-            "conditions": conditions,
-        })
-    spec = {
-        "worker_kind": "ambient_validation",
-        "output_root": output_root,
-        "libraries": libraries,
-        "applicability": applicability,
-    }
-    slug = hashlib.sha256(json.dumps(
-        spec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-    spec_path = os.path.join(
-        get_script_dir(), f"ambient_validate_{slug}.worker.json")
-    _ambient_write_json(spec_path, spec)
-    job_name = f"ambV_aggregate_{slug}"
-    log_dir = os.path.join(get_log_dir(), "AMBIENT_VALIDATE")
-    script_path = os.path.join(get_script_dir(), f"{job_name}.sbatch")
-    dep_line = _ambient_dependency_line(fixed_job_ids)
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=2
-#SBATCH --mem=16G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-module purge
-{chr(10).join(f'module load {module}' for module in AMBIENT_PYTHON_MODULES)}
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
-free -h || true
-export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID:-$$}}"
-mkdir -p "$MPLCONFIGDIR"
-python3 "{os.path.abspath(__file__)}" --_ambient-plots-worker "{spec_path}"
-test -s "{os.path.join(output_root, 'fixed_profile_validation_summary.json')}"
-test -d "{os.path.join(output_root, 'figures')}"
-python3 "{os.path.abspath(__file__)}" --_publish-figure-shortcut \
-  ambient_validation "{os.path.join(output_root, 'figures')}" \
-  "{os.path.abspath(AGGREGATE_ROOT)}"
-'''
-    os.makedirs(log_dir, exist_ok=True)
-    _ambient_write_text(script_path, script, executable=True)
-    return {
-        "script": script_path, "spec": spec_path,
-        "output_root": output_root,
-    }
+def generate_ambient_validation_aggregate_script(args, cond_list, plans, fixed_job_ids=None):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ambient_validation_aggregate_script."""
+    return orchestrator_jobs.generate_ambient_validation_aggregate_script(args, cond_list, plans, fixed_job_ids)
 
 
 def generate_ambient_swap_profile_script(lib_num, plan, force=False):
-    """Generate one candidate-roster empty-drop profile job."""
-    binary = os.path.join(SOFTWARE_BIN, "tet_ambient_profile")
-    job_name = f"ambS_profile_lib{lib_num}"
-    log_dir = os.path.join(
-        get_log_dir(), "AMBIENT_SWAP_TEST", f"lib{lib_num}")
-    script_path = os.path.join(get_script_dir(), f"{job_name}.sbatch")
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(get_script_dir(), exist_ok=True)
-    os.makedirs(plan["profile_dir"], exist_ok=True)
-    skip_block = ""
-    if not force and ambient_validation_profile_outputs_complete(plan):
-        skip_block = (
-            'echo "Matching candidate-roster profile already exists; skipping"\n'
-            "exit 0")
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=8G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{module_block(AMBIENT_PYTHON_MODULES + ("htslib/1.20", "cellbouncer/dev"))}
-mkdir -p "{plan['profile_dir']}"
-{_ambient_validation_plan_guard_shell(plan)}
-{skip_block}
-
-"{binary}" --help 2>&1 | grep -F -- "--profile_starts" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile lacks --profile_starts" >&2
-    exit 2
-}}
-"{binary}" --version 2>&1 | grep -F "v{AMBIENT_PROFILE_REQUIRED_VERSION}" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile must be v{AMBIENT_PROFILE_REQUIRED_VERSION}" >&2
-    exit 2
-}}
-
-echo "Fitting deterministic candidate-roster empty-drop profile"
-rm -f "{plan['fixed_profile']}" "{plan['fixed_diagnostics']}"
-"{binary}" -o "{plan['raw_prefix']}" \
-  --filtered_barcodes "{get_filtered_barcodes(lib_num)}" \
-  --interindividual --condf "{plan['raw_prefix']}.condf" \
-  --ids "{plan['production_roster']}" \
-  --max_empty {AMBIENT_VALIDATION_PROFILE_MAX_EMPTY} \
-  --seed {AMBIENT_VALIDATION_PROFILE_SEED} \
-  --profile_starts {AMBIENT_VALIDATION_PROFILE_STARTS} \
-  --bootstrap 0 --output "{plan['fixed_profile']}" \
-  --diagnostics "{plan['fixed_diagnostics']}" \
-  -T "${{SLURM_CPUS_PER_TASK}}"
-
-awk '
-    NR == FNR {{if (NF && $1 !~ /^#/) allowed[$1]=1; next}}
-    NF >= 2 {{
-        if (!($1 in allowed)) {{
-            printf "ERROR: non-roster donor %s entered fixed profile\\n", $1 > "/dev/stderr"
-            bad=1
-        }}
-        observed[$1]=1
-        mass += $2
-    }}
-    END {{
-        for (donor in allowed) if (!(donor in observed)) {{
-            printf "ERROR: roster donor %s is absent from fixed profile\\n", donor > "/dev/stderr"
-            bad=1
-        }}
-        if (!(mass > 0.999 && mass < 1.001)) {{
-            printf "ERROR: fixed profile mass sum is %.12g, expected 1\\n", mass > "/dev/stderr"
-            bad=1
-        }}
-        exit bad
-    }}
-' "{plan['production_roster']}" "{plan['fixed_profile']}"
-
-test -s "{plan['fixed_profile']}"
-test -s "{plan['fixed_diagnostics']}"
-profile_starts_successful=$(awk -F '\t' \
-  '$1 == "profile_starts_successful" {{print int($2); exit}}' \
-  "{plan['fixed_diagnostics']}")
-if [[ -z "$profile_starts_successful" ]] || \
-   (( profile_starts_successful < {AMBIENT_VALIDATION_PROFILE_MIN_SUCCESSFUL_STARTS} )); then
-    echo "ERROR: no successful ambient-profile optimization start was recorded" >&2
-    exit 1
-fi
-if (( profile_starts_successful < {AMBIENT_VALIDATION_PROFILE_STARTS} )); then
-    echo "WARNING: ambient profile completed with $profile_starts_successful of {AMBIENT_VALIDATION_PROFILE_STARTS} requested starts; using the best successful fit" >&2
-fi
-echo "AMBIENT_SWAP_TEST fixed profile complete for lib{lib_num}"
-'''
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ambient_swap_profile_script."""
+    return orchestrator_jobs.generate_ambient_swap_profile_script(lib_num, plan, force)
 
 
 def ambient_swap_arm_outputs_complete(lib_num, cond, plan):
@@ -12196,285 +6247,15 @@ def ambient_swap_arm_outputs_complete(lib_num, cond, plan):
     return True
 
 
-def generate_ambient_swap_arm_script(
-        lib_num, cond, plan, dep_job_id=None, force=False):
-    if cond["mode"] not in (1, 3):
-        raise ValueError(
-            f"AMBIENT_SWAP_TEST supports individual modes 1/3; "
-            f"{cond['abbrev']} has mode {cond['mode']}")
-    job_name = f"ambS_arms_{cond['abbrev']}_lib{lib_num}"
-    log_dir = os.path.join(
-        get_log_dir(), "AMBIENT_SWAP_TEST", cond["abbrev"],
-        f"lib{lib_num}")
-    script_path = os.path.join(get_script_dir(), f"{job_name}.sbatch")
-    os.makedirs(log_dir, exist_ok=True)
-    dep_line = (
-        f"#SBATCH --dependency=afterok:{dep_job_id}"
-        if dep_job_id else "")
-    blocks = []
-    input_overrides = {
-        "receiver_lines": plan["receiver_lines"],
-        "ambient_candidates": plan["production_roster"],
-    }
-    for arm_key, arm_spec in AMBIENT_SWAP_TEST_ARMS.items():
-        prefix = get_ambient_swap_test_arm_prefix(
-            lib_num, cond["abbrev"], arm_key, plan["discovery_id"])
-        assignments = plan[arm_spec["assignment_key"]]
-        profile_mode = arm_spec["profile_mode"]
-        fixed_ambient = (
-            plan["fixed_profile"] if profile_mode == "fixed" else None)
-        expected_fixed_flag = "true" if profile_mode == "fixed" else "false"
-        command = build_contam_command(
-            lib_num, cond, assignment_source="demux",
-            out_prefix_override=prefix,
-            fixed_ambient=fixed_ambient,
-            input_overrides=input_overrides)
-        required_suffixes = [
-            ".contam_prof", ".contam_rate", ".allele_ratio",
-            ".contam_diagnostics.tsv", ".cell_source_profile.tsv",
-            ".profile_fit_diagnostics.tsv", ".condf_coverage.tsv",
-            ".run_contract.json", ".decontam.assignments",
-            ".model_fit.tsv",
-        ]
-        if cond.get("runner") == "geometry_gated":
-            required_suffixes.append(".geometry_gate_audit.tsv")
-        completion_tests = " && ".join(
-            f'[[ -s "{prefix}{suffix}" ]]'
-            for suffix in required_suffixes)
-        required_output_tests = "\n".join(
-            f'test -s "{prefix}{suffix}"'
-            for suffix in required_suffixes)
-        cleanup = (
-            f'rm -f {_ambient_validation_output_cleanup(prefix)} '
-            f'"{prefix}.ambient_swap_test_arm.tsv"\n'
-            f'rm -f "{prefix}.geometry_base_endpoint".* '
-            f'"{prefix}.geometry_fallback_endpoint".*')
-        contract = prefix + ".ambient_swap_test_arm.tsv"
-        run_body = f'''{cleanup}
-ln -sfn "{plan['demux_prefix']}.counts" "{prefix}.counts"
-ln -sfn "{plan['demux_prefix']}.condf" "{prefix}.condf"
-ln -sfn "{plan['demux_prefix']}.samples" "{prefix}.samples"
-ln -sfn "{assignments}" "{prefix}.assignments"
-{command}
-grep -q $'^ambient_profile_fixed\\t{expected_fixed_flag}$' "{prefix}.model_fit.tsv" || {{
-    echo "ERROR: unexpected ambient-profile mode for {arm_spec['arm']} ({profile_mode})" >&2
-    exit 3
-}}
-fixed_profile_sha256=$(sha256sum "{plan['fixed_profile']}" | awk '{{print $1}}')
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
-  'library' 'condition' 'arm' 'arm_key' 'profile_mode' 'reference_fixed_profile' 'reference_fixed_profile_sha256' 'swap_test_plan_fingerprint' \
-  'lib{lib_num}' '{cond['abbrev']}' '{arm_spec['arm']}' '{arm_key}' '{profile_mode}' \
-  '{plan['fixed_profile']}' "$fixed_profile_sha256" '{plan['plan_fingerprint']}' > "{contract}"
-{required_output_tests}
-'''
-        if force:
-            execution = run_body
-        else:
-            execution = f'''if {completion_tests} && \
-   [[ -s "{contract}" ]] && \
-   grep -q $'^ambient_profile_fixed\\t{expected_fixed_flag}$' "{prefix}.model_fit.tsv"; then
-    current_fixed_sha256=$(sha256sum "{plan['fixed_profile']}" | awk '{{print $1}}')
-    if awk -F '\t' -v sha="$current_fixed_sha256" \
-        -v mode="{profile_mode}" -v fingerprint="{plan['plan_fingerprint']}" '
-        NR == 1 {{for (i=1; i<=NF; i++) col[$i]=i; next}}
-        NR == 2 {{
-            rows++
-            profile_col=(col["reference_fixed_profile_sha256"] ?
-                         col["reference_fixed_profile_sha256"] :
-                         col["fixed_profile_sha256"])
-            mode_ok=(col["profile_mode"] ?
-                     $(col["profile_mode"]) == mode : mode == "fixed")
-            ok=(mode_ok && profile_col && $(profile_col) == sha &&
-                col["swap_test_plan_fingerprint"] &&
-                $(col["swap_test_plan_fingerprint"]) == fingerprint)
-        }}
-        NR > 2 {{rows++}}
-        END {{exit !(ok && rows == 1)}}
-    ' "{contract}"; then
-        echo "Complete {arm_spec['short_label']} output uses the same plan; skipping"
-    else
-        echo "Existing {arm_spec['short_label']} output uses a stale plan; rebuilding"
-{run_body}
-    fi
-else
-{run_body}
-fi
-'''
-        blocks.append(f'''echo "Running {arm_spec['label']}"
-mkdir -p "{os.path.dirname(prefix)}"
-{execution}
-''')
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=32G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-test -s "{plan['fixed_profile']}"
-{_ambient_validation_plan_guard_shell(plan)}
-{chr(10).join(blocks)}
-echo "AMBIENT_SWAP_TEST rescoring complete for {cond['abbrev']} lib{lib_num}"
-'''
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path
+def generate_ambient_swap_arm_script(lib_num, cond, plan, dep_job_id=None, force=False):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ambient_swap_arm_script."""
+    return orchestrator_jobs.generate_ambient_swap_arm_script(lib_num, cond, plan, dep_job_id, force)
 
 
 
-def generate_ambient_swap_aggregate_script(
-        args, cond_list, plans, discovery, arm_job_ids=None):
-    discovery_id = ambient_swap_discovery_id(discovery)
-    run_root = get_ambient_swap_test_output_root(
-        args, cond_list, discovery_id)
-    output_root = os.path.join(run_root, "identity_reconciliation_figures")
-    libraries = []
-    applicability = []
-    for lib_num, plan in sorted(plans.items()):
-        applicable = bool(plan.get("applicable"))
-        applicability.append({
-            "library": f"lib{lib_num}",
-            "applicable": "yes" if applicable else "no",
-            "candidates": ";".join(
-                plan.get("candidate_identities", ())) or "NA",
-            "reason": plan.get("skip_reason", "") or "supported events discovered",
-            "plan_fingerprint": plan.get("plan_fingerprint", "") or "NA",
-        })
-        if not applicable:
-            continue
-        conditions = {}
-        for cond in cond_list:
-            condition = cond["abbrev"]
-            conditions[condition] = {
-                arm_spec["arm"]: get_ambient_swap_test_arm_prefix(
-                    lib_num, condition, arm_key, discovery_id)
-                    + ".contam_rate"
-                for arm_key, arm_spec in AMBIENT_SWAP_TEST_ARMS.items()
-            }
-        libraries.append({
-            "library": lib_num,
-            "candidate_cells": plan["candidate_cells"],
-            "cell_strata": plan["cell_strata"],
-            "event_discovery": plan["event_discovery"],
-            "fixed_profile": plan["fixed_profile"],
-            "plan_fingerprint": plan["plan_fingerprint"],
-            "conditions": conditions,
-        })
-    spec = {
-        "schema_version": "ambient_swap_figure_input_V2",
-        "output_root": output_root,
-        "run_root": run_root,
-        "condition_short_names": {
-            condition["abbrev"]: AMBIENT_CONDITION_SHORT_NAMES.get(
-                condition["abbrev"], condition["abbrev"])
-            for condition in cond_list
-        },
-        "identity_event_path": discovery["event_path"],
-        "reconciliation_manifest": discovery["manifest_path"],
-        "discovery_id": discovery_id,
-        "libraries": libraries,
-        "applicability": applicability,
-    }
-    slug = hashlib.sha256(json.dumps(
-        spec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-    spec_path = os.path.join(
-        get_script_dir(), f"ambient_swap_test_{slug}.worker.json")
-    _ambient_write_json(spec_path, spec)
-    job_name = f"ambS_aggregate_{slug}"
-    log_dir = os.path.join(get_log_dir(), "AMBIENT_SWAP_TEST")
-    script_path = os.path.join(get_script_dir(), f"{job_name}.sbatch")
-    dep_line = _ambient_dependency_line(arm_job_ids)
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-module purge
-{chr(10).join(f'module load {module}' for module in AMBIENT_PYTHON_MODULES)}
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
-free -h || true
-export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID:-$$}}"
-mkdir -p "$MPLCONFIGDIR"
-STAGING_ROOT="{output_root}.staging.${{SLURM_JOB_ID:-$$}}"
-python3 - "{run_root}" "{output_root}" "$STAGING_ROOT" <<'PY'
-import shutil
-import sys
-from pathlib import Path
-
-run_root = Path(sys.argv[1]).resolve()
-output_root = Path(sys.argv[2])
-staging_root = Path(sys.argv[3])
-for candidate in (output_root, staging_root):
-    if candidate.parent.resolve() != run_root:
-        raise SystemExit("ERROR: swap-test figure path escaped the current run root")
-    if candidate.is_symlink():
-        raise SystemExit("ERROR: refusing a symlinked swap-test figure path")
-if staging_root.exists():
-    shutil.rmtree(staging_root)
-staging_root.mkdir(parents=True)
-PY
-python3 "{IDENTITY_RECONCILIATION_FIGURES}" \
-  --ambient-swap-spec "{spec_path}" \
-  --output-dir "$STAGING_ROOT"
-test -s "$STAGING_ROOT/ambient_swap_figure_summary.json"
-test -s "$STAGING_ROOT/data/ambient_swap_figure_manifest.tsv"
-python3 - "{run_root}" "{output_root}" "$STAGING_ROOT" <<'PY'
-import os
-import shutil
-import sys
-from pathlib import Path
-
-run_root = Path(sys.argv[1]).resolve()
-output_root = Path(sys.argv[2])
-staging_root = Path(sys.argv[3])
-for candidate in (output_root, staging_root):
-    if candidate.parent.resolve() != run_root or candidate.is_symlink():
-        raise SystemExit("ERROR: unsafe swap-test figure promotion path")
-backup_root = output_root.with_name(
-    output_root.name + ".previous." + os.environ.get("SLURM_JOB_ID", str(os.getpid())))
-if backup_root.exists():
-    if backup_root.is_symlink():
-        raise SystemExit("ERROR: refusing a symlinked swap-test figure backup")
-    shutil.rmtree(backup_root)
-had_previous = output_root.exists()
-if had_previous:
-    os.replace(output_root, backup_root)
-try:
-    os.replace(staging_root, output_root)
-except Exception:
-    if had_previous and backup_root.exists() and not output_root.exists():
-        os.replace(backup_root, output_root)
-    raise
-if backup_root.exists():
-    shutil.rmtree(backup_root)
-PY
-test -s "{output_root}/ambient_swap_figure_summary.json"
-test -s "{output_root}/data/ambient_swap_figure_manifest.tsv"
-python3 "{os.path.abspath(__file__)}" --_publish-figure-shortcut \
-  ambient_swap_test "{output_root}" "{os.path.abspath(AGGREGATE_ROOT)}"
-'''
-    os.makedirs(log_dir, exist_ok=True)
-    _ambient_write_text(script_path, script, executable=True)
-    return {
-        "script": script_path,
-        "spec": spec_path,
-        "output_root": output_root,
-    }
+def generate_ambient_swap_aggregate_script(args, cond_list, plans, discovery, arm_job_ids=None):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_ambient_swap_aggregate_script."""
+    return orchestrator_jobs.generate_ambient_swap_aggregate_script(args, cond_list, plans, discovery, arm_job_ids)
 
 
 # =============================================================================
@@ -12482,555 +6263,23 @@ python3 "{os.path.abspath(__file__)}" --_publish-figure-shortcut \
 # =============================================================================
 
 def _cleanup_nonempty_file(path):
-    try:
-        return path.is_file() and path.stat().st_size > 0
-    except OSError:
-        return False
+    """Compatibility entry; implementation: orchestrator_workers._cleanup_nonempty_file."""
+    return orchestrator_workers._cleanup_nonempty_file(path)
 
 
 def _cleanup_profile_rank(generation):
-    """Return (completion rank, newest marker mtime) for a swap generation."""
-    diagnostics = sorted(
-        (generation / "fixed_profile").glob("*.diagnostics.tsv"))
-    valid_profile = False
-    marker_mtime = generation.stat().st_mtime_ns
-    for path in diagnostics:
-        if not _cleanup_nonempty_file(path):
-            continue
-        metrics = {}
-        try:
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                for row in csv.reader(handle, delimiter="\t"):
-                    if len(row) >= 2 and row[0] != "metric":
-                        metrics[row[0]] = row[1]
-            valid_profile = (
-                int(float(metrics.get("profile_starts_successful", "0"))) >=
-                AMBIENT_VALIDATION_PROFILE_MIN_SUCCESSFUL_STARTS and
-                metrics.get("bulk_log_likelihood_valid", "").lower() ==
-                "true")
-        except (OSError, TypeError, ValueError):
-            valid_profile = False
-        if valid_profile:
-            marker_mtime = max(marker_mtime, path.stat().st_mtime_ns)
-            break
-    if not valid_profile:
-        return 0, marker_mtime
-
-    arm_names = set()
-    for contract in generation.glob(
-            "conditions/*/*/*.ambient_swap_test_arm.tsv"):
-        if not _cleanup_nonempty_file(contract):
-            continue
-        arm_names.add(contract.parent.name)
-        marker_mtime = max(marker_mtime, contract.stat().st_mtime_ns)
-    required = set(AMBIENT_SWAP_TEST_ARMS)
-    return (2 if required.issubset(arm_names) else 1), marker_mtime
+    """Compatibility entry; implementation: orchestrator_workers._cleanup_profile_rank."""
+    return orchestrator_workers._cleanup_profile_rank(generation)
 
 
 def cleanup_results_worker(spec_path):
-    """Remove obsolete generated results while preserving canonical state.
-
-    The cleanup target set is deliberately constructed from known result
-    contracts.  It never recursively treats the aggregate root as disposable.
-    Every directory deletion is first atomically renamed inside its existing
-    parent, so an interrupted cleanup cannot leave a partially visible result.
-    """
-    import shutil
-
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-
-    aggregate_root = Path(spec["aggregate_root"]).resolve()
-    mapping_root = Path(spec["mapping_root"]).resolve()
-    ambient_root = Path(spec["ambient_root"]).resolve()
-    figure_root = Path(spec["figure_root"])
-    log_root = Path(spec["log_root"]).resolve()
-    script_root = Path(spec["script_root"]).resolve()
-    libraries = sorted({int(value) for value in spec["libraries"]})
-    job_id = str(os.environ.get("SLURM_JOB_ID", os.getpid()))
-    records = []
-    kept = []
-
-    if (aggregate_root == mapping_root or
-            mapping_root in aggregate_root.parents or
-            aggregate_root in mapping_root.parents):
-        raise RuntimeError(
-            f"unsafe aggregate cleanup root: {aggregate_root}")
-    expected_names = {
-        "ambient_rna", "gex_ambient", "condition_index", "condf", "figures", "hybrid",
-        "identity_reconciliation", "logs", "mitochondrial", "ploidy",
-        "posthoc", "slurm_scripts", "tetra_refine", "vcf_daemon_state",
-    }
-    if aggregate_root.name != "aggregate_library_analysis":
-        raise RuntimeError(
-            f"cleanup root has unexpected basename: {aggregate_root}")
-
-    # Refuse to race any other active job from this orchestrator.  Unrelated
-    # mapping workflows are allowed to continue.
-    relevant_job = re.compile(
-        r"^(?:amb|gex|qc_|condf|demux|empty|identity|mt_|tetra|posthoc|hybrid|"
-        r"ploidy|ucnn|vcfD)", re.IGNORECASE)
-    try:
-        result = subprocess.run(
-            ["squeue", "-h", "-u", os.environ.get("USER", ""),
-             "-o", "%A|%j|%T"],
-            check=False, capture_output=True, text=True)
-    except OSError as exc:
-        raise RuntimeError(f"cannot verify active SLURM jobs: {exc}") from exc
-    if result.returncode != 0:
-        raise RuntimeError(
-            "cannot verify active SLURM jobs: "
-            + (result.stderr.strip() or f"squeue exit {result.returncode}"))
-    conflicts = []
-    for line in result.stdout.splitlines():
-        fields = line.split("|", 2)
-        if len(fields) != 3:
-            continue
-        active_id, active_name, active_state = fields
-        if active_id == job_id:
-            continue
-        if relevant_job.match(active_name):
-            conflicts.append(
-                f"{active_id} {active_name} {active_state}")
-    if conflicts:
-        raise RuntimeError(
-            "refusing result cleanup while relevant jobs are active: "
-            + "; ".join(conflicts[:20]))
-
-    def is_within(path, root):
-        try:
-            path.resolve().relative_to(root.resolve())
-            return True
-        except (OSError, ValueError):
-            return False
-
-    def remove_file(path, scope, reason):
-        path = Path(path)
-        if path.is_symlink() or not path.is_file():
-            return
-        # Per-library fixed-profile files live under mapping_root; callers only
-        # pass explicit current-plan sibling candidates from fixed_profile/.
-        allowed = (ambient_root, log_root, script_root, mapping_root)
-        if not any(is_within(path, root) for root in allowed):
-            raise RuntimeError(f"file cleanup escaped allowlist: {path}")
-        path.unlink()
-        records.append((scope, "removed_file", str(path), reason))
-
-    def remove_tree(path, allowed_root, scope, reason):
-        path = Path(path)
-        allowed_root = Path(allowed_root).resolve()
-        if path.is_symlink() or not path.is_dir():
-            return
-        if path.resolve() == allowed_root or not is_within(path, allowed_root):
-            raise RuntimeError(f"directory cleanup escaped allowlist: {path}")
-        tombstone = path.with_name(
-            f".cleanup_delete_{job_id}_{path.name}")
-        suffix = 0
-        while tombstone.exists() or tombstone.is_symlink():
-            suffix += 1
-            tombstone = path.with_name(
-                f".cleanup_delete_{job_id}_{suffix}_{path.name}")
-        os.replace(path, tombstone)
-        shutil.rmtree(tombstone)
-        records.append((scope, "removed_tree", str(path), reason))
-
-    def newest(items):
-        return max(items, key=lambda item: (item[0], str(item[1]))) if items else None
-
-    # ---- Aggregate figure/result generations ----
-    plot_candidates = []
-    validation_candidates = []
-    swap_candidates = []
-    top_children = []
-    if ambient_root.is_dir() and not ambient_root.is_symlink():
-        top_children = sorted(
-            child for child in ambient_root.iterdir()
-            if child.is_dir() and not child.is_symlink())
-        for top in top_children:
-            plot_marker = top / "data" / "plot_manifest.tsv"
-            if _cleanup_nonempty_file(plot_marker):
-                plot_candidates.append((plot_marker.stat().st_mtime_ns, top))
-            validation_marker = (
-                top / "fixed_profile_validation" /
-                "fixed_profile_validation_summary.json")
-            if _cleanup_nonempty_file(validation_marker):
-                validation_candidates.append(
-                    (validation_marker.stat().st_mtime_ns, top))
-            for generation in sorted(top.glob("auto_*")):
-                if generation.is_symlink() or not generation.is_dir():
-                    continue
-                summary = (generation / "identity_reconciliation_figures" /
-                           "ambient_swap_figure_summary.json")
-                manifest = (generation / "identity_reconciliation_figures" /
-                            "data" / "ambient_swap_figure_manifest.tsv")
-                if (_cleanup_nonempty_file(summary) and
-                        _cleanup_nonempty_file(manifest)):
-                    swap_candidates.append((
-                        max(summary.stat().st_mtime_ns,
-                            manifest.stat().st_mtime_ns),
-                        generation, top))
-
-    latest_plot = newest(plot_candidates)
-    latest_validation = newest(validation_candidates)
-    latest_swap = max(
-        swap_candidates,
-        key=lambda item: (item[0], str(item[1])),
-        default=None)
-    keep_tops = set()
-    if latest_plot:
-        keep_tops.add(latest_plot[1].resolve())
-        kept.append(("AMBIENT_PLOTS", str(latest_plot[1])))
-    if latest_validation:
-        keep_tops.add(latest_validation[1].resolve())
-        kept.append(("AMBIENT_VALIDATE", str(latest_validation[1])))
-    keep_swap_generation = None
-    if latest_swap:
-        keep_swap_generation = latest_swap[1].resolve()
-        keep_tops.add(latest_swap[2].resolve())
-        kept.append(("AMBIENT_SWAP_TEST", str(latest_swap[1])))
-
-    recognized_names = tuple(
-        sorted(set(spec.get("condition_names", ())), key=len, reverse=True))
-
-    def recognized_ambient_root(top):
-        return (
-            _cleanup_nonempty_file(
-                top / "data" / "ambient_plot_worker_spec.json") or
-            (top / "fixed_profile_validation").exists() or
-            (top / "contam_r").exists() or
-            (top / "kde").exists() or
-            "ambient-swap-test" in top.name or
-            top.name.startswith("selected_") or
-            any(top.name.startswith(name) for name in recognized_names)
-        )
-
-    if top_children and not (latest_plot or latest_validation or latest_swap):
-        raise RuntimeError(
-            "ambient_rna contains directories but no completed result marker; "
-            "refusing to delete any aggregate result")
-
-    for top in top_children:
-        if not recognized_ambient_root(top):
-            kept.append(("UNRECOGNIZED", str(top)))
-            continue
-        if top.resolve() not in keep_tops:
-            remove_tree(
-                top, ambient_root, "aggregate_results",
-                "older aggregate result generation")
-            continue
-        if keep_swap_generation is not None:
-            for generation in sorted(top.glob("auto_*")):
-                if (generation.is_dir() and not generation.is_symlink() and
-                        generation.resolve() != keep_swap_generation):
-                    remove_tree(
-                        generation, ambient_root, "aggregate_results",
-                        "older AMBIENT_SWAP_TEST generation")
-
-    # Remove stale PDF/PNG files from the retained AMBIENT_PLOTS tree.  The
-    # current Python and contam.R manifests define the complete allowed set.
-    if latest_plot and latest_plot[1].is_dir():
-        current_plot = latest_plot[1]
-        allowed_figures = set()
-
-        def current_plot_path(value):
-            """Resolve current or frozen pre-migration plot-manifest paths."""
-            raw = Path(str(value).strip())
-            candidates = [raw if raw.is_absolute() else current_plot / raw]
-            if raw.is_absolute() and not is_within(raw, current_plot):
-                # Completed manifests retain their original absolute prefix.
-                # Anchor the unchanged suffix on this physical plot-generation
-                # directory without rewriting historical evidence files.
-                matching = [
-                    index for index, part in enumerate(raw.parts)
-                    if part == current_plot.name
-                ]
-                for index in reversed(matching):
-                    candidates.append(
-                        current_plot.joinpath(*raw.parts[index + 1:]))
-            for candidate in candidates:
-                if is_within(candidate, current_plot):
-                    return candidate.resolve()
-            return None
-
-        manifest = current_plot / "data" / "plot_manifest.tsv"
-        try:
-            with manifest.open("r", encoding="utf-8", newline="") as handle:
-                for row in csv.DictReader(handle, delimiter="\t"):
-                    value = str(row.get("path", "")).strip()
-                    if not value:
-                        continue
-                    path = current_plot_path(value)
-                    if path is not None:
-                        allowed_figures.add(path)
-        except OSError:
-            pass
-        task_manifest = current_plot / "data" / "contam_r_tasks.tsv"
-        if _cleanup_nonempty_file(task_manifest):
-            with task_manifest.open(
-                    "r", encoding="utf-8", newline="") as handle:
-                for row in csv.DictReader(handle, delimiter="\t"):
-                    prefix = str(row.get("output_prefix", "")).strip()
-                    if not prefix:
-                        continue
-                    for suffix in (".contam.pdf", ".contam.png"):
-                        path = current_plot_path(prefix + suffix)
-                        if path is not None:
-                            allowed_figures.add(path)
-        for root_text, dirnames, filenames in os.walk(current_plot):
-            dirnames[:] = [
-                name for name in dirnames
-                if not Path(root_text, name).is_symlink()]
-            for filename in filenames:
-                if not filename.lower().endswith((".pdf", ".png")):
-                    continue
-                path = Path(root_text, filename)
-                if path.resolve() not in allowed_figures:
-                    remove_file(
-                        path, "aggregate_figures",
-                        "not present in newest plot manifests")
-
-    # Abandoned staging/backup directories are generated only by figure jobs.
-    if ambient_root.is_dir():
-        stale_dirs = []
-        for root_text, dirnames, _ in os.walk(ambient_root):
-            for name in list(dirnames):
-                if (name == ".staging" or ".staging." in name or
-                        ".previous." in name or
-                        name.startswith(".cleanup_delete_")):
-                    path = Path(root_text, name)
-                    if not path.is_symlink():
-                        stale_dirs.append(path)
-        for path in sorted(stale_dirs, key=lambda item: len(item.parts), reverse=True):
-            if path.exists():
-                remove_tree(
-                    path, ambient_root, "aggregate_staging",
-                    "abandoned staging or backup directory")
-
-    # Figure jobs now write physically beneath the centralized figure root.
-    # Validate those locations without creating compatibility symlinks.
-    figure_root.mkdir(parents=True, exist_ok=True)
-    if figure_root.is_symlink() or not figure_root.is_dir():
-        raise RuntimeError(f"unsafe central figure root: {figure_root}")
-    figure_targets = {
-        "ambient_plots": latest_plot[1] if latest_plot else None,
-        "ambient_validation": (
-            latest_validation[1] / "fixed_profile_validation" / "figures"
-            if latest_validation else None),
-        "ambient_swap_test": (
-            latest_swap[1] / "identity_reconciliation_figures"
-            if latest_swap else None),
-    }
-    for name, target in figure_targets.items():
-        if target is None or not target.is_dir():
-            continue
-        target = target.resolve()
-        if not is_within(target, figure_root.resolve()):
-            raise RuntimeError(
-                f"physical figure target escaped central figure root: {target}")
-        kept.append((f"FIGURE_DIRECTORY:{name}", str(target)))
-
-    # ---- Per-library generated profiles and versioned swap results ----
-    for lib_num in libraries:
-        demux = (mapping_root / f"{spec['library_prefix']}{lib_num}" /
-                 spec["demux_subdir"])
-        swap_root = demux / AMBIENT_SWAP_TEST_DIRNAME
-        if swap_root.is_dir() and not swap_root.is_symlink():
-            generations = [
-                path for path in swap_root.glob("auto_*")
-                if path.is_dir() and not path.is_symlink()]
-            ranked = [(_cleanup_profile_rank(path), path) for path in generations]
-            keep_generation = max(
-                ranked,
-                key=lambda item: (
-                    item[0][0], item[0][1], str(item[1])),
-                default=None)
-            if keep_generation:
-                kept.append((
-                    f"lib{lib_num}:AMBIENT_SWAP_TEST",
-                    str(keep_generation[1])))
-                for _, path in ranked:
-                    if path.resolve() != keep_generation[1].resolve():
-                        remove_tree(
-                            path, swap_root,
-                            f"lib{lib_num}_swap_results",
-                            "older per-library swap-test generation")
-
-        for candidate_set in ("applied", "exploratory", "supported"):
-            validation_root = (
-                demux / IDENTITY_AMBIENT_DIRNAME / candidate_set /
-                AMBIENT_VALIDATION_DIRNAME)
-            fixed_dir = validation_root / "fixed_profile"
-            plan_dir = validation_root / "plan"
-            if not fixed_dir.is_dir() or fixed_dir.is_symlink():
-                continue
-            protected = set()
-            for plan_path in sorted(plan_dir.glob("*.json")):
-                try:
-                    with plan_path.open("r", encoding="utf-8") as handle:
-                        plan = json.load(handle)
-                except (OSError, json.JSONDecodeError):
-                    continue
-                for key in ("fixed_profile", "fixed_diagnostics"):
-                    value = str(plan.get(key, "")).strip()
-                    if value:
-                        path = Path(value)
-                        if is_within(path, fixed_dir):
-                            protected.add(path.resolve())
-            if not protected:
-                continue
-            for path in sorted(fixed_dir.iterdir()):
-                if (path.is_file() and not path.is_symlink() and
-                        path.suffix in {".contam_prof", ".tsv"} and
-                        path.resolve() not in protected):
-                    remove_file(
-                        path, f"lib{lib_num}_fixed_profiles",
-                        "not referenced by the current validation plan")
-
-    # ---- All-stage logs: retain newest attempt per logical job/task ----
-    if log_root.is_dir() and not log_root.is_symlink():
-        attempts = {}
-        one_job = re.compile(r"^(.*)_(\d+)$")
-        array_job = re.compile(r"^(.*)_(\d+)_(\d+)$")
-        for root_text, dirnames, filenames in os.walk(log_root):
-            dirnames[:] = [
-                name for name in dirnames
-                if not Path(root_text, name).is_symlink()]
-            relative_root = str(Path(root_text).resolve().relative_to(log_root))
-            for filename in filenames:
-                extension = Path(filename).suffix.lower()
-                if extension not in {".out", ".err"}:
-                    continue
-                stem = filename[:-len(extension)]
-                match = array_job.match(stem)
-                if match:
-                    logical = (relative_root, match.group(1), match.group(3))
-                    attempt = match.group(2)
-                else:
-                    match = one_job.match(stem)
-                    if not match:
-                        continue
-                    logical = (relative_root, match.group(1), "")
-                    attempt = match.group(2)
-                path = Path(root_text, filename)
-                key = (logical, attempt)
-                attempts.setdefault(key, []).append(path)
-        by_logical = {}
-        for (logical, attempt), paths in attempts.items():
-            score = max(path.stat().st_mtime_ns for path in paths)
-            by_logical.setdefault(logical, []).append(
-                (score, int(attempt), paths))
-        for logical, candidates in by_logical.items():
-            winner = max(candidates, key=lambda item: (item[0], item[1]))
-            for candidate in candidates:
-                if candidate is winner:
-                    continue
-                for path in candidate[2]:
-                    remove_file(
-                        path, "logs",
-                        "older attempt for logical job " + "/".join(logical))
-
-    # ---- Generated orchestration artifacts: retain newest hashed variant ----
-    if script_root.is_dir() and not script_root.is_symlink():
-        grouped = {}
-        hash_token = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{8,64}(?![0-9A-Fa-f])")
-        for path in sorted(script_root.iterdir()):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if ".tmp." in path.name:
-                remove_file(
-                    path, "slurm_scripts", "abandoned temporary artifact")
-                continue
-            if path.suffix.lower() not in {".sbatch", ".json", ".tsv"}:
-                continue
-            normalized = hash_token.sub("HASH", path.name)
-            grouped.setdefault(normalized, []).append(path)
-        for normalized, paths in grouped.items():
-            if len(paths) < 2:
-                continue
-            winner = max(
-                paths, key=lambda path: (path.stat().st_mtime_ns, path.name))
-            for path in paths:
-                if path != winner:
-                    remove_file(
-                        path, "slurm_scripts",
-                        f"older generated artifact family {normalized}")
-
-    protected_roots = sorted(expected_names & {
-        child.name for child in aggregate_root.iterdir()
-        if child.exists() or child.is_symlink()})
-    summary_path = aggregate_root / "cleanup_results_summary.tsv"
-    tmp_summary = summary_path.with_name(
-        f".{summary_path.name}.tmp.{job_id}")
-    with tmp_summary.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.writer(handle, delimiter="\t")
-        writer.writerow(("scope", "action", "path", "reason"))
-        for row in records:
-            writer.writerow(row)
-        for scope, path in kept:
-            writer.writerow((scope, "kept", path, "newest completed result"))
-    os.replace(tmp_summary, summary_path)
-
-    state = {
-        "schema_version": 1,
-        "orchestrator_release": ORCHESTRATOR_RELEASE,
-        "completed_at": datetime.now().astimezone().isoformat(),
-        "removed_count": len(records),
-        "kept_results": [
-            {"scope": scope, "path": path} for scope, path in kept],
-        "protected_aggregate_roots": protected_roots,
-        "summary": str(summary_path),
-    }
-    state_path = aggregate_root / "cleanup_results_state.json"
-    tmp_state = state_path.with_name(f".{state_path.name}.tmp.{job_id}")
-    with tmp_state.open("w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-    os.replace(tmp_state, state_path)
-    print(f"CLEANUP_RESULTS removed {len(records)} obsolete item(s)")
-    print(f"Cleanup ledger: {summary_path}")
-    print("Canonical in-place stage outputs and shared inputs were preserved")
+    """Compatibility entry; implementation: orchestrator_workers.cleanup_results_worker."""
+    return orchestrator_workers.cleanup_results_worker(spec_path)
 
 
 def generate_cleanup_results_script(lib_nums):
-    """Generate one all-stage cleanup job for the production result tree."""
-    payload = {
-        "schema_version": 1,
-        "aggregate_root": AGGREGATE_ROOT,
-        "mapping_root": BEEGFS_ROOT,
-        "ambient_root": AMBIENT_PLOT_ROOT,
-        "figure_root": FIGURE_ROOT,
-        "log_root": get_log_dir(),
-        "script_root": get_script_dir(),
-        "libraries": sorted(set(int(value) for value in lib_nums)),
-        "library_prefix": LIB_PREFIX,
-        "demux_subdir": DEMUX_SUBDIR,
-        "condition_names": ALL_CONDITION_ABBREVS,
-    }
-    spec_path = os.path.join(get_script_dir(), "cleanup_results.worker.json")
-    _ambient_write_json(spec_path, payload)
-    log_dir = os.path.join(get_log_dir(), "CLEANUP_RESULTS")
-    script_path = os.path.join(get_script_dir(), "cleanup_results.sbatch")
-    script = f'''#!/bin/bash
-#SBATCH --job-name=cleanup_results
-#SBATCH --output={log_dir}/cleanup_results_%j.out
-#SBATCH --error={log_dir}/cleanup_results_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=4G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{module_block(AMBIENT_PYTHON_MODULES)}
-python3 "{os.path.abspath(__file__)}" \
-  --_cleanup-results-worker "{spec_path}"
-test -s "{os.path.join(AGGREGATE_ROOT, 'cleanup_results_summary.tsv')}"
-test -s "{os.path.join(AGGREGATE_ROOT, 'cleanup_results_state.json')}"
-'''
-    os.makedirs(log_dir, exist_ok=True)
-    _ambient_write_text(script_path, script, executable=True)
-    return {"script": script_path, "spec": spec_path}
+    """Compatibility entry; implementation: orchestrator_jobs.generate_cleanup_results_script."""
+    return orchestrator_jobs.generate_cleanup_results_script(lib_nums)
 
 
 # =============================================================================
@@ -13079,13 +6328,13 @@ def submit_job(script_path):
 
 def gex_add_internal_worker_argument(parser):
     parser.add_argument(
-        "--_gex-ambient-summary-worker", metavar="SPEC_JSON", default=None,
+        "--_gex-ambient-summary-worker", metavar="SPEC_JSON", default=_run_default('_gex_ambient_summary_worker'),
         help=argparse.SUPPRESS)
     parser.add_argument(
-        "--_gex-auto-cluster-worker", metavar="SPEC_JSON", default=None,
+        "--_gex-auto-cluster-worker", metavar="SPEC_JSON", default=_run_default('_gex_auto_cluster_worker'),
         help=argparse.SUPPRESS)
     parser.add_argument(
-        "--_gex-cluster-intersection-worker", metavar="SPEC_JSON", default=None,
+        "--_gex-cluster-intersection-worker", metavar="SPEC_JSON", default=_run_default('_gex_cluster_intersection_worker'),
         help=argparse.SUPPRESS)
 
 
@@ -13107,1175 +6356,58 @@ def gex_maybe_run_internal_worker(args):
 
 
 def _gex_extract_library_number(value):
-    text = str(value).strip()
-    if text.lower().startswith("lib"):
-        text = text[3:]
-    else:
-        text = text.split("_")[-1]
-    return int(text)
+    """Compatibility entry; implementation: orchestrator_workers._gex_extract_library_number."""
+    return orchestrator_workers._gex_extract_library_number(value)
 
 
 def _gex_canonical_barcode(value):
-    """Match the barcode convention already used by PLOIDY_NN output."""
-    return str(value).strip().split("-", 1)[0]
+    """Compatibility entry; implementation: orchestrator_workers._gex_canonical_barcode."""
+    return orchestrator_workers._gex_canonical_barcode(value)
 
 
 def gex_run_auto_cluster_worker(spec_path):
-    """Create RNA-only numbered nuisance clusters or reuse an H5AD column."""
-    import gzip
-    import numpy as np
-
-    try:
-        import scipy.io
-        import scipy.sparse
-        from sklearn.decomposition import TruncatedSVD
-        from sklearn.metrics import adjusted_rand_score, silhouette_score
-        from sklearn.neighbors import KNeighborsClassifier, NearestNeighbors
-    except ImportError as exc:
-        raise RuntimeError(
-            "GEX automatic clustering requires scipy and scikit-learn "
-            "from the configured genomics-base environment") from exc
-
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-    h5ad_path = spec["h5ad"]
-    lib_num = int(spec["library"])
-    source_mode = str(spec["source_mode"])
-    n_components = int(spec["pca_components"])
-    seed = int(spec["random_seed"])
-    output = Path(spec["output"])
-    qc_output = Path(spec["qc_output"])
-    contract_output = Path(spec["contract_output"])
-
-    with gzip.open(spec["mex_barcodes"], "rt", encoding="utf-8",
-                   errors="replace") as handle:
-        mex_barcode_list = [
-            _gex_canonical_barcode(line) for line in handle if line.strip()]
-    if not mex_barcode_list:
-        raise RuntimeError(f"filtered MEX barcode file is empty: {spec['mex_barcodes']}")
-    if len(set(mex_barcode_list)) != len(mex_barcode_list):
-        raise RuntimeError(
-            f"lib{lib_num}: filtered MEX contains duplicate canonical barcodes")
-    mex_index = {barcode: idx for idx, barcode in enumerate(mex_barcode_list)}
-    mex_barcodes = set(mex_barcode_list)
-
-    adata = None
-    libraries = np.asarray([], dtype=int)
-    if source_mode == "auto":
-        # The per-library filtered MEX is authoritative. Do not inherit prior
-        # notebook or NN-H5AD cell filtering in automatic mode.
-        selected = np.arange(len(mex_barcode_list), dtype=int)
-        selected_barcodes = np.asarray(mex_barcode_list, dtype=object)
-        mex_columns = selected.copy()
-        n_h5ad_library_cells = 0
-    elif source_mode == "h5ad":
-        try:
-            import anndata as ad
-        except ImportError as exc:
-            raise RuntimeError(
-                "--gex-cluster-source h5ad requires anndata from the configured "
-                "genomics-base environment") from exc
-        adata = ad.read_h5ad(h5ad_path, backed="r")
-        if "library" not in adata.obs.columns:
-            raise RuntimeError(f"NN H5AD has no obs['library'] column: {h5ad_path}")
-        libraries = np.asarray([
-            _gex_extract_library_number(value)
-            for value in adata.obs["library"].astype(str).values], dtype=int)
-        obs_names = np.asarray(adata.obs_names.astype(str))
-        canonical = np.asarray([
-            _gex_canonical_barcode(value) for value in obs_names], dtype=object)
-        selected = np.flatnonzero(
-            (libraries == lib_num) & np.isin(canonical, list(mex_barcodes)))
-        if selected.size < max(2, int(spec["minimum_cells"])):
-            raise RuntimeError(
-                f"lib{lib_num}: only {selected.size} NN-H5AD cells overlap the "
-                f"filtered MEX; minimum is {spec['minimum_cells']}")
-        selected_barcodes = canonical[selected]
-        if len(set(selected_barcodes.tolist())) != selected.size:
-            raise RuntimeError(
-                f"lib{lib_num}: NN H5AD contains duplicate canonical barcodes")
-        mex_columns = np.asarray(
-            [mex_index[barcode] for barcode in selected_barcodes], dtype=int)
-        n_h5ad_library_cells = int((libraries == lib_num).sum())
-    else:
-        raise RuntimeError(f"unknown GEX cluster source mode: {source_mode}")
-
-    def read_features():
-        rows = []
-        opener = gzip.open if str(spec["mex_features"]).endswith(".gz") else open
-        with opener(spec["mex_features"], "rt", encoding="utf-8",
-                    errors="replace") as handle:
-            for line in handle:
-                fields = line.rstrip("\n").split("\t")
-                if len(fields) < 2:
-                    continue
-                rows.append((fields[1], fields[2] if len(fields) > 2 else ""))
-        return rows
-
-    def load_expression():
-        feature_rows = read_features()
-        matrix_opener = (
-            gzip.open if str(spec["mex_matrix"]).endswith(".gz") else open)
-        with matrix_opener(spec["mex_matrix"], "rb") as handle:
-            matrix = scipy.io.mmread(handle)
-        matrix = scipy.sparse.csr_matrix(matrix)
-        if matrix.shape[0] != len(feature_rows):
-            raise RuntimeError(
-                f"lib{lib_num}: MEX feature rows ({len(feature_rows)}) do not "
-                f"match matrix rows ({matrix.shape[0]})")
-        if matrix.shape[1] != len(mex_barcode_list):
-            raise RuntimeError(
-                f"lib{lib_num}: MEX barcode rows ({len(mex_barcode_list)}) do "
-                f"not match matrix columns ({matrix.shape[1]})")
-        gex_rows = [
-            idx for idx, (_, feature_type) in enumerate(feature_rows)
-            if not feature_type or feature_type == spec["feature_type"]]
-        if not gex_rows:
-            raise RuntimeError(
-                f"lib{lib_num}: no {spec['feature_type']!r} features in MEX")
-        genes = np.asarray([feature_rows[idx][0] for idx in gex_rows],
-                           dtype=object)
-        expression = matrix[gex_rows, :][:, mex_columns].T.tocsr()
-        expression.sum_duplicates()
-        expression.eliminate_zeros()
-        return expression, genes
-
-    def load_marker_genes():
-        path = spec.get("marker_genes")
-        if not path:
-            return set()
-        markers = set()
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    markers.add(re.split(r"[\t, ]+", line, maxsplit=1)[0])
-        return markers
-
-    def make_embedding(expression, genes, anchor_mask):
-        anchor_expression = expression[anchor_mask, :].tocsr()
-        detected = np.diff(anchor_expression.tocsc().indptr)
-        min_detected = max(3, int(math.ceil(anchor_expression.shape[0] * 0.001)))
-        technical = np.asarray([
-            bool(re.search(spec["clustering_exclude_regex"], str(gene)))
-            if spec["clustering_exclude_regex"] else False
-            for gene in genes], dtype=bool)
-        eligible = (detected >= min_detected) & ~technical
-        eligible_idx = np.flatnonzero(eligible)
-        if eligible_idx.size < 2:
-            raise RuntimeError(
-                f"lib{lib_num}: fewer than two nontechnical expressed genes "
-                "remain for automatic clustering")
-
-        # Poisson deviance ranks departures from constant relative expression
-        # directly on raw UMI counts.  Unlike dispersion-HVG selection it has no
-        # log-normalization/pseudocount-dependent mean-variance fit.
-        cell_totals = np.asarray(anchor_expression.sum(axis=1)).ravel()
-        gene_totals = np.asarray(anchor_expression.sum(axis=0)).ravel()
-        grand_total = float(gene_totals.sum())
-        if grand_total <= 0 or np.any(cell_totals <= 0):
-            raise RuntimeError(
-                f"lib{lib_num}: zero-count anchor encountered in raw MEX")
-        deviance = np.full(expression.shape[1], -np.inf, dtype=np.float64)
-        anchor_csc = anchor_expression[:, eligible_idx].tocsc()
-        for local_idx, gene_idx in enumerate(eligible_idx):
-            start, end = anchor_csc.indptr[local_idx:local_idx + 2]
-            rows = anchor_csc.indices[start:end]
-            values = anchor_csc.data[start:end].astype(np.float64, copy=False)
-            proportion = gene_totals[gene_idx] / grand_total
-            expected = cell_totals[rows] * proportion
-            good = (values > 0) & (expected > 0)
-            if np.any(good):
-                deviance[gene_idx] = 2.0 * np.sum(
-                    values[good] * np.log(values[good] / expected[good]))
-
-        data_feature_count = int(spec["data_features"])
-        if data_feature_count <= 0 or data_feature_count >= eligible_idx.size:
-            chosen = set(eligible_idx.tolist())
-            feature_selection = "all_detected_nontechnical_genes"
-        else:
-            ranked = eligible_idx[np.argsort(deviance[eligible_idx])[::-1]]
-            chosen = set(ranked[:data_feature_count].tolist())
-            feature_selection = "poisson_deviance"
-
-        markers = load_marker_genes()
-        markers_present = set()
-        if markers:
-            for idx, gene in enumerate(genes):
-                if str(gene) in markers and detected[idx] > 0 and not technical[idx]:
-                    chosen.add(idx)
-                    markers_present.add(str(gene))
-        feature_idx = np.asarray(sorted(chosen), dtype=int)
-        if feature_idx.size < 2:
-            raise RuntimeError(f"lib{lib_num}: too few clustering features")
-
-        cell_totals_all = np.asarray(expression.sum(axis=1)).ravel()
-        normalized = expression[:, feature_idx].astype(np.float32, copy=True)
-        normalized = scipy.sparse.diags(
-            10000.0 / np.maximum(cell_totals_all, 1.0)) @ normalized
-        normalized = normalized.tocsr()
-        normalized.data = np.log1p(normalized.data)
-        max_components = min(
-            n_components, int(anchor_mask.sum()) - 1, feature_idx.size - 1)
-        if max_components < 2:
-            raise RuntimeError(f"lib{lib_num}: too few dimensions for clustering")
-        reducer = TruncatedSVD(n_components=max_components, random_state=seed)
-        reducer.fit(normalized[anchor_mask, :])
-        result = np.asarray(reducer.transform(normalized), dtype=np.float32)
-        return result, feature_selection, feature_idx, markers, markers_present
-
-    expression = None
-    genes = None
-    embedding = None
-    embedding_source = "not_required"
-    feature_selection = "not_required"
-    feature_idx = np.asarray([], dtype=int)
-    markers_requested = set()
-    markers_present = set()
-    cell_gene_counts = None
-
-    raw_labels = None
-    if source_mode == "h5ad":
-        column = str(spec["h5ad_cluster_column"])
-        if column not in adata.obs.columns:
-            raise RuntimeError(
-                f"NN H5AD has no obs[{column!r}] column: {h5ad_path}")
-        raw_labels = np.asarray(adata.obs[column].astype(object).values[selected],
-                                dtype=object)
-        label_present = np.asarray([
-            value is not None and str(value).strip() not in {"", "nan", "None", "<NA>"}
-            for value in raw_labels], dtype=bool)
-        if not np.any(label_present):
-            raise RuntimeError(
-                f"lib{lib_num}: H5AD column {column!r} has no usable labels")
-        label_names = sorted({str(value) for value in raw_labels[label_present]})
-        label_to_int = {name: idx for idx, name in enumerate(label_names)}
-        labels = np.full(selected.size, -1, dtype=int)
-        labels[label_present] = [
-            label_to_int[str(value)] for value in raw_labels[label_present]]
-        anchor_mask = label_present
-        candidate_metrics = []
-        chosen_resolution = None
-        chosen_stability = None
-        chosen_silhouette = None
-        chosen_modularity = None
-        if not np.all(label_present):
-            expression, genes = load_expression()
-            cell_gene_counts = np.diff(expression.indptr)
-            embedding, feature_selection, feature_idx, markers_requested, markers_present = (
-                make_embedding(expression, genes, anchor_mask))
-            embedding_source = "raw_mex_log1p_truncated_svd_for_label_transfer"
-            classifier = KNeighborsClassifier(
-                n_neighbors=min(15, int(anchor_mask.sum())), weights="distance")
-            classifier.fit(embedding[anchor_mask], labels[anchor_mask])
-            labels[~anchor_mask] = classifier.predict(embedding[~anchor_mask])
-            confidence = np.ones(selected.size, dtype=float)
-            confidence[~anchor_mask] = np.max(
-                classifier.predict_proba(embedding[~anchor_mask]), axis=1)
-        else:
-            confidence = np.ones(selected.size, dtype=float)
-    elif source_mode == "auto":
-        expression, genes = load_expression()
-        cell_gene_counts = np.diff(expression.indptr)
-        anchor_mask = cell_gene_counts >= int(spec["minimum_genes"])
-        if anchor_mask.sum() < max(2, int(spec["minimum_cells"]) * 2):
-            raise RuntimeError(
-                f"lib{lib_num}: only {int(anchor_mask.sum())} cells meet the "
-                f"permissive {spec['minimum_genes']}-gene anchor floor")
-        embedding, feature_selection, feature_idx, markers_requested, markers_present = (
-            make_embedding(expression, genes, anchor_mask))
-        embedding_source = "raw_mex_poisson_deviance_log1p_truncated_svd"
-        if (embedding.ndim != 2 or embedding.shape[0] != selected.size or
-                embedding.shape[1] < 2 or not np.isfinite(embedding).all()):
-            raise RuntimeError(
-                f"lib{lib_num}: invalid clustering embedding shape {embedding.shape}")
-
-        try:
-            import igraph as ig
-            import leidenalg
-        except ImportError as exc:
-            raise RuntimeError(
-                "automatic GEX clustering requires python-igraph and leidenalg "
-                "from the configured genomics-base environment") from exc
-
-        anchor_embedding = embedding[anchor_mask]
-        n_neighbors = min(
-            int(spec["neighbors"]), anchor_embedding.shape[0] - 1)
-        if n_neighbors < 2:
-            raise RuntimeError(f"lib{lib_num}: too few anchor cells for neighbors")
-        neighbor_model = NearestNeighbors(
-            n_neighbors=n_neighbors + 1, metric="euclidean", n_jobs=-1)
-        neighbor_model.fit(anchor_embedding)
-        distances, neighbors = neighbor_model.kneighbors(anchor_embedding)
-        edge_weights = {}
-        for row in range(anchor_embedding.shape[0]):
-            for distance, col in zip(distances[row, 1:], neighbors[row, 1:]):
-                left, right = sorted((int(row), int(col)))
-                if left == right:
-                    continue
-                weight = 1.0 / (1.0 + float(distance))
-                edge_weights[(left, right)] = max(
-                    weight, edge_weights.get((left, right), 0.0))
-        graph = ig.Graph(
-            n=anchor_embedding.shape[0], edges=list(edge_weights), directed=False)
-        graph.es["weight"] = list(edge_weights.values())
-
-        resolutions = [
-            float(value) for value in str(spec["resolution_grid"]).split(",")
-            if value.strip()]
-        repeats = int(spec["stability_repeats"])
-        candidate_metrics = []
-        candidate_labels = {}
-        rng = np.random.default_rng(seed)
-        silhouette_indices = np.arange(anchor_embedding.shape[0])
-        if silhouette_indices.size > 5000:
-            silhouette_indices = np.sort(rng.choice(
-                silhouette_indices, size=5000, replace=False))
-        for resolution in resolutions:
-            repeat_labels = []
-            for repeat in range(repeats):
-                partition = leidenalg.find_partition(
-                    graph, leidenalg.RBConfigurationVertexPartition,
-                    weights="weight", resolution_parameter=resolution,
-                    seed=seed + repeat, n_iterations=-1)
-                repeat_labels.append(np.asarray(partition.membership, dtype=int))
-            first = repeat_labels[0]
-            cluster_counts = np.bincount(first)
-            n_clusters = int(cluster_counts.size)
-            stability_pairs = [
-                adjusted_rand_score(repeat_labels[left], repeat_labels[right])
-                for left in range(repeats)
-                for right in range(left + 1, repeats)]
-            stability = float(np.mean(stability_pairs)) if stability_pairs else 1.0
-            silhouette = float("nan")
-            if 1 < n_clusters < silhouette_indices.size:
-                silhouette = float(silhouette_score(
-                    anchor_embedding[silhouette_indices],
-                    first[silhouette_indices], metric="euclidean"))
-            modularity = float(graph.modularity(first.tolist(), weights="weight"))
-            metric = {
-                "resolution": resolution, "clusters": n_clusters,
-                "minimum_cluster_cells": int(cluster_counts.min()),
-                "stability_ari": stability, "silhouette": silhouette,
-                "modularity": modularity,
-            }
-            candidate_metrics.append(metric)
-            candidate_labels[resolution] = first
-
-        valid = [
-            item for item in candidate_metrics
-            if item["clusters"] >= 2 and
-            item["minimum_cluster_cells"] >= int(spec["minimum_cells"]) and
-            math.isfinite(item["silhouette"])]
-        if not valid:
-            raise RuntimeError(
-                f"lib{lib_num}: no Leiden resolution produced at least two "
-                f"clusters with >= {spec['minimum_cells']} anchor cells each; "
-                "inspect the cluster QC or expand --gex-auto-resolution-grid")
-        best_stability = max(item["stability_ari"] for item in valid)
-        stable = [
-            item for item in valid
-            if item["stability_ari"] >= best_stability - 0.05]
-        chosen = max(
-            stable,
-            key=lambda item: (
-                item["silhouette"], item["modularity"],
-                -item["clusters"], -item["resolution"]))
-        chosen_resolution = float(chosen["resolution"])
-        chosen_stability = float(chosen["stability_ari"])
-        chosen_silhouette = float(chosen["silhouette"])
-        chosen_modularity = float(chosen["modularity"])
-        anchor_labels = candidate_labels[chosen_resolution]
-        labels = np.full(selected.size, -1, dtype=int)
-        labels[anchor_mask] = anchor_labels
-        confidence = np.ones(selected.size, dtype=float)
-        if np.any(~anchor_mask):
-            classifier = KNeighborsClassifier(
-                n_neighbors=min(15, int(anchor_mask.sum())), weights="distance")
-            classifier.fit(anchor_embedding, anchor_labels)
-            labels[~anchor_mask] = classifier.predict(embedding[~anchor_mask])
-            confidence[~anchor_mask] = np.max(
-                classifier.predict_proba(embedding[~anchor_mask]), axis=1)
-    else:
-        raise RuntimeError(f"unknown GEX cluster source mode: {source_mode}")
-
-    if np.any(labels < 0):
-        raise RuntimeError(f"lib{lib_num}: not every selected cell received a cluster")
-    n_clusters = len(set(labels.tolist()))
-    if n_clusters < 2:
-        raise RuntimeError(f"lib{lib_num}: clustering produced fewer than two groups")
-
-    # Deterministic arbitrary numbering.  H5AD-column labels are ordered by
-    # their source names; automatic Leiden labels are ordered by centroids.
-    if source_mode == "auto":
-        centroids = []
-        for label in sorted(set(labels.tolist())):
-            members = embedding[labels == label]
-            centroids.append((tuple(np.mean(members, axis=0).tolist()), label))
-        label_order = [old for _, old in sorted(centroids)]
-    else:
-        label_order = sorted(set(labels.tolist()))
-    old_to_new = {old: new for new, old in enumerate(label_order)}
-    labels = np.asarray([old_to_new[int(label)] for label in labels], dtype=int)
-    n_clusters = len(old_to_new)
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    cluster_tmp = output.with_name(output.name + f".tmp.{os.getpid()}")
-    with cluster_tmp.open("w", encoding="utf-8") as handle:
-        for barcode, label in sorted(zip(selected_barcodes, labels)):
-            handle.write(f"{barcode}\t{label}\n")
-    os.replace(cluster_tmp, output)
-
-    counts = {int(label): int((labels == label).sum())
-              for label in sorted(set(labels.tolist()))}
-    _gex_atomic_tsv(
-        qc_output,
-        ["library", "cluster", "n_cells", "n_anchor_cells",
-         "n_transferred_cells", "median_assignment_confidence",
-         "minimum_assignment_confidence", "n_h5ad_library_cells",
-         "n_mex_barcodes", "n_overlap_cells", "source_mode",
-         "embedding_source", "embedding_dimensions", "feature_selection",
-         "selected_features", "marker_genes_requested",
-         "marker_genes_present", "realized_clusters", "chosen_resolution",
-         "stability_ari", "silhouette", "modularity", "random_seed"],
-        ({
-            "library": lib_num, "cluster": label, "n_cells": count,
-            "n_anchor_cells": int(((labels == label) & anchor_mask).sum()),
-            "n_transferred_cells": int(((labels == label) & ~anchor_mask).sum()),
-            "median_assignment_confidence": float(np.median(confidence[labels == label])),
-            "minimum_assignment_confidence": float(np.min(confidence[labels == label])),
-            "n_h5ad_library_cells": n_h5ad_library_cells,
-            "n_mex_barcodes": len(mex_barcode_list),
-            "n_overlap_cells": int(selected.size),
-            "source_mode": source_mode, "embedding_source": embedding_source,
-            "embedding_dimensions": int(embedding.shape[1]) if embedding is not None else 0,
-            "feature_selection": feature_selection,
-            "selected_features": int(feature_idx.size),
-            "marker_genes_requested": len(markers_requested),
-            "marker_genes_present": len(markers_present),
-            "realized_clusters": n_clusters,
-            "chosen_resolution": chosen_resolution,
-            "stability_ari": chosen_stability,
-            "silhouette": chosen_silhouette,
-            "modularity": chosen_modularity, "random_seed": seed,
-        } for label, count in counts.items()))
-    contract = dict(spec)
-    contract.update({
-        "schema_version": 2, "source_mode": source_mode,
-        "embedding_source": embedding_source,
-        "embedding_dimensions": int(embedding.shape[1]) if embedding is not None else 0,
-        "feature_selection": feature_selection,
-        "selected_features": int(feature_idx.size),
-        "marker_genes_requested": sorted(markers_requested),
-        "marker_genes_present": sorted(markers_present),
-        "n_h5ad_library_cells": n_h5ad_library_cells,
-        "n_mex_barcodes": len(mex_barcode_list),
-        "n_overlap_cells": int(selected.size), "realized_clusters": n_clusters,
-        "n_anchor_cells": int(anchor_mask.sum()),
-        "n_transferred_cells": int((~anchor_mask).sum()),
-        "candidate_metrics": candidate_metrics,
-        "chosen_resolution": chosen_resolution,
-        "cluster_labels_are_semantic": False,
-    })
-    _ambient_write_json(contract_output, contract)
-    print(
-        f"GEX_AMBIENT {source_mode} clusters: lib{lib_num}, {selected.size} "
-        f"cells, {n_clusters} numbered groups -> {output}")
+    """Compatibility entry; implementation: orchestrator_workers.gex_run_auto_cluster_worker."""
+    return orchestrator_workers.gex_run_auto_cluster_worker(spec_path)
 
 
 def generate_gex_auto_cluster_script(lib_num, args, force=False):
-    """Generate one RNA/H5AD-derived numbered-cluster job per library."""
-    output = get_gex_cluster_path(lib_num, args)
-    qc_output = get_gex_auto_cluster_qc_path(lib_num, args)
-    contract_output = get_gex_auto_cluster_contract_path(lib_num, args)
-    summary_dir = get_gex_ambient_summary_dir(args)
-    spec_dir = os.path.join(summary_dir, "cluster_specs")
-    os.makedirs(spec_dir, exist_ok=True)
-    spec_path = os.path.join(spec_dir, f"lib{lib_num}.auto_cluster_spec.json")
-    _ambient_write_json(spec_path, {
-        "schema_version": 2,
-        "library": lib_num,
-        "source_mode": args.gex_cluster_source,
-        "h5ad": (os.path.abspath(args.ploidy_nn_h5ad)
-                 if args.gex_cluster_source == "h5ad" else None),
-        "mex_barcodes": get_filtered_barcodes(lib_num),
-        "mex_features": get_filtered_features(lib_num),
-        "mex_matrix": get_filtered_matrix(lib_num),
-        "feature_type": args.gex_feature_type,
-        "output": output,
-        "qc_output": qc_output,
-        "contract_output": contract_output,
-        "h5ad_cluster_column": args.gex_h5ad_cluster_column,
-        "marker_genes": os.path.abspath(args.gex_marker_genes)
-        if args.gex_marker_genes else None,
-        "data_features": args.gex_auto_data_features,
-        "minimum_genes": args.gex_auto_min_genes,
-        "neighbors": args.gex_auto_neighbors,
-        "pca_components": args.gex_auto_pca_components,
-        "resolution_grid": args.gex_auto_resolution_grid,
-        "stability_repeats": args.gex_auto_stability_repeats,
-        "clustering_exclude_regex": args.gex_auto_exclude_genes_regex,
-        "random_seed": args.gex_auto_random_seed,
-        "minimum_cells": args.gex_min_cluster_cells,
-        "cluster_labels_are_semantic": False,
-    })
-    analysis = _gex_safe_name(args.gex_analysis_name)
-    log_dir = os.path.join(get_log_dir(), "GEX_AMBIENT", analysis, "clusters")
-    script_path = os.path.join(
-        get_script_dir(), f"gex_auto_clusters_{analysis}_lib{lib_num}.sbatch")
-    force_note = "regenerate" if force else "create"
-    script = f'''#!/bin/bash
-#SBATCH --job-name=gexcl_{analysis[:20]}_l{lib_num}
-#SBATCH --output={log_dir}/gex_auto_clusters_lib{lib_num}_%j.out
-#SBATCH --error={log_dir}/gex_auto_clusters_lib{lib_num}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=128G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-
-set -euo pipefail
-{module_block(AMBIENT_PYTHON_MODULES)}
-mkdir -p "{log_dir}" "{os.path.dirname(output)}"
-echo "GEX_AMBIENT {args.gex_cluster_source} clustering: {force_note} lib{lib_num} numbered groups"
-python3 {_ambient_shell(os.path.abspath(__file__))} --_gex-auto-cluster-worker {_ambient_shell(spec_path)}
-test -s {_ambient_shell(output)}
-test -s {_ambient_shell(qc_output)}
-test -s {_ambient_shell(contract_output)}
-'''
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_gex_auto_cluster_script."""
+    return orchestrator_jobs.generate_gex_auto_cluster_script(lib_num, args, force)
 
 
 def gex_run_cluster_intersection_worker(spec_path):
-    """Write the exact cluster/MEX/valid-contamination intersection for a fit."""
-    import gzip
-
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-
-    def canonical(value):
-        return _gex_canonical_barcode(value)
-
-    mex_barcode_list = []
-    opener = gzip.open if str(spec["mex_barcodes"]).endswith(".gz") else open
-    with opener(spec["mex_barcodes"], "rt", encoding="utf-8",
-                errors="replace") as handle:
-        for line in handle:
-            if line.strip():
-                mex_barcode_list.append(canonical(line))
-    if len(set(mex_barcode_list)) != len(mex_barcode_list):
-        raise RuntimeError(
-            "filtered MEX has duplicate canonical barcodes; cohort subsetting "
-            "would be ambiguous")
-    mex_barcodes = set(mex_barcode_list)
-
-    valid_rates = set()
-    seen_rate_barcodes = set()
-    boundary_rate_rows = 0
-    invalid_rate_rows = 0
-    duplicate_rate_rows = 0
-    with open(spec["contam_rate"], "r", encoding="utf-8",
-              errors="replace") as handle:
-        for line in handle:
-            fields = line.split()
-            if len(fields) < 2:
-                if fields:
-                    invalid_rate_rows += 1
-                continue
-            try:
-                rate = float(fields[1])
-            except ValueError:
-                invalid_rate_rows += 1
-                continue
-            if not math.isfinite(rate) or not 0.0 <= rate <= 1.0:
-                invalid_rate_rows += 1
-                continue
-            barcode = canonical(fields[0])
-            if barcode in seen_rate_barcodes:
-                duplicate_rate_rows += 1
-                continue
-            seen_rate_barcodes.add(barcode)
-            if rate == 1.0:
-                # A supported upper-boundary contamination fit has no
-                # endogenous RNA contribution. It is valid estimator output,
-                # but cannot inform cluster-specific expression. Exclude the
-                # cell from the exact GEX MEX subset and retain the exclusion
-                # count in input QC rather than aborting the whole library.
-                boundary_rate_rows += 1
-                continue
-            valid_rates.add(barcode)
-
-    source_clusters = {}
-    duplicate_cluster_rows = 0
-    malformed_cluster_rows = 0
-    with open(spec["source_clusters"], "r", encoding="utf-8",
-              errors="replace") as handle:
-        for line in handle:
-            fields = line.split()
-            if not fields or fields[0].startswith("#"):
-                continue
-            if len(fields) != 2:
-                malformed_cluster_rows += 1
-                continue
-            barcode = canonical(fields[0])
-            label = fields[1]
-            if barcode in source_clusters:
-                duplicate_cluster_rows += 1
-                continue
-            source_clusters[barcode] = label
-
-    if malformed_cluster_rows or duplicate_cluster_rows:
-        raise RuntimeError(
-            "cluster source must be headerless unique-barcode two-column text; "
-            f"malformed={malformed_cluster_rows}, duplicates={duplicate_cluster_rows}")
-    if invalid_rate_rows or duplicate_rate_rows:
-        raise RuntimeError(
-            "contamination-rate input must contain unique barcodes and finite "
-            f"rates in [0,1]; invalid={invalid_rate_rows}, "
-            f"duplicates={duplicate_rate_rows}")
-
-    eligible = {
-        barcode: label for barcode, label in source_clusters.items()
-        if barcode in mex_barcodes and barcode in valid_rates}
-    labels = sorted(set(eligible.values()))
-    minimum = int(spec["minimum_cells"])
-    if len(eligible) < minimum:
-        raise RuntimeError(
-            f"only {len(eligible)} clustered cells have expression and a valid "
-            f"contamination rate; minimum is {minimum}")
-    if len(labels) < 2:
-        raise RuntimeError(
-            "fewer than two clusters remain after intersecting expression and "
-            "valid contamination-rate cells")
-
-    label_counts = {
-        label: sum(value == label for value in eligible.values())
-        for label in labels}
-    undersized = {
-        label: count for label, count in label_counts.items()
-        if count < minimum}
-    if undersized:
-        detail = ", ".join(
-            f"{label}={count}" for label, count in sorted(undersized.items()))
-        raise RuntimeError(
-            "clusters below --gex-min-cluster-cells after intersecting "
-            f"expression and valid contamination rates: {detail}; "
-            f"minimum per cluster is {minimum}")
-
-    output = Path(spec["output"])
-    output.parent.mkdir(parents=True, exist_ok=True)
-    tmp = output.with_name(output.name + f".tmp.{os.getpid()}")
-    with tmp.open("w", encoding="utf-8") as handle:
-        for barcode in sorted(eligible):
-            handle.write(f"{barcode}\t{eligible[barcode]}\n")
-    os.replace(tmp, output)
-
-    # ambient_rna_gex iterates every matrix barcode and uses operator[] for
-    # contamination rates, so a missing rate otherwise becomes an implicit
-    # zero even when that barcode is absent from the cluster file.  Build the
-    # exact eligible-column MEX passed to C++ to make that impossible.
-    eligible_columns = {}
-    eligible_order = []
-    for old_column, barcode in enumerate(mex_barcode_list, start=1):
-        if barcode in eligible:
-            eligible_order.append(barcode)
-            eligible_columns[old_column] = len(eligible_order)
-
-    subset_barcodes = Path(spec["subset_barcodes"])
-    subset_matrix = Path(spec["subset_matrix"])
-    subset_barcodes.parent.mkdir(parents=True, exist_ok=True)
-    barcode_tmp = subset_barcodes.with_name(
-        subset_barcodes.name + f".tmp.{os.getpid()}")
-    with gzip.open(barcode_tmp, "wt", encoding="utf-8") as handle:
-        for barcode in eligible_order:
-            handle.write(barcode + "\n")
-    os.replace(barcode_tmp, subset_barcodes)
-
-    matrix_opener = (
-        gzip.open if str(spec["mex_matrix"]).endswith(".gz") else open)
-
-    def read_matrix_header(handle):
-        banner = handle.readline()
-        if not banner.startswith("%%MatrixMarket matrix coordinate"):
-            raise RuntimeError(
-                f"unsupported MatrixMarket banner in {spec['mex_matrix']}: "
-                f"{banner.strip()!r}")
-        comments = []
-        while True:
-            line = handle.readline()
-            if not line:
-                raise RuntimeError("MatrixMarket file ends before dimensions")
-            if line.startswith("%"):
-                comments.append(line)
-                continue
-            fields = line.split()
-            if len(fields) != 3:
-                raise RuntimeError(
-                    f"invalid MatrixMarket dimensions: {line.strip()!r}")
-            try:
-                dimensions = tuple(int(value) for value in fields)
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"invalid MatrixMarket dimensions: {line.strip()!r}") from exc
-            return banner, comments, dimensions
-
-    retained_nnz = 0
-    with matrix_opener(spec["mex_matrix"], "rt", encoding="utf-8",
-                       errors="strict") as handle:
-        _, _, (n_rows, n_columns, declared_nnz) = read_matrix_header(handle)
-        if n_columns != len(mex_barcode_list):
-            raise RuntimeError(
-                f"MEX matrix has {n_columns} columns but barcodes file has "
-                f"{len(mex_barcode_list)} rows")
-        observed_nnz = 0
-        for line in handle:
-            if not line.strip():
-                continue
-            fields = line.split()
-            if len(fields) < 3:
-                raise RuntimeError(
-                    f"malformed MatrixMarket coordinate: {line.strip()!r}")
-            try:
-                old_column = int(fields[1])
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"invalid MatrixMarket column: {line.strip()!r}") from exc
-            observed_nnz += 1
-            retained_nnz += int(old_column in eligible_columns)
-        if observed_nnz != declared_nnz:
-            raise RuntimeError(
-                f"MatrixMarket declares {declared_nnz} entries but contains "
-                f"{observed_nnz}")
-
-    matrix_tmp = subset_matrix.with_name(
-        subset_matrix.name + f".tmp.{os.getpid()}")
-    with matrix_opener(spec["mex_matrix"], "rt", encoding="utf-8",
-                       errors="strict") as source, gzip.open(
-                           matrix_tmp, "wt", encoding="utf-8") as destination:
-        banner, comments, _ = read_matrix_header(source)
-        destination.write(banner if banner.endswith("\n") else banner + "\n")
-        for comment in comments:
-            destination.write(
-                comment if comment.endswith("\n") else comment + "\n")
-        destination.write(f"{n_rows} {len(eligible_order)} {retained_nnz}\n")
-        written_nnz = 0
-        for line in source:
-            if not line.strip():
-                continue
-            fields = line.split()
-            old_column = int(fields[1])
-            new_column = eligible_columns.get(old_column)
-            if new_column is not None:
-                destination.write(
-                    " ".join([fields[0], str(new_column), *fields[2:]]) + "\n")
-                written_nnz += 1
-        if written_nnz != retained_nnz:
-            raise RuntimeError(
-                f"eligible MatrixMarket write mismatch: expected {retained_nnz}, "
-                f"wrote {written_nnz}")
-    os.replace(matrix_tmp, subset_matrix)
-
-    _gex_atomic_tsv(
-        spec["qc_output"],
-        ["metric", "value"],
-        [
-            {"metric": "source_cluster_barcodes", "value": len(source_clusters)},
-            {"metric": "mex_barcodes", "value": len(mex_barcodes)},
-            {"metric": "valid_contam_rate_barcodes", "value": len(valid_rates)},
-            {"metric": "eligible_cluster_barcodes", "value": len(eligible)},
-            {"metric": "eligible_clusters", "value": len(labels)},
-            {"metric": "eligible_matrix_nonzero_entries", "value": retained_nnz},
-            {"metric": "source_clusters_missing_mex",
-             "value": sum(barcode not in mex_barcodes for barcode in source_clusters)},
-            {"metric": "source_clusters_missing_valid_contam_rate",
-             "value": sum(barcode not in valid_rates for barcode in source_clusters)},
-            {"metric": "boundary_contam_rate_rows_excluded",
-             "value": boundary_rate_rows},
-            {"metric": "invalid_contam_rate_rows", "value": invalid_rate_rows},
-            {"metric": "duplicate_contam_rate_rows", "value": duplicate_rate_rows},
-        ] + [
-            {"metric": f"eligible_cluster_{label}_cells", "value": count}
-            for label, count in label_counts.items()
-        ])
-    print(
-        f"GEX_AMBIENT eligible cohort: {len(eligible)} cells across "
-        f"{len(labels)} clusters -> {output}")
+    """Compatibility entry; implementation: orchestrator_workers.gex_run_cluster_intersection_worker."""
+    return orchestrator_workers.gex_run_cluster_intersection_worker(spec_path)
 
 
 def _gex_atomic_tsv(path, fieldnames, rows):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
-    with tmp.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t",
-                                extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    os.replace(tmp, path)
+    """Compatibility entry; implementation: orchestrator_workers._gex_atomic_tsv."""
+    return orchestrator_workers._gex_atomic_tsv(path, fieldnames, rows)
 
 
 def _gex_rank(values):
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    ranks = [0.0] * len(values)
-    start = 0
-    while start < len(order):
-        end = start + 1
-        while end < len(order) and values[order[end]] == values[order[start]]:
-            end += 1
-        rank = (start + end - 1) / 2.0 + 1.0
-        for pos in range(start, end):
-            ranks[order[pos]] = rank
-        start = end
-    return ranks
+    """Compatibility entry; implementation: orchestrator_workers._gex_rank."""
+    return orchestrator_workers._gex_rank(values)
 
 
 def _gex_correlation(x, y):
-    if len(x) < 2 or len(x) != len(y):
-        return math.nan
-    mx = sum(x) / len(x)
-    my = sum(y) / len(y)
-    dx = [v - mx for v in x]
-    dy = [v - my for v in y]
-    denom = math.sqrt(sum(v * v for v in dx) * sum(v * v for v in dy))
-    return sum(a * b for a, b in zip(dx, dy)) / denom if denom else math.nan
+    """Compatibility entry; implementation: orchestrator_workers._gex_correlation."""
+    return orchestrator_workers._gex_correlation(x, y)
 
 
 def gex_run_summary_worker(spec_path):
-    """Summarize ambient mass concentration without SNP ascertainment filters."""
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-    out_dir = Path(spec["summary_dir"])
-    out_dir.mkdir(parents=True, exist_ok=True)
-    metrics = []
-    top_rows = []
-    profiles = {}
-    metadata = {}
-    thresholds = (0.50, 0.80, 0.90, 0.95, 0.99)
-
-    for run in spec["runs"]:
-        path = Path(run["profile"])
-        if not path.is_file() or path.stat().st_size == 0:
-            raise RuntimeError(f"missing GEX ambient profile: {path}")
-        values = {}
-        with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
-            if not reader.fieldnames or "gene" not in reader.fieldnames or "ambient" not in reader.fieldnames:
-                raise RuntimeError(f"invalid GEX profile schema: {path}")
-            for row in reader:
-                gene = str(row.get("gene", "")).strip()
-                try:
-                    value = float(row.get("ambient", "nan"))
-                except (TypeError, ValueError):
-                    value = math.nan
-                if gene and math.isfinite(value) and value >= 0:
-                    values[gene] = values.get(gene, 0.0) + value
-        total = sum(values.values())
-        if total <= 0:
-            raise RuntimeError(f"GEX ambient profile has no positive mass: {path}")
-        values = {gene: value / total for gene, value in values.items()}
-        ordered = sorted(values.items(), key=lambda item: (-item[1], item[0]))
-        cumulative = 0.0
-        n_at = {}
-        for rank, (gene, mass) in enumerate(ordered, start=1):
-            cumulative += mass
-            for threshold in thresholds:
-                if threshold not in n_at and cumulative >= threshold:
-                    n_at[threshold] = rank
-            if rank <= int(spec.get("top_n", 200)):
-                top_rows.append({
-                    **run, "rank": rank, "gene": gene, "ambient_mass": mass,
-                    "cumulative_mass": cumulative,
-                    "gene_class": ("mitochondrial" if re.search(r"^MT-", gene, re.I)
-                                   else "ribosomal_protein" if re.search(r"^RP[SL]", gene, re.I)
-                                   else "other"),
-                })
-        all_masses = sorted(values.values())
-        positive = [value for value in all_masses if value > 0]
-        n_pos = len(positive)
-        n_total = len(all_masses)
-        gini = (sum((2 * i - n_total - 1) * value
-                    for i, value in enumerate(all_masses, start=1)) /
-                (n_total * sum(all_masses))) if n_total else math.nan
-        entropy = -sum(value * math.log(value) for value in positive)
-        row = {
-            **run,
-            "n_genes": len(values),
-            "n_genes_nonzero": n_pos,
-            "gini": gini,
-            "shannon_effective_genes": math.exp(entropy),
-            "simpson_effective_genes": 1.0 / sum(value * value for value in positive),
-            "top10_mass": sum(value for _, value in ordered[:10]),
-            "top25_mass": sum(value for _, value in ordered[:25]),
-            "top50_mass": sum(value for _, value in ordered[:50]),
-            "top100_mass": sum(value for _, value in ordered[:100]),
-            "mitochondrial_mass": sum(value for gene, value in values.items()
-                                      if re.search(r"^MT-", gene, re.I)),
-            "ribosomal_protein_mass": sum(value for gene, value in values.items()
-                                           if re.search(r"^RP[SL]", gene, re.I)),
-        }
-        for threshold in thresholds:
-            row[f"n_genes_{int(threshold * 100)}pct"] = n_at.get(threshold, n_pos)
-        metrics.append(row)
-        key = run["run_key"]
-        profiles[key] = values
-        metadata[key] = run
-
-    similarity = []
-    keys = sorted(profiles)
-    for i, key_a in enumerate(keys):
-        for key_b in keys[i + 1:]:
-            genes = sorted(set(profiles[key_a]) | set(profiles[key_b]))
-            p = [profiles[key_a].get(gene, 0.0) for gene in genes]
-            q = [profiles[key_b].get(gene, 0.0) for gene in genes]
-            midpoint = [(a + b) / 2.0 for a, b in zip(p, q)]
-            def kl_div(a, b):
-                return sum(x * math.log(x / y) for x, y in zip(a, b)
-                           if x > 0 and y > 0)
-            denom = math.sqrt(sum(x * x for x in p) * sum(x * x for x in q))
-            similarity.append({
-                "run_a": key_a, "run_b": key_b,
-                "library_a": metadata[key_a]["library"],
-                "library_b": metadata[key_b]["library"],
-                "condition_a": metadata[key_a]["condition"],
-                "condition_b": metadata[key_b]["condition"],
-                "assignment_source_a": metadata[key_a]["assignment_source"],
-                "assignment_source_b": metadata[key_b]["assignment_source"],
-                "cosine_similarity": (sum(a * b for a, b in zip(p, q)) / denom
-                                      if denom else math.nan),
-                "spearman_correlation": _gex_correlation(_gex_rank(p), _gex_rank(q)),
-                "jensen_shannon_divergence": 0.5 * kl_div(p, midpoint) + 0.5 * kl_div(q, midpoint),
-                "l1_distance": sum(abs(a - b) for a, b in zip(p, q)),
-            })
-
-    metric_fields = [
-        "run_key", "library", "condition", "assignment_source", "profile",
-        "cluster_source", "clusters", "n_genes", "n_genes_nonzero", "gini",
-        "shannon_effective_genes", "simpson_effective_genes",
-        "top10_mass", "top25_mass", "top50_mass", "top100_mass",
-        "n_genes_50pct", "n_genes_80pct", "n_genes_90pct",
-        "n_genes_95pct", "n_genes_99pct", "mitochondrial_mass",
-        "ribosomal_protein_mass",
-    ]
-    _gex_atomic_tsv(out_dir / "gex_ambient_profile_metrics.tsv", metric_fields, metrics)
-    _gex_atomic_tsv(
-        out_dir / "gex_ambient_top_genes.tsv",
-        ["run_key", "library", "condition", "assignment_source", "profile",
-         "cluster_source", "clusters", "rank", "gene", "ambient_mass", "cumulative_mass",
-         "gene_class"], top_rows)
-    _gex_atomic_tsv(
-        out_dir / "gex_ambient_profile_similarity.tsv",
-        ["run_a", "run_b", "library_a", "library_b", "condition_a",
-         "condition_b", "assignment_source_a", "assignment_source_b",
-         "cosine_similarity", "spearman_correlation",
-         "jensen_shannon_divergence", "l1_distance"], similarity)
-    _ambient_write_json(out_dir / "gex_ambient_summary_contract.json", spec)
-    print(f"GEX_AMBIENT summarized {len(metrics)} profiles under {out_dir}")
+    """Compatibility entry; implementation: orchestrator_workers.gex_run_summary_worker."""
+    return orchestrator_workers.gex_run_summary_worker(spec_path)
 
 
-def generate_gex_ambient_script(lib_num, cond, assignment_source, args,
-                                dep_job_ids=None, force=False):
-    """Generate one isolated ambient_rna_gex run over filtered RNA counts."""
-    abbrev = cond["abbrev"]
-    analysis = _gex_safe_name(args.gex_analysis_name)
-    source_prefix = get_contam_prefix(lib_num, abbrev, assignment_source)
-    out_prefix = get_gex_ambient_prefix(lib_num, abbrev, assignment_source, args)
-    out_dir = os.path.dirname(out_prefix)
-    cluster_path = get_gex_cluster_path(lib_num, args)
-    eligible_cluster_path = out_prefix + ".eligible_clusters.tsv"
-    eligible_mex_dir = out_prefix + ".eligible_mtx"
-    eligible_barcodes_path = eligible_mex_dir + "/barcodes.tsv.gz"
-    eligible_matrix_path = eligible_mex_dir + "/matrix.mtx.gz"
-    input_qc_path = out_prefix + ".gex_input_qc.tsv"
-    intersection_spec_path = out_prefix + ".gex_input_spec.json"
-    barcodes = get_filtered_barcodes(lib_num)
-    features = get_filtered_features(lib_num)
-    matrix = get_filtered_matrix(lib_num)
-    binary = os.path.join(SOFTWARE_BIN, "tet_contam_estimate")
-    source_suffix = "" if assignment_source == "demux" else f"_{assignment_source}"
-    job_name = f"gex_{analysis[:18]}_{abbrev[:18]}{source_suffix}_l{lib_num}"
-    log_dir = os.path.join(get_log_dir(), "GEX_AMBIENT", analysis, abbrev,
-                           assignment_source)
-    dep_line = _ambient_dependency_line(dep_job_ids)
-    skip_regex = shlex.quote(args.gex_skip_genes_regex)
-    round_flag = "" if args.gex_round_counts else "--noround"
-    command = (
-        f'"{binary}" -o "{out_prefix}" --interindividual '
-        f'--barcodes "{eligible_barcodes_path}" --features "{features}" '
-        f'--matrix "{eligible_matrix_path}" '
-        f'--feature_type {shlex.quote(args.gex_feature_type)} '
-        f'--clusts "{eligible_cluster_path}" --cellranger {round_flag} '
-        f'--skip_genes_regex {skip_regex} -T "${{SLURM_CPUS_PER_TASK}}"')
-    contract = {
-        "schema_version": 1, "library": lib_num, "condition": abbrev,
-        "assignment_source": assignment_source, "analysis_name": analysis,
-        "source_prefix": source_prefix, "output_prefix": out_prefix,
-        "barcodes": barcodes, "features": features, "matrix": matrix,
-        "source_clusters": cluster_path,
-        "eligible_clusters": eligible_cluster_path,
-        "eligible_barcodes": eligible_barcodes_path,
-        "eligible_matrix": eligible_matrix_path,
-        "feature_type": args.gex_feature_type,
-        "cluster_source": args.gex_cluster_source,
-        "skip_genes_regex": args.gex_skip_genes_regex,
-        "round_counts": bool(args.gex_round_counts),
-        "scientific_scope": "gene-level ambient mass; not SNP opportunity or ASE",
-    }
-    os.makedirs(out_dir, exist_ok=True)
-    planned_contract = out_prefix + ".gex_run_contract.planned.json"
-    final_contract = out_prefix + ".gex_run_contract.json"
-    _ambient_write_json(planned_contract, contract)
-    _ambient_write_json(intersection_spec_path, {
-        "schema_version": 1,
-        "library": lib_num,
-        "condition": abbrev,
-        "assignment_source": assignment_source,
-        "source_clusters": cluster_path,
-        "mex_barcodes": barcodes,
-        "mex_matrix": matrix,
-        "contam_rate": source_prefix + ".contam_rate",
-        "output": eligible_cluster_path,
-        "subset_barcodes": eligible_barcodes_path,
-        "subset_matrix": eligible_matrix_path,
-        "qc_output": input_qc_path,
-        "minimum_cells": args.gex_min_cluster_cells,
-    })
-
-    force_block = ""
-    if force:
-        force_block = f'''echo "Removing only prior GEX_AMBIENT products for this analysis namespace"
-rm -f "{out_prefix}.gex_profile" \
-      "{final_contract}" \
-      "{out_prefix}_mtx/barcodes.tsv.gz" \
-      "{out_prefix}_mtx/features.tsv.gz" \
-      "{out_prefix}_mtx/matrix.mtx.gz"
-'''
-    script = f'''#!/bin/bash
-#SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task={args.gex_cpus}
-#SBATCH --mem={args.gex_memory_gb}G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-#SBATCH --chdir={AGGREGATE_ROOT}
-{dep_line}
-
-set -euo pipefail
-{module_block()}
-mkdir -p "{out_dir}" "{log_dir}" "{out_prefix}_mtx" "{eligible_mex_dir}"
-
-echo "================================================================"
-echo "GEX_AMBIENT: ambient gene-expression profile"
-echo "  Library: lib{lib_num}"
-echo "  Condition: {abbrev}"
-echo "  Assignment source: {assignment_source}"
-echo "  Analysis namespace: {analysis}"
-echo "  Source prefix: {source_prefix}"
-echo "  Source clusters: {cluster_path}"
-echo "  Eligible clusters: {eligible_cluster_path}"
-echo "  Skip-gene regex: {args.gex_skip_genes_regex or '<empty; include all genes>'}"
-echo "  Corrected counts: {'integer stochastic rounding' if args.gex_round_counts else 'fractional deterministic output'}"
-echo "================================================================"
-
-for path in "{binary}" "{source_prefix}.contam_rate" "{source_prefix}.contam_prof" \
-            "{source_prefix}.assignments" "{source_prefix}.samples" \
-            "{barcodes}" "{features}" "{matrix}" "{cluster_path}"; do
-    [[ -s "$path" ]] || {{ echo "ERROR: required GEX_AMBIENT input missing or empty: $path" >&2; exit 1; }}
-done
-
-link_input() {{
-    local source="$1" destination="$2"
-    if [[ -e "$destination" && ! -L "$destination" ]]; then
-        echo "ERROR: refusing to replace non-symlink input sidecar: $destination" >&2
-        exit 1
-    fi
-    ln -sfn "$source" "$destination"
-}}
-link_input "{source_prefix}.contam_rate" "{out_prefix}.contam_rate"
-link_input "{source_prefix}.contam_prof" "{out_prefix}.contam_prof"
-link_input "{source_prefix}.assignments" "{out_prefix}.assignments"
-link_input "{source_prefix}.samples" "{out_prefix}.samples"
-
-python3 {_ambient_shell(os.path.abspath(__file__))} \
-    --_gex-cluster-intersection-worker {_ambient_shell(intersection_spec_path)}
-test -s "{eligible_cluster_path}"
-test -s "{eligible_barcodes_path}"
-test -s "{eligible_matrix_path}"
-test -s "{input_qc_path}"
-
-if [[ -s "{out_prefix}.gex_profile" ]] && \
-   [[ -s "{out_prefix}_mtx/barcodes.tsv.gz" ]] && \
-   [[ -s "{out_prefix}_mtx/features.tsv.gz" ]] && \
-   [[ -s "{out_prefix}_mtx/matrix.mtx.gz" ]] && \
-   [[ -s "{final_contract}" ]] && [[ "{1 if force else 0}" == "0" ]]; then
-    echo "Complete GEX_AMBIENT outputs already exist; skipping"
-    exit 0
-fi
-if [[ "{1 if force else 0}" == "0" ]] && \
-   {{ [[ -e "{out_prefix}.gex_profile" ]] || [[ -e "{out_prefix}_mtx/matrix.mtx.gz" ]]; }}; then
-    echo "ERROR: partial GEX_AMBIENT output exists; use --force or a new --gex-analysis-name" >&2
-    exit 1
-fi
-{force_block}
-
-echo "Running: {command}"
-{command}
-
-for path in "{out_prefix}.gex_profile" "{out_prefix}_mtx/barcodes.tsv.gz" \
-            "{out_prefix}_mtx/features.tsv.gz" "{out_prefix}_mtx/matrix.mtx.gz"; do
-    [[ -s "$path" ]] || {{ echo "ERROR: expected GEX_AMBIENT output missing or empty: $path" >&2; exit 1; }}
-done
-install -m 0644 "{planned_contract}" "{final_contract}.tmp.${{SLURM_JOB_ID:-$$}}"
-mv -f "{final_contract}.tmp.${{SLURM_JOB_ID:-$$}}" "{final_contract}"
-echo "GEX_AMBIENT complete: {out_prefix}"
-'''
-    os.makedirs(log_dir, exist_ok=True)
-    script_path = os.path.join(
-        get_script_dir(), f"{job_name}_{hashlib.sha1(out_prefix.encode()).hexdigest()[:8]}.sbatch")
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path
+def generate_gex_ambient_script(lib_num, cond, assignment_source, args, dep_job_ids=None, force=False):
+    """Compatibility entry; implementation: orchestrator_jobs.generate_gex_ambient_script."""
+    return orchestrator_jobs.generate_gex_ambient_script(lib_num, cond, assignment_source, args, dep_job_ids, force)
 
 
 def generate_gex_ambient_summary_script(args, runs, dep_job_ids=None):
-    analysis = _gex_safe_name(args.gex_analysis_name)
-    summary_dir = get_gex_ambient_summary_dir(args)
-    os.makedirs(summary_dir, exist_ok=True)
-    spec_path = os.path.join(summary_dir, "gex_ambient_summary_spec.json")
-    _ambient_write_json(spec_path, {
-        "schema_version": 1, "analysis_name": analysis,
-        "summary_dir": summary_dir, "top_n": args.gex_top_n, "runs": runs,
-        "interpretation_note": (
-            "These tables describe inferred gene-level ambient mass. They do not "
-            "measure SNP detectability, allelic imbalance, intronic/exonic origin, "
-            "or prove that the corrected matrix is unbiased for DE/ASE."),
-    })
-    log_dir = os.path.join(get_log_dir(), "GEX_AMBIENT", analysis)
-    dep_line = _ambient_dependency_line(dep_job_ids)
-    script_path = os.path.join(get_script_dir(), f"gex_ambient_{analysis}_summary.sbatch")
-    script = f'''#!/bin/bash
-#SBATCH --job-name=gexsum_{analysis[:24]}
-#SBATCH --output={log_dir}/gex_ambient_summary_%j.out
-#SBATCH --error={log_dir}/gex_ambient_summary_%j.err
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=8G
-#SBATCH --partition={SLURM_PARTITION}
-#SBATCH --nodes=1
-{dep_line}
-
-set -euo pipefail
-module purge
-module load miniforge/3
-mkdir -p "{log_dir}" "{summary_dir}"
-python3 {_ambient_shell(os.path.abspath(__file__))} --_gex-ambient-summary-worker {_ambient_shell(spec_path)}
-test -s {_ambient_shell(os.path.join(summary_dir, 'gex_ambient_profile_metrics.tsv'))}
-test -s {_ambient_shell(os.path.join(summary_dir, 'gex_ambient_top_genes.tsv'))}
-echo "GEX_AMBIENT summary complete: {summary_dir}"
-'''
-    _ambient_write_text(script_path, script, executable=True)
-    return script_path, spec_path
+    """Compatibility entry; implementation: orchestrator_jobs.generate_gex_ambient_summary_script."""
+    return orchestrator_jobs.generate_gex_ambient_summary_script(args, runs, dep_job_ids)
 
 
 # =============================================================================
@@ -14287,20 +6419,20 @@ def ambient_add_internal_worker_argument(parser):
     parser.add_argument(
         "--_ambient-plots-worker",
         metavar="SPEC_JSON",
-        default=None,
+        default=_run_default('_ambient_plots_worker'),
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--_cleanup-results-worker",
         metavar="SPEC_JSON",
-        default=None,
+        default=_run_default('_cleanup_results_worker'),
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--_publish-figure-shortcut",
         nargs="+",
         metavar="ARG",
-        default=None,
+        default=_run_default('_publish_figure_shortcut'),
         help=argparse.SUPPRESS,
     )
 
@@ -14378,8 +6510,8 @@ def ambient_condition_prefix_candidates(
     library,
     condition,
     assignment_source="demux",
-    library_prefix="Tet_2025_Multiome-RNA_",
-    demux_subdir="demux_nomito",
+    library_prefix=LIB_PREFIX,
+    demux_subdir=DEMUX_SUBDIR,
     contamination_subdir=AMBIENT_CONTAMINATION_SUBDIR,
     identity_ambient_candidate_set=None,
 ):
@@ -14409,496 +6541,9 @@ def ambient_condition_prefix_candidates(
     ]
 
 
-def ambient_generate_plot_job_bundle(
-    *,
-    orchestrator_path,
-    mapping_root,
-    aggregate_root,
-    plot_root=None,
-    libraries,
-    r_libraries=None,
-    conditions=None,
-    assignment_sources=("demux",),
-    script_dir,
-    log_dir,
-    upstream_job_ids=None,
-    partition="compute",
-    library_prefix="Tet_2025_Multiome-RNA_",
-    demux_subdir="demux_nomito",
-    contamination_subdir=AMBIENT_CONTAMINATION_SUBDIR,
-    deployed_contam_r=AMBIENT_DEPLOYED_CONTAM_R,
-    r_array_parallelism=None,
-    plot_formats=("pdf", "png"),
-    reference_condition=None,
-    identity_ambient_candidate_set=None,
-):
-    """Generate the R array, aggregate worker spec, and aggregate sbatch.
-
-    Missing optional inputs are recorded as SKIP in per-task status files.
-    Contract mismatches and contam.R execution/output-validation failures are
-    recorded as FAIL and exit nonzero, so Slurm dependencies cannot silently
-    accept a broken R array task. The aggregate output's
-    ``data/contam_r_status.tsv`` retains the per-task audit trail.
-
-    Returns a dictionary with ``r_manifest``, ``worker_spec``, ``r_sbatch``,
-    and ``aggregate_sbatch``.  It does not submit anything.
-    """
-    libraries = _ambient_unique(int(x) for x in libraries)
-    r_libraries = _ambient_unique(
-        int(x) for x in (libraries if r_libraries is None else r_libraries))
-    conditions = _ambient_unique(
-        str(x) for x in (conditions or [AMBIENT_PLOT_DEFAULT_CONDITION])
-    )
-    assignment_sources = _ambient_unique(str(x) for x in assignment_sources)
-    if not libraries:
-        raise ValueError("AMBIENT_PLOTS needs at least one library")
-    if not r_libraries:
-        raise ValueError("AMBIENT_PLOTS needs at least one R-task library")
-    unknown_r_libraries = sorted(set(r_libraries) - set(libraries))
-    if unknown_r_libraries:
-        raise ValueError(
-            "AMBIENT_PLOTS R-task libraries must be a subset of aggregate "
-            f"libraries, got {unknown_r_libraries}")
-    if not conditions:
-        raise ValueError("AMBIENT_PLOTS needs at least one condition")
-    valid_assignment_sources = set(CONTAM_ASSIGNMENT_SOURCES) | set(
-        IDENTITY_AMBIENT_ARMS)
-    if not assignment_sources or any(
-            source not in valid_assignment_sources
-            for source in assignment_sources):
-        raise ValueError(
-            "AMBIENT_PLOTS assignment sources must be demux, reconciled, or "
-            "one of the reconciliation four-arm keys")
-    four_arm_mode = all(
-        source in IDENTITY_AMBIENT_ARMS for source in assignment_sources)
-    identity_ambient_candidate_set = _identity_ambient_candidate_set(
-        identity_ambient_candidate_set)
-    if any(source in IDENTITY_AMBIENT_ARMS for source in assignment_sources) and not four_arm_mode:
-        raise ValueError(
-            "AMBIENT_PLOTS cannot mix legacy demux/reconciled series with "
-            "reconciliation four-arm series in one report")
-    if any(x < 1 for x in libraries):
-        raise ValueError(f"invalid library list: {libraries}")
-    if len(libraries) > 40:
-        raise ValueError(
-            f"AMBIENT_PLOTS supports at most 40 libraries, got {len(libraries)}"
-        )
-    if len(conditions) > 8:
-        raise ValueError(
-            f"AMBIENT_PLOTS supports at most 8 conditions, got {len(conditions)}"
-        )
-    if reference_condition is not None and reference_condition not in conditions:
-        raise ValueError("ambient reference condition must be selected")
-    if any("\t" in value or "\n" in value or "\r" in value for value in conditions):
-        raise ValueError("condition names cannot contain tabs or newlines")
-    series = []
-    for condition in conditions:
-        for assignment_source in assignment_sources:
-            key = (condition if assignment_source == "demux" and
-                   len(assignment_sources) == 1
-                   else f"{condition}__{assignment_source}")
-            arm_spec = IDENTITY_AMBIENT_ARMS.get(assignment_source, {})
-            label = (
-                arm_spec.get("short_label")
-                if arm_spec else
-                condition if len(assignment_sources) == 1 else
-                f"{condition} [{assignment_source}]"
-            )
-            item = {
-                "key": key,
-                "label": label,
-                "condition": condition,
-                "assignment_source": assignment_source,
-                "arm_key": assignment_source if arm_spec else "",
-                "arm": arm_spec.get("arm", ""),
-                "assignment_basis": arm_spec.get(
-                    "assignment_basis", assignment_source),
-                "roster_basis": arm_spec.get("roster_basis", "legacy"),
-                "candidate_set": (
-                    identity_ambient_candidate_set if arm_spec else "legacy"),
-            }
-            series.append(item)
-    condition_slugs = [
-        _ambient_condition_slug(item["key"]) for item in series]
-    if len(condition_slugs) != len(set(condition_slugs)):
-        raise ValueError("ambient plot series collapse to duplicate output slugs")
-    reference_series = None
-    if reference_condition is not None:
-        candidates = [
-            item["key"] for item in series
-            if item["condition"] == reference_condition and
-            item["assignment_source"] == "demux"
-        ] or [
-            item["key"] for item in series
-            if item["condition"] == reference_condition
-        ]
-        reference_series = candidates[0]
-
-    requested_formats = _ambient_unique(str(x).lower() for x in plot_formats)
-    unsupported_formats = set(requested_formats) - {"pdf", "png"}
-    if unsupported_formats:
-        raise ValueError(
-            "AMBIENT_PLOTS plot formats must be pdf and/or png, got "
-            f"{sorted(unsupported_formats)}"
-        )
-    if not requested_formats:
-        requested_formats = ["pdf"]
-    validation_format = "pdf" if "pdf" in requested_formats else requested_formats[0]
-
-    orchestrator_path = os.path.abspath(orchestrator_path)
-    mapping_root = os.path.abspath(mapping_root)
-    aggregate_root = os.path.abspath(aggregate_root)
-    script_dir = os.path.abspath(script_dir)
-    log_dir = os.path.abspath(log_dir)
-    plot_root = os.path.abspath(
-        plot_root or os.path.join(FIGURE_ROOT, "ambient_RNA"))
-    data_dir = os.path.join(plot_root, "data")
-    status_dir = os.path.join(plot_root, "contam_r", "status")
-    os.makedirs(script_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(data_dir, exist_ok=True)
-    os.makedirs(status_dir, exist_ok=True)
-    run_name = _ambient_condition_slug(os.path.basename(plot_root))
-    run_token = (
-        run_name[:36] + "_" + hashlib.sha1(plot_root.encode("utf-8")).hexdigest()[:8]
-    )
-
-    identity_arm_applicability = {}
-    if four_arm_mode:
-        for library in libraries:
-            context_path = os.path.join(
-                mapping_root, f"{library_prefix}{library}", demux_subdir,
-                IDENTITY_AMBIENT_DIRNAME, identity_ambient_candidate_set,
-                "plan", f"lib{library}.comparison_context.json",
-            )
-            try:
-                with open(context_path, "r", encoding="utf-8") as handle:
-                    context = json.load(handle)
-            except (OSError, json.JSONDecodeError) as exc:
-                raise ValueError(
-                    f"AMBIENT_PLOTS cannot load current four-arm context "
-                    f"for lib{library}: {context_path}: {exc}") from exc
-            plan_fingerprint = str(
-                context.get("plan_fingerprint", "")).strip()
-            if (str(context.get("candidate_set", "")) !=
-                    identity_ambient_candidate_set or not plan_fingerprint):
-                raise ValueError(
-                    f"AMBIENT_PLOTS current context candidate set/fingerprint "
-                    f"is invalid for lib{library}: {context_path}")
-            identity_arm_applicability[str(library)] = {
-                "candidate_set": identity_ambient_candidate_set,
-                "context_path": context_path,
-                "plan_fingerprint": plan_fingerprint,
-                "replacement_arm_eligible": bool(
-                    context.get("replacement_arm_eligible", False)),
-                "replacement_arm_skip_reason": str(
-                    context.get("replacement_arm_skip_reason", "")),
-            }
-
-    manifest_path = os.path.join(data_dir, "contam_r_tasks.tsv")
-    manifest_lines = [
-        "library\tseries_key\tcondition\tassignment_source\tarm\tarm_key"
-        "\tassignment_basis\troster_basis\tcandidate_set\tplan_fingerprint"
-        "\tcondition_slug\tprimary_prefix"
-        "\tcompat_prefix\tdemux_prefix\toutput_prefix"
-    ]
-    for library in r_libraries:
-        for item in series:
-            condition = item["condition"]
-            assignment_source = item["assignment_source"]
-            if (assignment_source == "reconciled_replacement" and
-                    not identity_arm_applicability[str(library)][
-                        "replacement_arm_eligible"]):
-                # A stale D output from a previous plan must never be plotted.
-                continue
-            slug = _ambient_condition_slug(item["key"])
-            prefixes = ambient_condition_prefix_candidates(
-                mapping_root,
-                library,
-                condition,
-                assignment_source=assignment_source,
-                library_prefix=library_prefix,
-                demux_subdir=demux_subdir,
-                contamination_subdir=contamination_subdir,
-                identity_ambient_candidate_set=(
-                    identity_ambient_candidate_set),
-            )
-            output_prefix = os.path.join(
-                plot_root, "contam_r", slug, f"lib{library}"
-            )
-            demux_prefix = os.path.join(
-                mapping_root, f"{library_prefix}{library}", demux_subdir,
-                f"lib{library}_demuxed")
-            # Do not write empty tab fields: Bash treats tab as IFS whitespace
-            # and would collapse adjacent empty columns in the array worker.
-            values = [
-                library, item["key"], condition, assignment_source,
-                item.get("arm") or "NA", item.get("arm_key") or "NA",
-                item.get("assignment_basis") or "NA",
-                item.get("roster_basis") or "NA",
-                (identity_ambient_candidate_set
-                 if item.get("arm_key") else "NA"),
-                (identity_arm_applicability[str(library)]["plan_fingerprint"]
-                 if item.get("arm_key") else "NA"),
-                slug, prefixes[0],
-                prefixes[1], demux_prefix, output_prefix,
-            ]
-            manifest_lines.append("\t".join(str(x) for x in values))
-    _ambient_write_text(manifest_path, "\n".join(manifest_lines) + "\n")
-
-    worker_spec_path = os.path.join(data_dir, "ambient_plot_worker_spec.json")
-    _ambient_write_json(
-        worker_spec_path,
-        {
-            "schema_version": 3,
-            "mapping_root": mapping_root,
-            "aggregate_root": aggregate_root,
-            "plot_root": plot_root,
-            "libraries": libraries,
-            "conditions": conditions,
-            "assignment_sources": assignment_sources,
-            "series": series,
-            "library_prefix": library_prefix,
-            "demux_subdir": demux_subdir,
-            "contamination_subdir": contamination_subdir,
-            "plot_formats": requested_formats,
-            "reference_condition": reference_series,
-            "comparison_mode": (
-                IDENTITY_AMBIENT_SELECTOR if four_arm_mode else "legacy"),
-            "identity_ambient_candidate_set": (
-                identity_ambient_candidate_set),
-            "identity_arm_applicability": identity_arm_applicability,
-        },
-    )
-
-    r_script_path = os.path.join(
-        script_dir, f"ambient_plots_{run_token}_contam_r.sbatch")
-    n_tasks = len(manifest_lines) - 1
-    if n_tasks < 1:
-        raise ValueError("AMBIENT_PLOTS generated no applicable contam.R tasks")
-    array_limit = ""
-    if r_array_parallelism is not None:
-        r_array_parallelism = max(1, min(int(r_array_parallelism), n_tasks))
-        array_limit = f"%{r_array_parallelism}"
-    r_dep_line = _ambient_dependency_line(upstream_job_ids)
-    r_script = f'''#!/bin/bash
-#SBATCH --job-name=ambR_{run_token}
-#SBATCH --output={log_dir}/ambient_contam_r_%A_%a.out
-#SBATCH --error={log_dir}/ambient_contam_r_%A_%a.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=8G
-#SBATCH --partition={partition}
-#SBATCH --nodes=1
-#SBATCH --array=1-{n_tasks}{array_limit}
-{r_dep_line}
-
-set -euo pipefail
-module purge
-module load {AMBIENT_R_MODULE}
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}} array task ${{SLURM_ARRAY_TASK_ID:-not-set}}"
-free -h || true
-
-MANIFEST={_ambient_shell(manifest_path)}
-CONTAM_R={_ambient_shell(os.path.abspath(deployed_contam_r))}
-PLOT_ROOT={_ambient_shell(plot_root)}
-STATUS_DIR={_ambient_shell(status_dir)}
-FOUR_ARM_MODE={1 if four_arm_mode else 0}
-
-row=$(awk -F '\t' -v n="$SLURM_ARRAY_TASK_ID" 'NR == n + 1 {{print; exit}}' "$MANIFEST")
-if [ -z "$row" ]; then
-    echo "No manifest row for array task $SLURM_ARRAY_TASK_ID" >&2
-    exit 1
-fi
-IFS=$'\t' read -r library series_key condition assignment_source_key arm arm_key assignment_basis roster_basis candidate_set plan_fingerprint condition_slug primary_prefix compat_prefix demux_prefix output_prefix <<< "$row"
-mkdir -p "$STATUS_DIR" "$(dirname "$output_prefix")" "$PLOT_ROOT/.staging"
-status_file="$STATUS_DIR/${{condition_slug}}.lib${{library}}.tsv"
-
-write_status() {{
-    local state="$1"
-    local reason="$2"
-    local source="${{3:-}}"
-    local tmp="${{status_file}}.tmp.${{SLURM_ARRAY_JOB_ID}}.${{SLURM_ARRAY_TASK_ID}}"
-    printf 'library\tcondition\tassignment_source\tseries_key\tstatus\treason\tsource_prefix\n%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$library" "$condition" "$assignment_source_key" "$series_key" "$state" "$reason" "$source" > "$tmp"
-    mv -f "$tmp" "$status_file"
-}}
-
-skip_task() {{
-    echo "SKIP $condition lib$library: $1"
-    write_status "SKIP" "$1" "${{2:-}}"
-    exit 0
-}}
-
-fail_task() {{
-    echo "FAIL $condition lib$library: $1" >&2
-    write_status "FAIL" "$1" "${{2:-}}"
-    exit 1
-}}
-
-source_prefix="$primary_prefix"
-if [ ! -s "${{source_prefix}}.contam_rate" ] && [ -s "${{compat_prefix}}.contam_rate" ]; then
-    source_prefix="$compat_prefix"
-fi
-[ -s "$CONTAM_R" ] || fail_task "missing_deployed_contam_R" "$source_prefix"
-[ -s "${{source_prefix}}.contam_rate" ] || skip_task "missing_contam_rate" "$source_prefix"
-[ -s "${{source_prefix}}.contam_prof" ] || skip_task "missing_individual_contam_prof" "$source_prefix"
-
-assignment_suffix=""
-assignment_source=""
-if [ "$FOUR_ARM_MODE" -eq 1 ]; then
-    # Four-arm estimators are run with --freeze_assignments.  contam.R must
-    # therefore consume the exact estimator input, never an incidental legacy
-    # fallback.  The Python worker separately verifies that the frozen final
-    # assignment sidecar is byte-for-byte equivalent in identity calls.
-    [ -s "${{source_prefix}}.assignments" ] || skip_task "missing_exact_arm_assignments" "$source_prefix"
-    [ -s "${{source_prefix}}.decontam.assignments" ] || skip_task "missing_frozen_arm_assignments" "$source_prefix"
-    [ -s "${{source_prefix}}.identity_ambient_arm.tsv" ] || skip_task "missing_identity_ambient_arm_contract" "$source_prefix"
-    [ -s "${{source_prefix}}.cell_source_profile.tsv" ] || skip_task "missing_cell_source_profile" "$source_prefix"
-    awk -F '\t' -v ec="$condition" -v ea="$arm" -v ek="$arm_key" \
-        -v eb="$assignment_basis" -v er="$roster_basis" \
-        -v ecs="$candidate_set" -v epf="$plan_fingerprint" '
-        {{sub(/\r$/, "", $NF)}}
-        NR == 1 {{
-            for (i=1; i<=NF; i++) col[$i]=i
-            header_ok=(col["condition"] && col["arm"] &&
-                col["arm_key"] && col["assignment_basis"] &&
-                col["roster_basis"] && col["candidate_set"] &&
-                col["plan_fingerprint"] &&
-                col["assignment_update_mode"] &&
-                col["assignment_score_basis"])
-            next
-        }}
-        {{
-            rows++
-            if ($(col["condition"]) != ec || $(col["arm"]) != ea ||
-                $(col["arm_key"]) != ek ||
-                $(col["assignment_basis"]) != eb ||
-                $(col["roster_basis"]) != er ||
-                $(col["candidate_set"]) != ecs ||
-                $(col["plan_fingerprint"]) != epf ||
-                $(col["assignment_update_mode"]) != "iterative_frozen" ||
-                $(col["assignment_score_basis"]) != "original_demux_all_arms") bad=1
-        }}
-        END {{exit !(header_ok && rows == 1 && !bad)}}
-    ' "${{source_prefix}}.identity_ambient_arm.tsv" || \
-        fail_task "identity_ambient_arm_contract_mismatch" "$source_prefix"
-    assignment_suffix=".assignments"
-    assignment_source="${{source_prefix}}.assignments"
-elif [ -s "${{source_prefix}}.decontam.assignments" ]; then
-    assignment_suffix=".decontam.assignments"
-    assignment_source="${{source_prefix}}.decontam.assignments"
-elif [ -s "${{source_prefix}}.assignments" ]; then
-    assignment_suffix=".assignments"
-    assignment_source="${{source_prefix}}.assignments"
-elif [ -s "${{demux_prefix}}.assignments" ]; then
-    assignment_suffix=".assignments"
-    assignment_source="${{demux_prefix}}.assignments"
-else
-    skip_task "missing_assignment_sidecar" "$source_prefix"
-fi
-
-awk 'NF {{seen=1; if (NF != 3) bad=1}} END {{exit !(seen && !bad)}}' \
-    "${{source_prefix}}.contam_rate" || skip_task "contam_rate_not_three_columns" "$source_prefix"
-awk 'NF {{seen=1; if (NF != 4) bad=1}} END {{exit !(seen && !bad)}}' \
-    "$assignment_source" || skip_task "assignments_not_four_columns" "$source_prefix"
-awk 'NF {{seen=1; if (NF < 2) bad=1}} END {{exit !(seen && !bad)}}' \
-    "${{source_prefix}}.contam_prof" || skip_task "contam_prof_not_two_columns" "$source_prefix"
-
-# Native species-only profiles are handled by the Python species plots.  The
-# R script's ambient-vs-cell panel assumes individual profile keys.
-if ! awk -F '\t' '$1 != "H" && $1 != "C" && $1 != "B" && $1 != "O" && $1 != "Hy" && $1 != "other_species" {{found=1}} END {{exit !found}}' \
-    "${{source_prefix}}.contam_prof"; then
-    skip_task "species_only_profile_not_valid_for_contam_R" "$source_prefix"
-fi
-
-if ! Rscript -e 'for (p in c("ggplot2", "ggsci", "cowplot")) if (!requireNamespace(p, quietly=TRUE)) stop(p); if (!capabilities("cairo")) stop("R lacks cairo capability")'; then
-    fail_task "missing_R_plot_dependency" "$source_prefix"
-fi
-
-stage_dir="$PLOT_ROOT/.staging/${{condition_slug}}.lib${{library}}.${{SLURM_ARRAY_JOB_ID}}.${{SLURM_ARRAY_TASK_ID}}"
-rm -rf "$stage_dir"
-mkdir -p "$stage_dir"
-trap 'rm -rf "$stage_dir"' EXIT
-stage_prefix="$stage_dir/lib${{library}}"
-ln -s "${{source_prefix}}.contam_rate" "${{stage_prefix}}.contam_rate"
-ln -s "${{source_prefix}}.contam_prof" "${{stage_prefix}}.contam_prof"
-ln -s "$assignment_source" "${{stage_prefix}}${{assignment_suffix}}"
-
-if ! Rscript "$CONTAM_R" "$stage_prefix"; then
-    fail_task "contam_R_nonzero_exit" "$source_prefix"
-fi
-for suffix in .contam.pdf .contam.png .contam.stats; do
-    [ -s "${{stage_prefix}}${{suffix}}" ] || fail_task "missing_or_empty_output_${{suffix#.}}" "$source_prefix"
-done
-
-for suffix in .contam.pdf .contam.png .contam.stats; do
-    publish_tmp="${{output_prefix}}${{suffix}}.tmp.${{SLURM_ARRAY_JOB_ID}}.${{SLURM_ARRAY_TASK_ID}}"
-    install -m 0644 "${{stage_prefix}}${{suffix}}" "$publish_tmp"
-    mv -f "$publish_tmp" "${{output_prefix}}${{suffix}}"
-done
-write_status "PASS" "validated" "$source_prefix"
-echo "PASS $condition lib$library"
-'''
-    _ambient_write_text(r_script_path, r_script, executable=True)
-
-    aggregate_script_path = os.path.join(
-        script_dir, f"ambient_plots_{run_token}_aggregate.sbatch")
-    python_module_lines = "\n".join(
-        f"module load {module}" for module in AMBIENT_PYTHON_MODULES
-    )
-    aggregate_script = f'''#!/bin/bash
-#SBATCH --job-name=ambP_{run_token}
-#SBATCH --output={log_dir}/ambient_plots_%j.out
-#SBATCH --error={log_dir}/ambient_plots_%j.err
-#SBATCH --chdir={AGGREGATE_ROOT}
-#SBATCH --time={SLURM_TIME}
-#SBATCH --cpus-per-task=2
-#SBATCH --mem=8G
-#SBATCH --partition={partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-module purge
-{python_module_lines}
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
-free -h || true
-export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID}}"
-mkdir -p "$MPLCONFIGDIR"
-
-python3 {_ambient_shell(orchestrator_path)} --_ambient-plots-worker {_ambient_shell(worker_spec_path)}
-test -s {_ambient_shell(os.path.join(data_dir, 'ambient_rate_metrics.tsv'))}
-test -s {_ambient_shell(os.path.join(plot_root, 'kde', f'kde_all_libraries.{validation_format}'))}
-{chr(10).join('test -s ' + _ambient_shell(path) for path in ([
-    os.path.join(data_dir, 'reconciliation_arm_contracts.tsv'),
-    os.path.join(data_dir, 'reconciliation_rate_metrics.tsv'),
-    os.path.join(data_dir, 'reconciliation_receiver_identity_metrics.tsv'),
-    os.path.join(data_dir, 'reconciliation_normalized_profiles.tsv'),
-    os.path.join(data_dir, 'reconciliation_exact_donor_burden.tsv'),
-    os.path.join(data_dir, 'reconciliation_planned_contrasts.tsv'),
-    os.path.join(data_dir, 'reconciliation_assignment_switch_summary.tsv'),
-    os.path.join(data_dir, 'reconciliation_diagnostics.tsv'),
-    os.path.join(plot_root, 'kde', f'reconciliation_arms_stratified.{validation_format}'),
-] if four_arm_mode else []))}
-test -s {_ambient_shell(os.path.join(data_dir, 'plot_manifest.tsv'))}
-python3 {_ambient_shell(orchestrator_path)} --_publish-figure-shortcut \
-  ambient_plots {_ambient_shell(plot_root)} \
-  {_ambient_shell(os.path.abspath(aggregate_root))}
-echo "AMBIENT_PLOTS aggregate outputs validated: {plot_root}"
-'''
-    _ambient_write_text(aggregate_script_path, aggregate_script, executable=True)
-
-    return {
-        "r_manifest": manifest_path,
-        "worker_spec": worker_spec_path,
-        "r_sbatch": r_script_path,
-        "aggregate_sbatch": aggregate_script_path,
-        "plot_root": plot_root,
-        "n_r_tasks": n_tasks,
-    }
+def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggregate_root, plot_root=None, libraries, r_libraries=None, conditions=None, assignment_sources=('demux',), script_dir, log_dir, upstream_job_ids=None, partition='compute', library_prefix=LIB_PREFIX, demux_subdir=DEMUX_SUBDIR, contamination_subdir=AMBIENT_CONTAMINATION_SUBDIR, deployed_contam_r=AMBIENT_DEPLOYED_CONTAM_R, r_array_parallelism=None, plot_formats=('pdf', 'png'), reference_condition=None, identity_ambient_candidate_set=None):
+    """Compatibility entry; implementation: orchestrator_jobs.ambient_generate_plot_job_bundle."""
+    return orchestrator_jobs.ambient_generate_plot_job_bundle(orchestrator_path=orchestrator_path, mapping_root=mapping_root, aggregate_root=aggregate_root, plot_root=plot_root, libraries=libraries, r_libraries=r_libraries, conditions=conditions, assignment_sources=assignment_sources, script_dir=script_dir, log_dir=log_dir, upstream_job_ids=upstream_job_ids, partition=partition, library_prefix=library_prefix, demux_subdir=demux_subdir, contamination_subdir=contamination_subdir, deployed_contam_r=deployed_contam_r, r_array_parallelism=r_array_parallelism, plot_formats=plot_formats, reference_condition=reference_condition, identity_ambient_candidate_set=identity_ambient_candidate_set)
 
 
 def _ambient_submit_sbatch(script_path, dependency_job_ids=None):
@@ -14940,2950 +6585,73 @@ def ambient_submit_plot_job_bundle(bundle, upstream_job_ids=None, submit=False):
 
 
 def _ambient_atomic_tsv(path, fieldnames, rows):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    with tmp.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames, delimiter="\t", extrasaction="ignore")
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
-    os.replace(tmp, path)
+    """Compatibility entry; implementation: ambient_figures._ambient_atomic_tsv."""
+    return ambient_figures._ambient_atomic_tsv(path, fieldnames, rows)
 
 
 def _ambient_load_profile_details(path):
-    """Return raw and normalized ambient-profile values without hiding scale.
-
-    The plotting code historically normalized column two of ``.contam_prof``
-    to one.  That remains the display convention, but the four-arm diagnostic
-    report also retains the pre-normalization sum and optional concentration
-    column so an apparent donor-fraction change cannot be mistaken for an
-    increase in absolute ambient burden.
-    """
-    profile = {}
-    concentrations = {}
-    path = Path(path)
-    if not path.is_file() or path.stat().st_size == 0:
-        return {
-            "raw": {}, "normalized": {}, "concentration": {},
-            "raw_total": 0.0,
-        }
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 2:
-                continue
-            try:
-                value = float(parts[1])
-            except ValueError:
-                continue
-            if math.isfinite(value) and value >= 0:
-                profile[parts[0]] = value
-                if len(parts) >= 3:
-                    try:
-                        concentration = float(parts[2])
-                    except ValueError:
-                        concentration = math.nan
-                    if math.isfinite(concentration):
-                        concentrations[parts[0]] = concentration
-    total = sum(profile.values())
-    normalized = (
-        {key: value / total for key, value in profile.items()}
-        if total > 0 else {}
-    )
-    return {
-        "raw": profile,
-        "normalized": normalized,
-        "concentration": concentrations,
-        "raw_total": total,
-    }
+    """Compatibility entry; implementation: ambient_figures._ambient_load_profile_details."""
+    return ambient_figures._ambient_load_profile_details(path)
 
 
 def _ambient_load_two_column_profile(path):
-    """Load the normalized second column used by legacy profile figures."""
-    return _ambient_load_profile_details(path)["normalized"]
+    """Compatibility entry; implementation: ambient_figures._ambient_load_two_column_profile."""
+    return ambient_figures._ambient_load_two_column_profile(path)
 
 
 def _ambient_species_code(identity):
-    identity = str(identity)
-    if identity.startswith("Chinobo"):
-        return "Hy"
-    if identity.startswith("Congo"):
-        return "B"
-    if identity.startswith("JOS"):
-        return "O"
-    if identity.startswith("C") and identity[1:].isdigit():
-        return "C"
-    if identity.startswith("H") or identity.startswith("KOLF"):
-        return "H"
-    if identity in {"H", "C", "B", "O", "Hy"}:
-        return identity
-    return None
+    """Compatibility entry; implementation: ambient_figures._ambient_species_code."""
+    return ambient_figures._ambient_species_code(identity)
 
 
 def _ambient_profile_to_species(profile):
-    out = {}
-    for identity, value in (profile or {}).items():
-        species = _ambient_species_code(identity)
-        if species == "Hy":
-            out["C"] = out.get("C", 0.0) + 0.5 * value
-            out["B"] = out.get("B", 0.0) + 0.5 * value
-        elif species:
-            out[species] = out.get(species, 0.0) + value
-    total = sum(out.values())
-    return {key: value / total for key, value in out.items()} if total > 0 else {}
+    """Compatibility entry; implementation: ambient_figures._ambient_profile_to_species."""
+    return ambient_figures._ambient_profile_to_species(profile)
 
 
 def _ambient_load_assignments(prefix, demux_fallback=None):
-    candidates = [
-        f"{prefix}.decontam.assignments",
-        f"{prefix}.assignments",
-    ]
-    if demux_fallback:
-        candidates.append(str(demux_fallback))
-    for candidate in candidates:
-        path = Path(candidate)
-        if not path.is_file() or path.stat().st_size == 0:
-            continue
-        assignments = {}
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                parts = line.rstrip("\n").split("\t")
-                if len(parts) >= 2:
-                    assignments[parts[0]] = parts[1]
-        if assignments:
-            return assignments, str(path)
-    return {}, ""
+    """Compatibility entry; implementation: ambient_figures._ambient_load_assignments."""
+    return ambient_figures._ambient_load_assignments(prefix, demux_fallback)
 
 
 def _ambient_load_assignment_file(path):
-    """Load one exact assignment file without decontamination fallbacks."""
-    path = Path(path)
-    assignments = {}
-    if not path.is_file() or path.stat().st_size == 0:
-        return assignments
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) >= 2:
-                assignments[parts[0]] = parts[1]
-    return assignments
+    """Compatibility entry; implementation: ambient_figures._ambient_load_assignment_file."""
+    return ambient_figures._ambient_load_assignment_file(path)
 
 
 def _ambient_load_assignment_scores(path):
-    """Load barcode -> finite column-4 LLR from one exact assignment file."""
-    path = Path(path)
-    scores = {}
-    malformed = 0
-    if not path.is_file() or path.stat().st_size == 0:
-        return scores, 0
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 4 or not parts[0]:
-                malformed += 1
-                continue
-            try:
-                score = float(parts[3])
-            except ValueError:
-                malformed += 1
-                continue
-            if not math.isfinite(score):
-                malformed += 1
-                continue
-            scores[parts[0]] = score
-    return scores, malformed
+    """Compatibility entry; implementation: ambient_figures._ambient_load_assignment_scores."""
+    return ambient_figures._ambient_load_assignment_scores(path)
 
 
 def _ambient_assignment_profile(assignments, equal_identities=False):
-    weights = {}
-    identities = (
-        sorted(set(assignments.values())) if equal_identities
-        else list(assignments.values())
-    )
-    for identity in identities:
-        parts = [part for part in str(identity).split("+") if part]
-        if not parts:
-            continue
-        weight = 1.0 / len(parts)
-        for part in parts:
-            weights[part] = weights.get(part, 0.0) + weight
-    total = sum(weights.values())
-    return {key: value / total for key, value in weights.items()} if total > 0 else {}
+    """Compatibility entry; implementation: ambient_figures._ambient_assignment_profile."""
+    return ambient_figures._ambient_assignment_profile(assignments, equal_identities)
 
 
 def _ambient_profile_l1(left, right):
-    if not left or not right:
-        return math.nan
-    keys = set(left) | set(right)
-    return sum(abs(left.get(key, 0.0) - right.get(key, 0.0)) for key in keys)
+    """Compatibility entry; implementation: ambient_figures._ambient_profile_l1."""
+    return ambient_figures._ambient_profile_l1(left, right)
 
 
 def _ambient_expand_species_profile(species_profile, model_b):
-    by_species = {}
-    for identity, value in (model_b or {}).items():
-        species = _ambient_species_code(identity)
-        if species == "Hy":
-            for target in ("C", "B"):
-                by_species.setdefault(target, {})[identity] = (
-                    by_species.setdefault(target, {}).get(identity, 0.0)
-                    + 0.5 * value
-                )
-        elif species:
-            by_species.setdefault(species, {})[identity] = (
-                by_species.setdefault(species, {}).get(identity, 0.0) + value
-            )
-    for species, values in by_species.items():
-        total = sum(values.values())
-        if total > 0:
-            by_species[species] = {key: value / total for key, value in values.items()}
-    expanded = {}
-    for species, fraction in (species_profile or {}).items():
-        if species == "Hy":
-            targets = (("C", 0.5), ("B", 0.5))
-        else:
-            targets = ((species, 1.0),)
-        for target, split in targets:
-            for identity, within_weight in by_species.get(target, {}).items():
-                expanded[identity] = expanded.get(identity, 0.0) + fraction * split * within_weight
-    total = sum(expanded.values())
-    return {key: value / total for key, value in expanded.items()} if total > 0 else {}
+    """Compatibility entry; implementation: ambient_figures._ambient_expand_species_profile."""
+    return ambient_figures._ambient_expand_species_profile(species_profile, model_b)
 
 
-def _ambient_resolve_prefix(spec, library, condition,
-                            assignment_source="demux"):
-    candidates = ambient_condition_prefix_candidates(
-        spec["mapping_root"],
-        library,
-        condition,
-        assignment_source=assignment_source,
-        library_prefix=spec.get("library_prefix", "Tet_2025_Multiome-RNA_"),
-        demux_subdir=spec.get("demux_subdir", "demux_nomito"),
-        contamination_subdir=spec.get(
-            "contamination_subdir", AMBIENT_CONTAMINATION_SUBDIR
-        ),
-        identity_ambient_candidate_set=spec.get(
-            "identity_ambient_candidate_set",
-            IDENTITY_AMBIENT_CANDIDATE_SET),
-    )
-    for prefix in candidates:
-        rate_path = Path(f"{prefix}.contam_rate")
-        if rate_path.is_file() and rate_path.stat().st_size > 0:
-            return prefix
-    return candidates[0]
+def _ambient_resolve_prefix(spec, library, condition, assignment_source='demux'):
+    """Compatibility entry; implementation: ambient_figures._ambient_resolve_prefix."""
+    return ambient_figures._ambient_resolve_prefix(spec, library, condition, assignment_source)
 
 
 def _ambient_read_gate_summary(prefix):
-    audit_candidates = [
-        Path(f"{prefix}.geometry_gate_audit.tsv"),
-        Path(f"{prefix}.contam_diagnostics.tsv"),
-    ]
-    for path in audit_candidates:
-        if not path.is_file() or path.stat().st_size == 0:
-            continue
-        with path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
-            fields = set(reader.fieldnames or [])
-            if "geometry_gate_triggered" not in fields:
-                continue
-            rows = list(reader)
-        if not rows:
-            continue
-        triggered = 0
-        movements = []
-        triggered_movements = []
-        for row in rows:
-            trigger_text = str(row.get("geometry_gate_triggered", "")).strip().lower()
-            is_triggered = trigger_text in {"1", "1.0", "true"}
-            triggered += int(is_triggered)
-            def finite(name):
-                try:
-                    value = float(row.get(name, "nan"))
-                except (TypeError, ValueError):
-                    return math.nan
-                return value if math.isfinite(value) else math.nan
-            base = finite("base_c_selected")
-            selected = finite("selected_c")
-            if not math.isfinite(selected):
-                endpoint = str(row.get("selected_endpoint", "")).lower()
-                if endpoint == "fallback" or is_triggered:
-                    selected = finite("fallback_c_selected")
-                else:
-                    selected = base
-            if math.isfinite(base) and math.isfinite(selected):
-                movement = selected - base
-                movements.append(movement)
-                if is_triggered:
-                    triggered_movements.append(movement)
-        return {
-            "n_rows": len(rows),
-            "n_triggered": triggered,
-            "fraction_triggered": triggered / len(rows),
-            "mean_selected_minus_base_c": (
-                sum(movements) / len(movements) if movements else math.nan
-            ),
-            "mean_selected_minus_base_c_triggered": (
-                sum(triggered_movements) / len(triggered_movements)
-                if triggered_movements else math.nan
-            ),
-            "audit_path": str(path),
-        }
-    return None
+    """Compatibility entry; implementation: ambient_figures._ambient_read_gate_summary."""
+    return ambient_figures._ambient_read_gate_summary(prefix)
 
 
 def ambient_run_python_plot_worker(spec_path):
-    """Create descriptive, non-ranking aggregate contamination plots."""
-    # Heavy dependencies remain worker-only by design.
-    # Matplotlib otherwise tries to write below $HOME on some compute nodes.
-    if not os.environ.get("MPLCONFIGDIR"):
-        matplotlib_config = Path(
-            os.environ.get("SLURM_TMPDIR", "/tmp")
-        ) / f"matplotlib-{os.getpid()}"
-        matplotlib_config.mkdir(parents=True, exist_ok=True)
-        os.environ["MPLCONFIGDIR"] = str(matplotlib_config)
-    import numpy as np
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from scipy.stats import gaussian_kde
-
-    spec_path = os.path.abspath(spec_path)
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-    libraries = _ambient_unique(int(x) for x in spec["libraries"])
-    series = spec.get("series") or [
-        {
-            "key": str(condition),
-            "label": str(condition),
-            "condition": str(condition),
-            "assignment_source": "demux",
-        }
-        for condition in spec["conditions"]
-    ]
-    conditions = _ambient_unique(str(item["key"]) for item in series)
-    series_by_key = {str(item["key"]): item for item in series}
-    four_arm_mode = (
-        spec.get("comparison_mode") == IDENTITY_AMBIENT_SELECTOR)
-    identity_ambient_candidate_set = _identity_ambient_candidate_set(
-        spec.get("identity_ambient_candidate_set"))
-    if four_arm_mode:
-        unknown_arms = sorted({
-            str(item.get("assignment_source", "")) for item in series
-        } - set(IDENTITY_AMBIENT_ARMS))
-        if unknown_arms:
-            raise ValueError(
-                "four-arm worker spec contains non-arm series: "
-                + ", ".join(unknown_arms))
-        for item in series:
-            arm_key = str(item["assignment_source"])
-            arm_spec = IDENTITY_AMBIENT_ARMS[arm_key]
-            for field in ("arm", "assignment_basis", "roster_basis"):
-                observed = str(item.get(field, ""))
-                expected = str(arm_spec[field])
-                if observed != expected:
-                    raise ValueError(
-                        f"four-arm worker series {arm_key} has {field}="
-                        f"{observed!r}, expected {expected!r}")
-            if str(item.get("candidate_set", "")) != (
-                    identity_ambient_candidate_set):
-                raise ValueError(
-                    f"four-arm worker series {arm_key} has candidate_set="
-                    f"{item.get('candidate_set')!r}, expected "
-                    f"{identity_ambient_candidate_set!r}")
-    if not libraries or not conditions:
-        raise ValueError("ambient plot worker spec has no libraries or conditions")
-    max_plotted_series = 32 if four_arm_mode else 16
-    if len(libraries) > 40 or len(conditions) > max_plotted_series:
-        raise ValueError(
-            "ambient plot worker supports at most 40 libraries and "
-            f"{max_plotted_series} plotted series in this comparison mode"
-        )
-    slugs = [_ambient_condition_slug(condition) for condition in conditions]
-    if len(slugs) != len(set(slugs)):
-        raise ValueError("ambient plot worker condition slugs are not unique")
-
-    plot_root = Path(spec.get("plot_root") or (
-        Path(spec["aggregate_root"]) / AMBIENT_PLOT_DIRNAME
-    ))
-    data_dir = plot_root / "data"
-    overview_dir = plot_root / "overview"
-    kde_dir = plot_root / "kde"
-    per_condition_dir = kde_dir / "by_condition"
-    profile_dir = plot_root / "profiles"
-    for directory in (data_dir, overview_dir, kde_dir, per_condition_dir, profile_dir):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    requested_formats = {
-        str(x).lower() for x in spec.get("plot_formats", ["pdf", "png"])
-    }
-    formats = [x for x in ("pdf", "png") if x in requested_formats]
-    if not formats:
-        formats = ["pdf"]
-    generated = []
-    plot_decisions = []
-
-    plt.rcParams.update({
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.titleweight": "bold",
-        "figure.facecolor": "white",
-        "savefig.facecolor": "white",
-    })
-
-    def save_figure(fig, stem, dpi=160):
-        stem = Path(stem)
-        stem.parent.mkdir(parents=True, exist_ok=True)
-        for suffix in formats:
-            target = stem.with_suffix(f".{suffix}")
-            tmp = target.with_name(f".{target.stem}.tmp.{os.getpid()}.{suffix}")
-            kwargs = {"bbox_inches": "tight"}
-            if suffix == "png":
-                kwargs["dpi"] = dpi
-            fig.savefig(tmp, format=suffix, **kwargs)
-            if not tmp.is_file() or tmp.stat().st_size == 0:
-                raise RuntimeError(f"empty plot output: {tmp}")
-            os.replace(tmp, target)
-            generated.append(str(target))
-        plt.close(fig)
-        plot_decisions.append({
-            "figure": str(stem),
-            "status": "GENERATED",
-            "reason": "",
-        })
-
-    def skip_figure(stem, reason):
-        """Record a deliberate omission and remove stale generated copies."""
-        stem = Path(stem)
-        for suffix in ("pdf", "png"):
-            target = stem.with_suffix(f".{suffix}")
-            if target.is_file() or target.is_symlink():
-                target.unlink()
-        plot_decisions.append({
-            "figure": str(stem),
-            "status": "SKIPPED",
-            "reason": str(reason),
-        })
-
-    short_map = {
-        "IND_CK_RF_SX0_RFREE_PFIT": "IR0",
-        "IND_CK_RF_SX0_GATED_RFREE_PFIT": "SX0 gated",
-        "IND_CK_RF_SX025_RFREE_PFIT": "IR25",
-        "IND_CK_RF_SX025_GATED_RFREE_PFIT": "IRG25",
-        "IND_CK_RF_SX050_RFREE_PFIT": "IR50",
-        "IND_CK_RF_SX075_RFREE_PFIT": "IR75",
-        "IND_CK_RF_SX1_RFREE_PFIT": "IR100",
-    }
-    biological_conditions = _ambient_unique(
-        str(item["condition"]) for item in series
-    )
-    assignment_sources = _ambient_unique(
-        str(item["assignment_source"]) for item in series
-    )
-    source_labels = {
-        "demux": "Original demux identities",
-        "reconciled": "Identity-reconciled identities",
-    }
-    source_short_labels = {
-        "demux": "demux",
-        "reconciled": "reconciled",
-    }
-    biological_labels = {
-        condition: short_map.get(condition, condition[:24])
-        for condition in biological_conditions
-    }
-    condition_labels = {}
-    for condition in conditions:
-        item = series_by_key[condition]
-        base = biological_labels[item["condition"]]
-        if four_arm_mode:
-            label = IDENTITY_AMBIENT_ARMS[
-                item["assignment_source"]]["short_label"]
-            if len(biological_conditions) > 1:
-                label = f"{base} — {label}"
-        elif len(biological_conditions) == 1 and len(assignment_sources) > 1:
-            label = source_labels.get(
-                item["assignment_source"], item["assignment_source"])
-        elif len(assignment_sources) > 1:
-            source = source_short_labels.get(
-                item["assignment_source"], item["assignment_source"])
-            label = f"{base} — {source}"
-        else:
-            label = base
-        condition_labels[condition] = label
-
-    stable_colors = [
-        "#4477AA", "#EE6677", "#228833", "#CCBB44",
-        "#66CCEE", "#AA3377", "#BBBBBB", "#000000",
-    ]
-    biological_colors = {
-        condition: stable_colors[index % len(stable_colors)]
-        for index, condition in enumerate(biological_conditions)
-    }
-    source_colors = {
-        "demux": "#4477AA",
-        "reconciled": "#EE7733",
-    }
-    condition_colors = {}
-    condition_linestyles = {}
-    for condition in conditions:
-        item = series_by_key[condition]
-        if four_arm_mode:
-            condition_colors[condition] = source_colors.get(
-                item["assignment_basis"], "#666666")
-        elif len(biological_conditions) == 1 and len(assignment_sources) > 1:
-            condition_colors[condition] = source_colors.get(
-                item["assignment_source"], "#666666")
-        else:
-            condition_colors[condition] = biological_colors[item["condition"]]
-        if four_arm_mode:
-            condition_linestyles[condition] = {
-                "original": "-", "augmented": "--", "replacement": ":",
-            }.get(item["roster_basis"], "-")
-        else:
-            condition_linestyles[condition] = (
-                "--" if item["assignment_source"] == "reconciled" else "-"
-            )
-
-    rates = {}
-    rate_nonfinite_barcodes = {}
-    rate_malformed_rows = {}
-    ses = {}
-    assignments = {}
-    input_assignments = {}
-    final_assignments = {}
-    input_assignment_scores = {}
-    input_assignment_score_malformed = {}
-    individual_profiles = {}
-    profile_details = {}
-    species_profiles = {}
-    prefixes = {}
-    arm_contracts = {}
-    comparison_contexts = {}
-    scrutiny_by_library = {}
-    source_profile_paths = {}
-    input_rows = []
-    metrics_rows = []
-    gate_rows = []
-
-    def read_tsv_records(path):
-        path = Path(path)
-        if not path.is_file() or path.stat().st_size == 0:
-            return [], []
-        with path.open(
-                "r", encoding="utf-8", errors="replace", newline="") as handle:
-            reader = csv.DictReader(handle, delimiter="\t")
-            return list(reader), list(reader.fieldnames or [])
-
-    def read_identity_roster(path):
-        path = Path(path)
-        if not path.is_file() or path.stat().st_size == 0:
-            return []
-        values = []
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw in handle:
-                value = raw.strip()
-                if value and not value.startswith("#"):
-                    values.append(value)
-        return values
-
-    identity_arm_applicability = spec.get(
-        "identity_arm_applicability", {})
-    if four_arm_mode:
-        for library in libraries:
-            applicability = identity_arm_applicability.get(str(library), {})
-            context_path = str(applicability.get("context_path", ""))
-            expected_fingerprint = str(
-                applicability.get("plan_fingerprint", ""))
-            try:
-                with open(context_path, "r", encoding="utf-8") as handle:
-                    current_context = json.load(handle)
-            except (OSError, json.JSONDecodeError) as exc:
-                raise RuntimeError(
-                    f"four-arm worker cannot load current context for "
-                    f"lib{library}: {context_path}: {exc}") from exc
-            if (str(current_context.get("candidate_set", "")) !=
-                    identity_ambient_candidate_set or
-                    str(current_context.get("plan_fingerprint", "")) !=
-                    expected_fingerprint or not expected_fingerprint or
-                    bool(current_context.get("replacement_arm_eligible", False)) !=
-                    bool(applicability.get("replacement_arm_eligible", False))):
-                raise RuntimeError(
-                    f"four-arm context changed after plot bundle generation "
-                    f"for lib{library}: {context_path}")
-            comparison_contexts[library] = current_context
-
-    for library in libraries:
-        demux_dir = (
-            Path(spec["mapping_root"])
-            / f"{spec.get('library_prefix', 'Tet_2025_Multiome-RNA_')}{library}"
-            / spec.get("demux_subdir", "demux_nomito")
-        )
-        demux_assignment = demux_dir / f"lib{library}_demuxed.assignments"
-        for condition in conditions:
-            item = series_by_key[condition]
-            if (four_arm_mode and
-                    item["assignment_source"] == "reconciled_replacement" and
-                    not identity_arm_applicability[str(library)][
-                        "replacement_arm_eligible"]):
-                input_rows.append({
-                    "library": library,
-                    "condition": condition,
-                    "status": "NOT_APPLICABLE",
-                    "reason": identity_arm_applicability[str(library)].get(
-                        "replacement_arm_skip_reason") or
-                        "replacement_arm_not_eligible_in_current_plan",
-                    "prefix": "",
-                    "n_cells": 0,
-                    "assignment_path": "",
-                    "profile_kind": "none",
-                })
-                continue
-            prefix = _ambient_resolve_prefix(
-                spec, library, item["condition"],
-                item["assignment_source"])
-            prefixes[(condition, library)] = prefix
-            rate_path = Path(f"{prefix}.contam_rate")
-            if not rate_path.is_file() or rate_path.stat().st_size == 0:
-                input_rows.append({
-                    "library": library,
-                    "condition": condition,
-                    "status": "MISSING",
-                    "reason": "missing_contam_rate",
-                    "prefix": prefix,
-                    "n_cells": 0,
-                    "assignment_path": "",
-                    "profile_kind": "none",
-                })
-                continue
-            barcode_values = {}
-            barcode_ses = {}
-            nonfinite_rate_barcodes = set()
-            malformed_rate_rows = 0
-            with rate_path.open("r", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    parts = line.rstrip("\n").split("\t")
-                    if len(parts) < 2 or not parts[0]:
-                        malformed_rate_rows += 1
-                        continue
-                    barcode = parts[0]
-                    try:
-                        value = float(parts[1])
-                    except ValueError:
-                        nonfinite_rate_barcodes.add(barcode)
-                        continue
-                    if not math.isfinite(value):
-                        nonfinite_rate_barcodes.add(barcode)
-                        continue
-                    barcode_values[barcode] = value
-                    try:
-                        se_value = float(parts[2]) if len(parts) >= 3 else math.nan
-                    except ValueError:
-                        se_value = math.nan
-                    barcode_ses[barcode] = (
-                        se_value if math.isfinite(se_value) else math.nan)
-            rate_nonfinite_barcodes[(condition, library)] = (
-                nonfinite_rate_barcodes)
-            rate_malformed_rows[(condition, library)] = malformed_rate_rows
-            if not barcode_values:
-                input_rows.append({
-                    "library": library,
-                    "condition": condition,
-                    "status": "MISSING",
-                    "reason": "no_finite_rates",
-                    "prefix": prefix,
-                    "n_cells": 0,
-                    "assignment_path": "",
-                    "profile_kind": "none",
-                })
-                continue
-            rates[(condition, library)] = barcode_values
-            ses[(condition, library)] = barcode_ses
-            if four_arm_mode:
-                input_map = _ambient_load_assignment_file(
-                    f"{prefix}.assignments")
-                final_map = _ambient_load_assignment_file(
-                    f"{prefix}.decontam.assignments")
-                assignment_map = input_map
-                assignment_path = f"{prefix}.assignments" if input_map else ""
-                input_assignments[(condition, library)] = input_map
-                final_assignments[(condition, library)] = final_map
-                score_map, malformed_scores = _ambient_load_assignment_scores(
-                    f"{prefix}.assignments")
-                input_assignment_scores[(condition, library)] = score_map
-                input_assignment_score_malformed[
-                    (condition, library)] = malformed_scores
-            else:
-                assignment_map, assignment_path = _ambient_load_assignments(
-                    prefix, demux_fallback=demux_assignment
-                )
-            assignments[(condition, library)] = assignment_map
-
-            details = _ambient_load_profile_details(f"{prefix}.contam_prof")
-            profile_details[(condition, library)] = details
-            contam_profile = details["normalized"]
-            native_species_profile = _ambient_load_two_column_profile(f"{prefix}.species_prof")
-            species_keys = {"H", "C", "B", "O", "Hy"}
-            profile_kind = "none"
-            if contam_profile:
-                if set(contam_profile).issubset(species_keys | {"other_species"}):
-                    species_profiles[(condition, library)] = {
-                        key: value for key, value in contam_profile.items()
-                        if key in species_keys
-                    }
-                    profile_kind = "species_in_contam_prof"
-                else:
-                    individual_profiles[(condition, library)] = contam_profile
-                    profile_kind = "individual"
-            if native_species_profile:
-                species_profiles[(condition, library)] = native_species_profile
-                profile_kind = (
-                    "individual_and_species" if profile_kind == "individual" else "species"
-                )
-
-            if four_arm_mode:
-                contract_path = Path(f"{prefix}.identity_ambient_arm.tsv")
-                contract_records, contract_fields = read_tsv_records(
-                    contract_path)
-                required_contract = {
-                    "library", "condition", "arm", "arm_key",
-                    "assignment_basis", "roster_basis", "candidate_set",
-                    "plan_fingerprint", "assignment_path",
-                    "receiver_lines", "ambient_candidates", "scrutiny_cells",
-                    "context_path", "assignment_update_mode",
-                    "assignment_score_basis",
-                }
-                if len(contract_records) != 1 or not required_contract.issubset(
-                        contract_fields):
-                    raise RuntimeError(
-                        f"invalid identity ambient arm contract: {contract_path}")
-                contract = contract_records[0]
-                expected_metadata = {
-                    "condition": str(item["condition"]),
-                    "arm": str(item["arm"]),
-                    "arm_key": str(item["arm_key"]),
-                    "assignment_basis": str(item["assignment_basis"]),
-                    "roster_basis": str(item["roster_basis"]),
-                    "candidate_set": identity_ambient_candidate_set,
-                    "assignment_update_mode": "iterative_frozen",
-                    "assignment_score_basis": "original_demux_all_arms",
-                }
-                mismatches = {
-                    field: (contract.get(field, ""), expected)
-                    for field, expected in expected_metadata.items()
-                    if str(contract.get(field, "")) != expected
-                }
-                contract_library = str(contract.get("library", "")).strip()
-                if contract_library.lower().startswith("lib"):
-                    contract_library = contract_library[3:]
-                if contract_library != str(library):
-                    mismatches["library"] = (
-                        contract.get("library", ""), str(library))
-                if mismatches:
-                    raise RuntimeError(
-                        f"identity ambient arm contract metadata mismatch for "
-                        f"{contract_path}: {mismatches}")
-                if not input_map or not final_map:
-                    raise RuntimeError(
-                        f"four-arm output lacks exact/frozen assignments: {prefix}")
-                arm_contracts[(condition, library)] = {
-                    **contract, "contract_path": str(contract_path),
-                }
-
-                source_path = Path(f"{prefix}.cell_source_profile.tsv")
-                with source_path.open(
-                        "r", encoding="utf-8", errors="replace",
-                        newline="") as handle:
-                    source_reader = csv.DictReader(handle, delimiter="\t")
-                    source_fields = list(source_reader.fieldnames or [])
-                    has_source_row = next(source_reader, None) is not None
-                required_source = {
-                    "barcode", "source_label", "scoring_profile_mass",
-                    "scoring_profile_mass_sum", "scoring_profile_status",
-                }
-                if not has_source_row or not required_source.issubset(source_fields):
-                    raise RuntimeError(
-                        f"invalid cell source-profile table: "
-                        f"{prefix}.cell_source_profile.tsv")
-                # Do not materialize this cell-by-source ledger.  Production
-                # tables can contain millions of rows; the four-arm analysis
-                # streams one arm at a time below and retains only O(cells +
-                # sources * populations) aggregates.
-                source_profile_paths[(condition, library)] = source_path
-
-                context_path = contract.get("context_path", "")
-                if library not in comparison_contexts:
-                    try:
-                        with open(context_path, "r", encoding="utf-8") as handle:
-                            comparison_contexts[library] = json.load(handle)
-                    except (OSError, json.JSONDecodeError) as exc:
-                        raise RuntimeError(
-                            f"invalid four-arm comparison context {context_path}: "
-                            f"{exc}") from exc
-                comparison_context = comparison_contexts[library]
-                expected_context_path = identity_arm_applicability[
-                    str(library)]["context_path"]
-                if (os.path.abspath(str(contract.get("context_path", ""))) !=
-                        os.path.abspath(expected_context_path) or
-                        str(comparison_context.get("candidate_set", "")) !=
-                        identity_ambient_candidate_set or
-                        str(comparison_context.get("plan_fingerprint", "")) !=
-                        str(contract.get("plan_fingerprint", "")) or
-                        not str(contract.get("plan_fingerprint", ""))):
-                    raise RuntimeError(
-                        f"four-arm candidate-set/plan fingerprint mismatch "
-                        f"for {contract_path}")
-                scrutiny_path = contract.get("scrutiny_cells", "")
-                if library not in scrutiny_by_library:
-                    scrutiny_records, scrutiny_fields = read_tsv_records(
-                        scrutiny_path)
-                    required_scrutiny = {
-                        "barcode", "demux_identity", "reconciled_identity",
-                        "changed", "scrutinized", "stratum", "transition",
-                    }
-                    if (not scrutiny_records or
-                            not required_scrutiny.issubset(scrutiny_fields)):
-                        raise RuntimeError(
-                            f"invalid four-arm scrutiny table: {scrutiny_path}")
-                    scrutiny_by_library[library] = {
-                        row["barcode"]: row for row in scrutiny_records
-                    }
-
-            values = np.asarray(list(barcode_values.values()), dtype=float)
-            se_values = np.asarray(list(barcode_ses.values()), dtype=float)
-            q25, q75 = np.percentile(values, [25, 75])
-            finite_se = np.isfinite(se_values)
-            positive_se = finite_se & (se_values > 0)
-            metrics_rows.append({
-                "condition": condition,
-                "library": library,
-                "n_cells": len(values),
-                "mean": float(np.mean(values)),
-                "median": float(np.median(values)),
-                "q25": float(q25),
-                "q75": float(q75),
-                "iqr": float(q75 - q25),
-                "frac_boundary": float(np.mean((values < 0.02) | (values > 0.90))),
-                "frac_plausible": float(np.mean((values >= 0.05) & (values <= 0.50))),
-                "frac_se_finite": float(np.mean(finite_se)),
-                "frac_se_nonzero": (
-                    float(np.mean(se_values[finite_se] > 0)) if np.any(finite_se) else math.nan
-                ),
-                "frac_se_zero": (
-                    float(np.mean(se_values[finite_se] == 0)) if np.any(finite_se) else math.nan
-                ),
-                "median_se_nonzero": (
-                    float(np.median(se_values[positive_se])) if np.any(positive_se) else math.nan
-                ),
-                "mean_se_nonzero": (
-                    float(np.mean(se_values[positive_se])) if np.any(positive_se) else math.nan
-                ),
-            })
-            input_rows.append({
-                "library": library,
-                "condition": condition,
-                "status": "READY",
-                "reason": "",
-                "prefix": prefix,
-                "n_cells": len(values),
-                "assignment_path": assignment_path,
-                "profile_kind": profile_kind,
-            })
-            gate = _ambient_read_gate_summary(prefix)
-            if gate:
-                gate_rows.append({"condition": condition, "library": library, **gate})
-
-    if not rates:
-        _ambient_atomic_tsv(
-            data_dir / "input_status.tsv",
-            ["library", "condition", "status", "reason", "prefix", "n_cells", "assignment_path", "profile_kind"],
-            input_rows,
-        )
-        raise RuntimeError("AMBIENT_PLOTS found no finite contamination-rate data")
-
-    metric_fields = [
-        "condition", "library", "n_cells", "mean", "median", "q25", "q75", "iqr",
-        "frac_boundary", "frac_plausible", "frac_se_finite",
-        "frac_se_nonzero", "frac_se_zero", "median_se_nonzero",
-        "mean_se_nonzero",
-    ]
-    _ambient_atomic_tsv(data_dir / "ambient_rate_metrics.tsv", metric_fields, metrics_rows)
-    _ambient_atomic_tsv(
-        data_dir / "input_status.tsv",
-        ["library", "condition", "status", "reason", "prefix", "n_cells", "assignment_path", "profile_kind"],
-        input_rows,
-    )
-
-    # The reconciliation comparison is a planned factorial experiment, not a
-    # generic multi-condition ranking.  Build all summaries on fixed barcode
-    # sets and retain both normalized profile composition and absolute
-    # contamination burden.  In particular, a larger normalized Chinobo slice
-    # is not called a larger Chinobo burden unless c * scoring_profile_mass also
-    # rises on the same cells.
-    four_arm_common = {}
-    four_arm_hard_failures = []
-    reconciliation_rate_rows = []
-    receiver_identity_rows = []
-    profile_component_rows = []
-    donor_burden_rows = []
-    contrast_rows = []
-    switch_summary_rows = []
-    contract_rows = []
-    diagnostic_rows = []
-
-    def finite_number(value):
-        try:
-            result = float(value)
-        except (TypeError, ValueError):
-            return math.nan
-        return result if math.isfinite(result) else math.nan
-
-    def diagnostic(library, biological_condition, item, check, status,
-                   observed="", expected="", details=""):
-        diagnostic_rows.append({
-            "library": library,
-            "condition": biological_condition,
-            "arm": item.get("arm", "NA") if item else "NA",
-            "arm_key": item.get("arm_key", "NA") if item else "NA",
-            "check": check,
-            "status": status,
-            "observed": observed,
-            "expected": expected,
-            "details": details,
-        })
-
-    def describe_values(values):
-        array = np.asarray(list(values), dtype=float)
-        array = array[np.isfinite(array)]
-        if not len(array):
-            return {
-                "n_cells": 0, "mean": math.nan, "median": math.nan,
-                "q25": math.nan, "q75": math.nan, "iqr": math.nan,
-            }
-        q25, q75 = np.percentile(array, [25, 75])
-        return {
-            "n_cells": int(len(array)),
-            "mean": float(np.mean(array)),
-            "median": float(np.median(array)),
-            "q25": float(q25),
-            "q75": float(q75),
-            "iqr": float(q75 - q25),
-        }
-
-    if four_arm_mode:
-        arm_series = {
-            (str(item["condition"]), str(item["assignment_source"])):
-                str(item["key"])
-            for item in series
-        }
-        mandatory_arms = IDENTITY_AMBIENT_ARM_ORDER[:3]
-        contrast_plan = (
-            ("roster_effect_demux", "demux_original", "demux_augmented"),
-            ("assignment_effect_augmented", "demux_augmented",
-             "reconciled_augmented"),
-            ("replacement_sensitivity", "reconciled_augmented",
-             "reconciled_replacement"),
-            ("combined_production_change", "demux_original",
-             "reconciled_augmented"),
-        )
-        for biological_condition in biological_conditions:
-            missing_series = [
-                arm_key for arm_key in mandatory_arms
-                if (biological_condition, arm_key) not in arm_series
-            ]
-            if missing_series:
-                raise ValueError(
-                    f"four-arm plot spec for {biological_condition} lacks "
-                    f"mandatory arms {missing_series}")
-            for library in libraries:
-                context = comparison_contexts.get(library, {})
-                replacement_eligible = bool(
-                    context.get("replacement_arm_eligible", False))
-                required_arm_keys = list(mandatory_arms)
-                if replacement_eligible:
-                    required_arm_keys.append("reconciled_replacement")
-                missing_outputs = [
-                    arm_key for arm_key in required_arm_keys
-                    if (arm_series.get((biological_condition, arm_key)), library)
-                    not in rates
-                ]
-                if missing_outputs:
-                    failure = (
-                        f"lib{library} {biological_condition} missing required "
-                        f"four-arm outputs: {','.join(missing_outputs)}")
-                    four_arm_hard_failures.append(failure)
-                    diagnostic(
-                        library, biological_condition, None,
-                        "mandatory_arm_outputs", "FAIL",
-                        observed=",".join(missing_outputs), expected="A,B,C"
-                        + (",D" if replacement_eligible else ""),
-                        details=failure,
-                    )
-                    continue
-
-                available_arm_keys = [
-                    arm_key for arm_key in IDENTITY_AMBIENT_ARM_ORDER
-                    if (arm_series.get((biological_condition, arm_key)), library)
-                    in rates
-                ]
-                baseline_finite_key = arm_series[
-                    (biological_condition, "demux_original")]
-                baseline_finite_barcodes = set(
-                    rates[(baseline_finite_key, library)])
-                for finite_arm_key in available_arm_keys:
-                    finite_key = arm_series[
-                        (biological_condition, finite_arm_key)]
-                    finite_item = series_by_key[finite_key]
-                    finite_barcodes = set(rates[(finite_key, library)])
-                    assignment_universe = set(input_assignments.get(
-                        (finite_key, library), {}))
-                    nonfinite_barcodes = rate_nonfinite_barcodes.get(
-                        (finite_key, library), set())
-                    seen_barcodes = finite_barcodes | nonfinite_barcodes
-                    malformed = rate_malformed_rows.get(
-                        (finite_key, library), 0)
-                    missing_finite = sorted(
-                        assignment_universe - finite_barcodes)
-                    extra_rate_rows = sorted(
-                        seen_barcodes - assignment_universe)
-                    cross_arm_delta = sorted(
-                        finite_barcodes ^ baseline_finite_barcodes)
-                    finite_ok = (
-                        not missing_finite and not extra_rate_rows and
-                        not nonfinite_barcodes and malformed == 0 and
-                        not cross_arm_delta and
-                        finite_barcodes == assignment_universe)
-                    diagnostic(
-                        library, biological_condition, finite_item,
-                        "finite_rate_barcode_contract",
-                        "PASS" if finite_ok else "FAIL",
-                        f"finite={len(finite_barcodes)};"
-                        f"assignments={len(assignment_universe)};"
-                        f"missing={len(missing_finite)};"
-                        f"extra={len(extra_rate_rows)};"
-                        f"nonfinite={len(nonfinite_barcodes)};"
-                        f"malformed={malformed};"
-                        f"cross_arm_delta={len(cross_arm_delta)}",
-                        "finite=assignments;missing=extra=nonfinite="
-                        "malformed=cross_arm_delta=0",
-                        "examples=" + ",".join(_ambient_unique(
-                            missing_finite[:3] + extra_rate_rows[:3] +
-                            sorted(nonfinite_barcodes)[:3] +
-                            cross_arm_delta[:3])),
-                    )
-                    if not finite_ok:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {finite_key} finite-rate barcode "
-                            "universe differs from assignments or another arm")
-                common = None
-                for arm_key in available_arm_keys:
-                    key = arm_series[(biological_condition, arm_key)]
-                    cells = set(rates[(key, library)])
-                    common = cells if common is None else common & cells
-                common = set(common or ())
-                four_arm_common[(biological_condition, library)] = common
-                if not common:
-                    failure = (
-                        f"lib{library} {biological_condition} has no barcode "
-                        "intersection across available reconciliation arms")
-                    four_arm_hard_failures.append(failure)
-                diagnostic(
-                    library, biological_condition, None,
-                    "fixed_common_barcode_set",
-                    "PASS" if common else "FAIL", len(common), ">0",
-                    "intersection across " + ",".join(available_arm_keys),
-                )
-
-                scrutiny = scrutiny_by_library.get(library, {})
-                population_sets = {"full_library": set(common)}
-                for stratum in (
-                        "changed_target", "scrutinized_other", "background"):
-                    population_sets[stratum] = {
-                        barcode for barcode in common
-                        if scrutiny.get(barcode, {}).get("stratum") == stratum
-                    }
-
-                # The four arms may change identity and assignment type, but
-                # must carry the same original demux evidence weight (column-4
-                # LLR) for every barcode.  Otherwise B->C would confound an
-                # identity change with a change in statistical weighting.
-                baseline_key = arm_series[
-                    (biological_condition, "demux_original")]
-                baseline_scores = input_assignment_scores.get(
-                    (baseline_key, library), {})
-                for score_arm_key in available_arm_keys:
-                    score_key = arm_series[(biological_condition, score_arm_key)]
-                    score_item = series_by_key[score_key]
-                    score_map = input_assignment_scores.get(
-                        (score_key, library), {})
-                    malformed = input_assignment_score_malformed.get(
-                        (score_key, library), 0)
-                    score_barcodes = set(baseline_scores) | set(score_map)
-                    mismatched_scores = sorted(
-                        barcode for barcode in score_barcodes
-                        if barcode not in baseline_scores or
-                        barcode not in score_map or
-                        not math.isclose(
-                            baseline_scores[barcode], score_map[barcode],
-                            rel_tol=1e-12, abs_tol=1e-12)
-                    )
-                    score_ok = (
-                        malformed == 0 and bool(baseline_scores) and
-                        not mismatched_scores)
-                    diagnostic(
-                        library, biological_condition, score_item,
-                        "assignment_column4_score_fixed_across_arms",
-                        "PASS" if score_ok else "FAIL",
-                        f"mismatches={len(mismatched_scores)};"
-                        f"malformed={malformed};rows={len(score_map)}",
-                        f"mismatches=0;malformed=0;rows={len(baseline_scores)}",
-                        ("example_barcodes=" +
-                         ",".join(mismatched_scores[:5]))
-                        if mismatched_scores else "",
-                    )
-                    if not score_ok:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {score_key} assignment column-4 "
-                            "scores differ from Arm A")
-
-                for arm_key in available_arm_keys:
-                    key = arm_series[(biological_condition, arm_key)]
-                    item = series_by_key[key]
-                    prefix = prefixes[(key, library)]
-                    contract = arm_contracts[(key, library)]
-                    input_map = input_assignments[(key, library)]
-                    final_map = final_assignments[(key, library)]
-                    profile = profile_details[(key, library)]
-                    source_path = source_profile_paths[(key, library)]
-                    expected_sources = set(read_identity_roster(
-                        contract.get("ambient_candidates", "")))
-
-                    profile_status = (
-                        "PASS" if profile["raw_total"] > 0 else "FAIL")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "contam_profile_raw_total", profile_status,
-                        profile["raw_total"], ">0",
-                        "normalized fractions are reported separately",
-                    )
-                    for source_label in sorted(profile["raw"]):
-                        profile_component_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "series_key": key,
-                            "arm": item["arm"],
-                            "arm_key": arm_key,
-                            "assignment_basis": item["assignment_basis"],
-                            "roster_basis": item["roster_basis"],
-                            "source_label": source_label,
-                            "raw_profile_value": profile["raw"][source_label],
-                            "normalized_profile_fraction": profile[
-                                "normalized"].get(source_label, 0.0),
-                            "profile_concentration": profile[
-                                "concentration"].get(source_label, math.nan),
-                            "raw_profile_total": profile["raw_total"],
-                        })
-
-                    all_assignment_barcodes = sorted(
-                        set(input_map) | set(final_map))
-                    n_final_switches = 0
-                    n_planned_mismatches = 0
-                    n_missing_planned = 0
-                    for barcode in all_assignment_barcodes:
-                        input_identity = input_map.get(barcode, "")
-                        final_identity = final_map.get(barcode, "")
-                        final_changed = bool(
-                            input_identity and final_identity and
-                            _canonical_identity(input_identity) !=
-                            _canonical_identity(final_identity))
-                        n_final_switches += int(final_changed)
-                        scrutiny_row = scrutiny.get(barcode, {})
-                        planned_identity = str(scrutiny_row.get(
-                            "demux_identity" if item["assignment_basis"] == "demux"
-                            else "reconciled_identity", "")).strip()
-                        if planned_identity == "NA":
-                            planned_identity = ""
-                        if not planned_identity:
-                            n_missing_planned += 1
-                        planned_mismatch = bool(
-                            input_identity and planned_identity and
-                            _canonical_identity(input_identity) !=
-                            _canonical_identity(planned_identity))
-                        n_planned_mismatches += int(planned_mismatch)
-                    switch_summary_rows.append({
-                        "library": library,
-                        "condition": biological_condition,
-                        "series_key": key,
-                        "arm": item["arm"],
-                        "arm_key": arm_key,
-                        "assignment_basis": item["assignment_basis"],
-                        "n_input": len(input_map),
-                        "n_final": len(final_map),
-                        "n_union": len(all_assignment_barcodes),
-                        "n_input_vs_planned_mismatch": n_planned_mismatches,
-                        "n_missing_planned_identity": n_missing_planned,
-                        "n_final_vs_input_switch": n_final_switches,
-                        "frozen_assignment_invariant": (
-                            "PASS" if n_final_switches == 0 and
-                            set(input_map) == set(final_map) else "FAIL"),
-                    })
-                    frozen_ok = (
-                        n_final_switches == 0 and set(input_map) == set(final_map))
-                    if not frozen_ok:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} violated frozen assignments")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "frozen_assignment_invariant",
-                        "PASS" if frozen_ok else "FAIL",
-                        f"switches={n_final_switches};input={len(input_map)};"
-                        f"final={len(final_map)}",
-                        "switches=0; identical barcode sets",
-                    )
-                    diagnostic(
-                        library, biological_condition, item,
-                        "assignment_matches_planned_basis",
-                        "PASS" if n_planned_mismatches == 0 else "FAIL",
-                        n_planned_mismatches, 0,
-                        f"missing planned identities={n_missing_planned}",
-                    )
-                    if n_planned_mismatches:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} assignment input does not "
-                            "match its declared demux/reconciled basis")
-
-                    # Stream the exact cell-specific scoring-profile ledger.
-                    # Never retain its cell-by-source rows: four arms across 40
-                    # libraries can otherwise exceed the worker's 32-GiB job.
-                    observed_sources = set()
-                    mass_sum_by_barcode = {}
-                    source_mass_sums_by_population = {
-                        population: {} for population in population_sets
-                    }
-                    source_burden_sums_by_population = {
-                        population: {} for population in population_sets
-                    }
-                    invalid_mass_rows = 0
-                    with source_path.open(
-                            "r", encoding="utf-8", errors="replace",
-                            newline="") as handle:
-                        reader = csv.DictReader(handle, delimiter="\t")
-                        for row in reader:
-                            barcode = str(row.get("barcode", "")).strip()
-                            source_label = str(row.get(
-                                "source_label", "")).strip() or "NA"
-                            mass = finite_number(row.get(
-                                "scoring_profile_mass"))
-                            if (not barcode or not math.isfinite(mass)
-                                    or mass < 0):
-                                invalid_mass_rows += 1
-                                continue
-                            if source_label != "other_species":
-                                observed_sources.add(source_label)
-                            if barcode not in common:
-                                continue
-                            mass_sum_by_barcode[barcode] = (
-                                mass_sum_by_barcode.get(barcode, 0.0) + mass)
-                            populations = ["full_library"]
-                            stratum = scrutiny.get(
-                                barcode, {}).get("stratum", "")
-                            if stratum in population_sets:
-                                populations.append(stratum)
-                            c_value = rates[(key, library)][barcode]
-                            for population in populations:
-                                mass_sums = source_mass_sums_by_population[
-                                    population]
-                                burden_sums = source_burden_sums_by_population[
-                                    population]
-                                mass_sums[source_label] = (
-                                    mass_sums.get(source_label, 0.0) + mass)
-                                burden_sums[source_label] = (
-                                    burden_sums.get(source_label, 0.0)
-                                    + c_value * mass)
-
-                    missing_sources = sorted(expected_sources - observed_sources)
-                    unexpected_sources = sorted(observed_sources - expected_sources)
-                    roster_status = (
-                        "PASS" if not missing_sources and not unexpected_sources
-                        else "FAIL")
-                    if roster_status == "FAIL":
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} source roster mismatch")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "ambient_candidate_roster", roster_status,
-                        observed=len(observed_sources),
-                        expected=len(expected_sources),
-                        details=(
-                            f"missing={','.join(missing_sources) or 'none'};"
-                            f"unexpected={','.join(unexpected_sources) or 'none'}"),
-                    )
-                    contract_rows.append({
-                        "library": library,
-                        "condition": biological_condition,
-                        "series_key": key,
-                        "arm": item["arm"],
-                        "arm_key": arm_key,
-                        "assignment_basis": item["assignment_basis"],
-                        "roster_basis": item["roster_basis"],
-                        "candidate_set": contract.get("candidate_set", ""),
-                        "plan_fingerprint": contract.get(
-                            "plan_fingerprint", ""),
-                        "assignment_path": contract.get("assignment_path", ""),
-                        "receiver_lines": contract.get("receiver_lines", ""),
-                        "ambient_candidates": contract.get(
-                            "ambient_candidates", ""),
-                        "scrutiny_cells": contract.get("scrutiny_cells", ""),
-                        "context_path": contract.get("context_path", ""),
-                        "assignment_update_mode": contract.get(
-                            "assignment_update_mode", ""),
-                        "assignment_score_basis": contract.get(
-                            "assignment_score_basis", ""),
-                        "n_expected_sources": len(expected_sources),
-                        "n_observed_sources": len(observed_sources),
-                        "missing_sources": ",".join(missing_sources) or "NA",
-                        "unexpected_sources": (
-                            ",".join(unexpected_sources) or "NA"),
-                        "profile_raw_total": profile["raw_total"],
-                    })
-                    mass_errors = [
-                        abs(total - 1.0)
-                        for total in mass_sum_by_barcode.values()
-                    ]
-                    max_mass_error = max(mass_errors) if mass_errors else math.inf
-                    mass_status = (
-                        "PASS" if invalid_mass_rows == 0 and
-                        max_mass_error <= 1e-6 else "FAIL")
-                    if mass_status == "FAIL":
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} invalid scoring-profile simplex")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "cell_scoring_profile_simplex", mass_status,
-                        f"max_abs_error={max_mass_error:.6g};"
-                        f"invalid_rows={invalid_mass_rows}",
-                        "max_abs_error<=1e-6;invalid_rows=0",
-                    )
-                    coverage = (
-                        len(common & set(mass_sum_by_barcode)) / len(common)
-                        if common else 0.0)
-                    coverage_status = "PASS" if coverage == 1.0 else "FAIL"
-                    if coverage_status == "FAIL":
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} incomplete source-profile coverage")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "source_profile_common_barcode_coverage",
-                        coverage_status, coverage, 1.0,
-                    )
-
-                    # Fixed-population rate metrics and exact donor burden.
-                    for population, barcodes in population_sets.items():
-                        summary = describe_values(
-                            rates[(key, library)][barcode]
-                            for barcode in barcodes)
-                        reconciliation_rate_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "series_key": key,
-                            "arm": item["arm"],
-                            "arm_key": arm_key,
-                            "assignment_basis": item["assignment_basis"],
-                            "roster_basis": item["roster_basis"],
-                            "population_kind": (
-                                "full_library" if population == "full_library"
-                                else "scrutiny_stratum"),
-                            "population": population,
-                            **summary,
-                        })
-                        if not barcodes:
-                            continue
-                        source_mass_sums = (
-                            source_mass_sums_by_population[population])
-                        source_burden_sums = (
-                            source_burden_sums_by_population[population])
-                        mean_c = summary["mean"]
-                        summed_mean_burden = (
-                            sum(source_burden_sums.values()) / len(barcodes))
-                        burden_error = abs(summed_mean_burden - mean_c)
-                        burden_status = (
-                            "PASS" if burden_error <= 1e-6 else "FAIL")
-                        diagnostic(
-                            library, biological_condition, item,
-                            f"exact_donor_burden_sum:{population}",
-                            burden_status, summed_mean_burden, mean_c,
-                            f"absolute_error={burden_error:.6g}",
-                        )
-                        if burden_status == "FAIL":
-                            four_arm_hard_failures.append(
-                                f"lib{library} {key} exact donor burden does "
-                                f"not sum to mean c for {population}")
-                        for source_label in sorted(source_burden_sums):
-                            mean_burden = (
-                                source_burden_sums[source_label] / len(barcodes))
-                            donor_burden_rows.append({
-                                "library": library,
-                                "condition": biological_condition,
-                                "series_key": key,
-                                "arm": item["arm"],
-                                "arm_key": arm_key,
-                                "assignment_basis": item["assignment_basis"],
-                                "roster_basis": item["roster_basis"],
-                                "population": population,
-                                "source_label": source_label,
-                                "n_cells": len(barcodes),
-                                "mean_scoring_profile_mass": (
-                                    source_mass_sums[source_label] /
-                                    len(barcodes)),
-                                "mean_exact_contam_burden": mean_burden,
-                                "fraction_of_mean_contam_burden": (
-                                    mean_burden / mean_c
-                                    if math.isfinite(mean_c) and mean_c > 0
-                                    else math.nan),
-                                "mean_total_contam_rate": mean_c,
-                            })
-
-                    # Per-receiver metrics make an unchanged identity such as
-                    # Chinobo-mCherry directly auditable across A/B/C/D.
-                    receiver_groups = {}
-                    for barcode in common:
-                        identity = input_map.get(barcode, "NA") or "NA"
-                        receiver_groups.setdefault(identity, set()).add(barcode)
-                    for identity, barcodes in sorted(receiver_groups.items()):
-                        summary = describe_values(
-                            rates[(key, library)][barcode]
-                            for barcode in barcodes)
-                        receiver_identity_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "series_key": key,
-                            "arm": item["arm"],
-                            "arm_key": arm_key,
-                            "assignment_basis": item["assignment_basis"],
-                            "roster_basis": item["roster_basis"],
-                            "receiver_identity": identity,
-                            **summary,
-                        })
-
-                    profile_diag_records, _ = read_tsv_records(
-                        f"{prefix}.profile_fit_diagnostics.tsv")
-                    if profile_diag_records:
-                        profile_diag = profile_diag_records[0]
-                        successful = finite_number(profile_diag.get(
-                            "multistart_successful_starts"))
-                        attempted = str(profile_diag.get(
-                            "multistart_attempted", "")).strip()
-                        nonunique = str(profile_diag.get(
-                            "profile_nonunique_flag", "")).strip()
-                        status = (
-                            "PASS" if attempted in {"1", "true", "True"}
-                            and math.isfinite(successful) and successful >= 1
-                            else "WARN")
-                        diagnostic(
-                            library, biological_condition, item,
-                            "profile_multistart", status,
-                            f"attempted={attempted};successful={successful};"
-                            f"nonunique={nonunique}",
-                            "attempted=1;successful>=1",
-                        )
-                    else:
-                        diagnostic(
-                            library, biological_condition, item,
-                            "profile_multistart", "WARN", "missing", "present",
-                        )
-                    model_records, model_fields = read_tsv_records(
-                        f"{prefix}.model_fit.tsv")
-                    model_metrics = {
-                        row.get("metric", ""): row.get("value", "")
-                        for row in model_records
-                    } if {"metric", "value"}.issubset(model_fields) else {}
-                    final_ll = finite_number(model_metrics.get("final_loglik"))
-                    ll_valid = str(model_metrics.get(
-                        "final_loglik_valid", "")).lower() == "true"
-                    diagnostic(
-                        library, biological_condition, item,
-                        "model_final_log_likelihood",
-                        "PASS" if ll_valid and math.isfinite(final_ll) else "WARN",
-                        final_ll, "finite with final_loglik_valid=true",
-                    )
-
-                # Planned pairwise contrasts use each pair's own fixed barcode
-                # intersection, then report the same predeclared strata.
-                for contrast_name, left_arm, right_arm in contrast_plan:
-                    left_key = arm_series.get((biological_condition, left_arm))
-                    right_key = arm_series.get((biological_condition, right_arm))
-                    if ((left_key, library) not in rates or
-                            (right_key, library) not in rates):
-                        continue
-                    left_rates = rates[(left_key, library)]
-                    right_rates = rates[(right_key, library)]
-                    pair_common = set(left_rates) & set(right_rates)
-                    contrast_populations = {
-                        "full_library": pair_common,
-                        **{
-                            stratum: {
-                                barcode for barcode in pair_common
-                                if scrutiny.get(barcode, {}).get("stratum")
-                                == stratum
-                            }
-                            for stratum in (
-                                "changed_target", "scrutinized_other",
-                                "background")
-                        },
-                    }
-                    for population, barcodes in contrast_populations.items():
-                        deltas = np.asarray([
-                            right_rates[barcode] - left_rates[barcode]
-                            for barcode in sorted(barcodes)
-                        ], dtype=float)
-                        contrast_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "contrast": contrast_name,
-                            "left_arm": IDENTITY_AMBIENT_ARMS[left_arm]["arm"],
-                            "right_arm": IDENTITY_AMBIENT_ARMS[right_arm]["arm"],
-                            "left_arm_key": left_arm,
-                            "right_arm_key": right_arm,
-                            "population": population,
-                            "n_common": len(deltas),
-                            "mean_delta": (
-                                float(np.mean(deltas)) if len(deltas)
-                                else math.nan),
-                            "median_delta": (
-                                float(np.median(deltas)) if len(deltas)
-                                else math.nan),
-                            "median_absolute_delta": (
-                                float(np.median(np.abs(deltas))) if len(deltas)
-                                else math.nan),
-                            "fraction_lower_in_right_arm": (
-                                float(np.mean(deltas < 0)) if len(deltas)
-                                else math.nan),
-                        })
-
-        def iter_assignment_switch_audit():
-            """Regenerate cell rows lazily to keep 40-library memory bounded."""
-            for biological_condition in biological_conditions:
-                for library in libraries:
-                    scrutiny = scrutiny_by_library.get(library, {})
-                    for arm_key in IDENTITY_AMBIENT_ARM_ORDER:
-                        key = arm_series.get((biological_condition, arm_key))
-                        input_map = input_assignments.get((key, library), {})
-                        final_map = final_assignments.get((key, library), {})
-                        if not input_map and not final_map:
-                            continue
-                        item = series_by_key[key]
-                        for barcode in sorted(set(input_map) | set(final_map)):
-                            input_identity = input_map.get(barcode, "")
-                            final_identity = final_map.get(barcode, "")
-                            scrutiny_row = scrutiny.get(barcode, {})
-                            planned_identity = str(scrutiny_row.get(
-                                "demux_identity"
-                                if item["assignment_basis"] == "demux"
-                                else "reconciled_identity", "")).strip()
-                            if planned_identity == "NA":
-                                planned_identity = ""
-                            planned_mismatch = bool(
-                                input_identity and planned_identity and
-                                _canonical_identity(input_identity) !=
-                                _canonical_identity(planned_identity))
-                            final_changed = bool(
-                                input_identity and final_identity and
-                                _canonical_identity(input_identity) !=
-                                _canonical_identity(final_identity))
-                            yield {
-                                "library": library,
-                                "condition": biological_condition,
-                                "series_key": key,
-                                "arm": item["arm"],
-                                "arm_key": arm_key,
-                                "barcode": barcode,
-                                "stratum": scrutiny_row.get(
-                                    "stratum", "unmapped"),
-                                "planned_identity": planned_identity or "NA",
-                                "input_identity": input_identity or "NA",
-                                "final_identity": final_identity or "NA",
-                                "input_vs_planned_changed": int(
-                                    planned_mismatch),
-                                "final_vs_input_changed": int(final_changed),
-                                "input_missing": int(not input_identity),
-                                "final_missing": int(not final_identity),
-                            }
-
-        def iter_planned_contrast_cells():
-            """Yield paired-cell contrast rows without retaining row dicts."""
-            for biological_condition in biological_conditions:
-                for library in libraries:
-                    scrutiny = scrutiny_by_library.get(library, {})
-                    for contrast_name, left_arm, right_arm in contrast_plan:
-                        left_key = arm_series.get(
-                            (biological_condition, left_arm))
-                        right_key = arm_series.get(
-                            (biological_condition, right_arm))
-                        left_rates = rates.get((left_key, library), {})
-                        right_rates = rates.get((right_key, library), {})
-                        for barcode in sorted(set(left_rates) & set(right_rates)):
-                            yield {
-                                "library": library,
-                                "condition": biological_condition,
-                                "contrast": contrast_name,
-                                "barcode": barcode,
-                                "stratum": scrutiny.get(
-                                    barcode, {}).get("stratum", "unmapped"),
-                                "left_rate": left_rates[barcode],
-                                "right_rate": right_rates[barcode],
-                                "right_minus_left": (
-                                    right_rates[barcode] - left_rates[barcode]),
-                            }
-
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_arm_contracts.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "roster_basis", "candidate_set",
-             "plan_fingerprint", "assignment_path",
-             "receiver_lines", "ambient_candidates", "scrutiny_cells",
-             "context_path", "assignment_update_mode",
-             "assignment_score_basis", "n_expected_sources",
-             "n_observed_sources", "missing_sources", "unexpected_sources",
-             "profile_raw_total"],
-            contract_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_rate_metrics.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "roster_basis", "population_kind",
-             "population", "n_cells", "mean", "median", "q25", "q75",
-             "iqr"],
-            reconciliation_rate_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_receiver_identity_metrics.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "roster_basis", "receiver_identity",
-             "n_cells", "mean", "median", "q25", "q75", "iqr"],
-            receiver_identity_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_normalized_profiles.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "roster_basis", "source_label",
-             "raw_profile_value", "normalized_profile_fraction",
-             "profile_concentration", "raw_profile_total"],
-            profile_component_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_exact_donor_burden.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "roster_basis", "population",
-             "source_label", "n_cells", "mean_scoring_profile_mass",
-             "mean_exact_contam_burden", "fraction_of_mean_contam_burden",
-             "mean_total_contam_rate"],
-            donor_burden_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_planned_contrasts.tsv",
-            ["library", "condition", "contrast", "left_arm", "right_arm",
-             "left_arm_key", "right_arm_key", "population", "n_common",
-             "mean_delta", "median_delta", "median_absolute_delta",
-             "fraction_lower_in_right_arm"],
-            contrast_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_planned_contrast_cells.tsv",
-            ["library", "condition", "contrast", "barcode", "stratum",
-             "left_rate", "right_rate", "right_minus_left"],
-            iter_planned_contrast_cells(),
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_assignment_switch_audit.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "barcode", "stratum", "planned_identity", "input_identity",
-             "final_identity", "input_vs_planned_changed",
-             "final_vs_input_changed", "input_missing", "final_missing"],
-            iter_assignment_switch_audit(),
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_assignment_switch_summary.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "n_input", "n_final", "n_union",
-             "n_input_vs_planned_mismatch", "n_missing_planned_identity",
-             "n_final_vs_input_switch", "frozen_assignment_invariant"],
-            switch_summary_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "reconciliation_diagnostics.tsv",
-            ["library", "condition", "arm", "arm_key", "check", "status",
-             "observed", "expected", "details"],
-            diagnostic_rows,
-        )
-
-    # Paired descriptive deltas are produced only when the caller selected
-    # multiple conditions.  No baseline is added implicitly.
-    if len(conditions) > 1 and not four_arm_mode:
-        reference = spec.get("reference_condition")
-        if not reference:
-            reference = (
-                AMBIENT_PLOT_DEFAULT_CONDITION
-                if AMBIENT_PLOT_DEFAULT_CONDITION in conditions else conditions[0]
-            )
-        comparators = [condition for condition in conditions if condition != reference]
-        paired_rows = []
-        scatter_data = {condition: [[], []] for condition in comparators}
-        for condition in comparators:
-            for library in libraries:
-                reference_values = rates.get((reference, library), {})
-                condition_values = rates.get((condition, library), {})
-                common = sorted(set(reference_values) & set(condition_values))
-                if not common:
-                    continue
-                x_values = np.asarray([reference_values[key] for key in common], dtype=float)
-                y_values = np.asarray([condition_values[key] for key in common], dtype=float)
-                delta = y_values - x_values
-                correlation = (
-                    float(np.corrcoef(x_values, y_values)[0, 1])
-                    if len(common) > 1 and np.std(x_values) > 0 and np.std(y_values) > 0
-                    else math.nan
-                )
-                paired_rows.append({
-                    "reference_condition": reference,
-                    "condition": condition,
-                    "library": library,
-                    "n_common": len(common),
-                    "mean_delta": float(np.mean(delta)),
-                    "median_delta": float(np.median(delta)),
-                    "q25_delta": float(np.percentile(delta, 25)),
-                    "q75_delta": float(np.percentile(delta, 75)),
-                    "pearson_r": correlation,
-                })
-                # Bound figure size without changing the full-table statistics.
-                stride = max(1, int(math.ceil(len(common) / 2500)))
-                scatter_data[condition][0].extend(x_values[::stride].tolist())
-                scatter_data[condition][1].extend(y_values[::stride].tolist())
-
-        _ambient_atomic_tsv(
-            data_dir / "paired_reference_deltas.tsv",
-            ["reference_condition", "condition", "library", "n_common",
-             "mean_delta", "median_delta", "q25_delta", "q75_delta", "pearson_r"],
-            paired_rows,
-        )
-        if paired_rows:
-            paired_lookup = {
-                (row["condition"], int(row["library"])): float(row["median_delta"])
-                for row in paired_rows
-            }
-            if len(comparators) == 1:
-                comparator = comparators[0]
-                rows = [
-                    row for row in paired_rows
-                    if row["condition"] == comparator
-                ]
-                rows.sort(key=lambda row: int(row["library"]))
-                x = np.arange(len(rows))
-                values = np.asarray(
-                    [float(row["median_delta"]) for row in rows], dtype=float)
-                limit = max(
-                    0.05,
-                    1.25 * float(np.max(np.abs(values))) if values.size else 0.05,
-                )
-                colors = [
-                    "#CC6677" if value > 0 else
-                    "#4477AA" if value < 0 else "#777777"
-                    for value in values
-                ]
-                fig, ax = plt.subplots(
-                    figsize=(max(8.5, 0.34 * len(rows) + 3.5), 5.3))
-                ax.vlines(x, 0, values, color=colors, linewidth=2.0, alpha=0.8)
-                ax.scatter(x, values, color=colors, s=38, zorder=3)
-                ax.axhline(0, color="#333333", linewidth=0.9)
-                annotation_offset = 0.035 * limit
-                for position, value in zip(x, values):
-                    ax.text(
-                        position,
-                        value + (annotation_offset if value >= 0 else -annotation_offset),
-                        f"{value:+.3f}",
-                        ha="center",
-                        va="bottom" if value >= 0 else "top",
-                        fontsize=7,
-                    )
-                ax.set_ylim(-limit, limit)
-                ax.set_xticks(x)
-                ax.set_xticklabels(
-                    [f"lib{int(row['library'])}" for row in rows],
-                    rotation=90 if len(rows) > 12 else 0,
-                    fontsize=7,
-                )
-                ax.set_xlabel("Library")
-                ax.set_ylabel("Median contamination-rate change")
-                reference_item = series_by_key[reference]
-                comparator_item = series_by_key[comparator]
-                source_comparison = (
-                    reference_item["condition"] == comparator_item["condition"]
-                    and reference_item["assignment_source"]
-                    != comparator_item["assignment_source"]
-                )
-                if source_comparison:
-                    title = "Median contamination-rate change after identity reconciliation"
-                else:
-                    title = "Paired median contamination-rate change by library"
-                fig.suptitle(title, fontsize=13, fontweight="bold", y=0.97)
-                fig.text(
-                    0.5, 0.915,
-                    f"{condition_labels[comparator]} minus {condition_labels[reference]}",
-                    ha="center", fontsize=9,
-                )
-                ax.grid(axis="y", alpha=0.2)
-                fig.subplots_adjust(left=0.11, right=0.98, bottom=0.18, top=0.83)
-                save_figure(fig, overview_dir / "paired_reference_median_deltas")
-            else:
-                matrix = np.full((len(comparators), len(libraries)), np.nan)
-                for row_index, condition in enumerate(comparators):
-                    for column_index, library in enumerate(libraries):
-                        matrix[row_index, column_index] = paired_lookup.get(
-                            (condition, library), np.nan)
-                finite = np.abs(matrix[np.isfinite(matrix)])
-                limit = (
-                    max(0.05, float(np.percentile(finite, 95)))
-                    if finite.size else 0.1
-                )
-                cmap = matplotlib.colormaps.get_cmap("RdBu_r").copy()
-                cmap.set_bad("#E0E0E0")
-                masked = np.ma.masked_invalid(matrix)
-                fig, ax = plt.subplots(
-                    figsize=(max(10, 0.34 * len(libraries) + 4),
-                             max(4.5, 0.58 * len(comparators) + 2.5)))
-                image = ax.imshow(
-                    masked, aspect="auto", cmap=cmap,
-                    vmin=-limit, vmax=limit, interpolation="nearest")
-                if matrix.size <= 100:
-                    for row_index in range(matrix.shape[0]):
-                        for column_index in range(matrix.shape[1]):
-                            value = matrix[row_index, column_index]
-                            if np.isfinite(value):
-                                red, green, blue, _ = image.cmap(image.norm(value))
-                                luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
-                                ax.text(
-                                    column_index, row_index, f"{value:+.3f}",
-                                    ha="center", va="center", fontsize=7,
-                                    color="black" if luminance > 0.55 else "white",
-                                )
-                ax.set_xticks(range(len(libraries)))
-                ax.set_xticklabels(
-                    [f"lib{x}" for x in libraries],
-                    rotation=90 if len(libraries) > 12 else 0,
-                    fontsize=6,
-                )
-                ax.set_yticks(range(len(comparators)))
-                ax.set_yticklabels(
-                    [condition_labels[x] for x in comparators], fontsize=7)
-                ax.set_xlabel("Library")
-                ax.set_title(
-                    "Paired median contamination-rate change by library\n"
-                    f"Each row minus {condition_labels[reference]}")
-                fig.colorbar(
-                    image, ax=ax, label="Median contamination-rate change")
-                fig.subplots_adjust(left=0.17, right=0.94, bottom=0.18, top=0.86)
-                save_figure(fig, overview_dir / "paired_reference_median_deltas")
-
-            ncols = min(3, len(comparators))
-            nrows = int(math.ceil(len(comparators) / ncols))
-            fig, axes = plt.subplots(nrows, ncols,
-                                     figsize=(5.2 * ncols, 4.8 * nrows),
-                                     squeeze=False)
-            for panel, condition in enumerate(comparators):
-                ax = axes.ravel()[panel]
-                x_values = np.asarray(scatter_data[condition][0], dtype=float)
-                y_values = np.asarray(scatter_data[condition][1], dtype=float)
-                ax.scatter(x_values, y_values, s=2, alpha=0.12,
-                           color=condition_colors[condition], rasterized=True)
-                ax.plot([0, 1], [0, 1], "k--", linewidth=0.8, alpha=0.6)
-                ax.set_xlim(0, 1)
-                ax.set_ylim(0, 1)
-                ax.set_aspect("equal", adjustable="box")
-                ax.set_xlabel(condition_labels[reference])
-                ax.set_ylabel(condition_labels[condition])
-                ax.set_title(
-                    f"{condition_labels[condition]}\n"
-                    "paired cells across selected libraries",
-                    fontsize=8,
-                )
-            for panel in range(len(comparators), nrows * ncols):
-                axes.ravel()[panel].axis("off")
-            fig.suptitle(
-                "Paired cell contamination rates\n"
-                f"Reference: {condition_labels[reference]}"
-            )
-            fig.tight_layout(rect=[0, 0, 1, 0.96])
-            save_figure(fig, overview_dir / "paired_reference_scatter")
-
-    # When the same estimator condition was run from both original demux and
-    # reconciled identities, write the cell-level audit that answers whether
-    # corrected identities change the inferred ambient burden.  This is a
-    # comparison, not a ranking of estimator conditions.
-    identity_compare_rows = []
-    identity_summary_rows = []
-    changed_deltas = []
-    unchanged_deltas = []
-    for biological_condition in spec.get("conditions", []):
-        by_source = {
-            item["assignment_source"]: item["key"]
-            for item in series
-            if item["condition"] == biological_condition
-        }
-        if not {"demux", "reconciled"}.issubset(by_source):
-            continue
-        demux_key = by_source["demux"]
-        reconciled_key = by_source["reconciled"]
-        for library in libraries:
-            demux_rates = rates.get((demux_key, library), {})
-            reconciled_rates = rates.get((reconciled_key, library), {})
-            common = sorted(set(demux_rates) & set(reconciled_rates))
-            if not common:
-                continue
-            demux_prefix = prefixes[(demux_key, library)]
-            reconciled_prefix = prefixes[(reconciled_key, library)]
-            demux_ids = _ambient_load_assignment_file(
-                f"{demux_prefix}.assignments")
-            reconciled_ids = _ambient_load_assignment_file(
-                f"{reconciled_prefix}.assignments")
-            local_changed = []
-            local_unchanged = []
-            for barcode in common:
-                demux_identity = demux_ids.get(barcode, "")
-                reconciled_identity = reconciled_ids.get(barcode, "")
-                identity_changed = bool(
-                    demux_identity and reconciled_identity and
-                    demux_identity != reconciled_identity)
-                delta = reconciled_rates[barcode] - demux_rates[barcode]
-                target = local_changed if identity_changed else local_unchanged
-                target.append(delta)
-                identity_compare_rows.append({
-                    "library": library,
-                    "condition": biological_condition,
-                    "barcode": barcode,
-                    "demux_identity": demux_identity or "NA",
-                    "reconciled_identity": reconciled_identity or "NA",
-                    "identity_changed": int(identity_changed),
-                    "demux_contam_rate": demux_rates[barcode],
-                    "reconciled_contam_rate": reconciled_rates[barcode],
-                    "reconciled_minus_demux": delta,
-                    "absolute_rate_change": abs(delta),
-                })
-            changed_deltas.extend(local_changed)
-            unchanged_deltas.extend(local_unchanged)
-            identity_summary_rows.append({
-                "library": library,
-                "condition": biological_condition,
-                "n_common": len(common),
-                "n_identity_changed": len(local_changed),
-                "fraction_identity_changed": len(local_changed) / len(common),
-                "median_delta_changed": (
-                    float(np.median(local_changed)) if local_changed else math.nan),
-                "median_abs_delta_changed": (
-                    float(np.median(np.abs(local_changed)))
-                    if local_changed else math.nan),
-                "median_delta_unchanged": (
-                    float(np.median(local_unchanged))
-                    if local_unchanged else math.nan),
-                "median_abs_delta_unchanged": (
-                    float(np.median(np.abs(local_unchanged)))
-                    if local_unchanged else math.nan),
-            })
-    if identity_compare_rows:
-        _ambient_atomic_tsv(
-            data_dir / "identity_reconciliation_ambient_cells.tsv",
-            ["library", "condition", "barcode", "demux_identity",
-             "reconciled_identity", "identity_changed", "demux_contam_rate",
-             "reconciled_contam_rate", "reconciled_minus_demux",
-             "absolute_rate_change"],
-            identity_compare_rows,
-        )
-        _ambient_atomic_tsv(
-            data_dir / "identity_reconciliation_ambient_summary.tsv",
-            ["library", "condition", "n_common", "n_identity_changed",
-             "fraction_identity_changed", "median_delta_changed",
-             "median_abs_delta_changed", "median_delta_unchanged",
-             "median_abs_delta_unchanged"],
-            identity_summary_rows,
-        )
-        if changed_deltas or unchanged_deltas:
-            fig, ax = plt.subplots(figsize=(8, 5.5))
-            data = []
-            labels = []
-            if unchanged_deltas:
-                data.append(np.asarray(unchanged_deltas, dtype=float))
-                labels.append(f"Identity unchanged (n={len(unchanged_deltas):,})")
-            if changed_deltas:
-                data.append(np.asarray(changed_deltas, dtype=float))
-                labels.append(f"Identity corrected (n={len(changed_deltas):,})")
-            ax.violinplot(data, showmedians=True, showextrema=False)
-            ax.set_xticks(range(1, len(labels) + 1))
-            ax.set_xticklabels(labels)
-            ax.axhline(0, color="black", linewidth=0.8)
-            ax.set_ylabel("Reconciled - demux contamination rate")
-            ax.set_title("Ambient-rate sensitivity to identity reconciliation")
-            ax.grid(axis="y", alpha=0.2)
-            fig.tight_layout()
-            save_figure(
-                fig, overview_dir / "identity_reconciliation_rate_changes")
-
-    def draw_kde(
-            ax, values, color, linewidth=1.4, label=None, linestyle="-"):
-        # dict_values is iterable but NumPy does not coerce it directly.
-        values = np.asarray(list(values), dtype=float)
-        values = values[np.isfinite(values)]
-        if len(values) < 20:
-            return False
-        grid = np.linspace(0, 1, 400)
-        try:
-            density = gaussian_kde(values, bw_method="scott")(grid)
-            ax.plot(
-                grid, density, color=color, linewidth=linewidth,
-                label=label, linestyle=linestyle,
-            )
-        except Exception:
-            hist, edges = np.histogram(values, bins=40, range=(0, 1), density=True)
-            centers = 0.5 * (edges[:-1] + edges[1:])
-            ax.plot(
-                centers, hist, color=color, linewidth=linewidth,
-                label=label, linestyle=linestyle,
-            )
-        return True
-
-    # One readable small-multiple overlay shows every explicitly selected
-    # series in every library.  Five columns keeps the 40-library report at a
-    # useful panel size instead of shrinking labels into an eight-column grid.
-    if len(libraries) <= 2:
-        ncols = len(libraries)
-    else:
-        ncols = min(5, len(libraries))
-    nrows = int(math.ceil(len(libraries) / ncols))
-    fig, axes = plt.subplots(
-        nrows, ncols,
-        figsize=(max(8.5, 3.15 * ncols), max(5.5, 2.45 * nrows + 2.0)),
-        squeeze=False,
-    )
-    for panel, library in enumerate(libraries):
-        ax = axes.ravel()[panel]
-        plotted = 0
-        for condition in conditions:
-            key = (condition, library)
-            values = rates.get(key, {})
-            if four_arm_mode and values:
-                biological_condition = str(
-                    series_by_key[condition]["condition"])
-                common = four_arm_common.get(
-                    (biological_condition, library), set())
-                values = {
-                    barcode: values[barcode] for barcode in common
-                    if barcode in values
-                }
-            if values and draw_kde(
-                ax, values.values(), condition_colors[condition],
-                label=condition_labels[condition],
-                linestyle=condition_linestyles[condition],
-            ):
-                plotted += 1
-        ax.set_xlim(0, 1)
-        ax.set_yticks([])
-        ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
-        ax.tick_params(axis="x", labelsize=6)
-        ax.grid(axis="x", alpha=0.15)
-        ax.set_title(
-            f"lib{library} | {plotted}/"
-            f"{sum((condition, library) in rates for condition in conditions)} "
-            "applicable series", fontsize=8)
-        if panel % ncols == 0:
-            ax.set_ylabel("Density", fontsize=7)
-        if plotted == 0:
-            ax.text(0.5, 0.5, "No data", transform=ax.transAxes, ha="center")
-    for panel in range(len(libraries), nrows * ncols):
-        axes.ravel()[panel].axis("off")
-    legend = [
-        Line2D(
-            [0], [0], color=condition_colors[c], linewidth=2,
-            linestyle=condition_linestyles[c], label=condition_labels[c],
-        )
-        for c in conditions
-        if any((c, library) in rates for library in libraries)
-    ]
-    legend_ncol = min(4, len(conditions))
-    legend_rows = int(math.ceil(len(conditions) / legend_ncol))
-    if len(biological_conditions) == 1:
-        biological_condition = biological_conditions[0]
-        figure_title = (
-            f"{biological_labels[biological_condition]} ambient-RNA "
-            "contamination-rate KDEs"
-        )
-        scope_line = biological_condition
-    else:
-        figure_title = "Ambient-RNA contamination-rate KDEs"
-        scope_line = (
-            f"{len(biological_conditions)} selected estimator conditions"
-        )
-    scope_line += (
-        f"  •  {len(libraries)} selected "
-        f"{'library' if len(libraries) == 1 else 'libraries'}"
-    )
-    figure_width, figure_height = fig.get_size_inches()
-    fig.suptitle(
-        figure_title, fontsize=14, fontweight="bold",
-        y=1.0 - 0.18 / figure_height,
-    )
-    fig.text(
-        0.5, 1.0 - 0.48 / figure_height, scope_line,
-        ha="center", va="top", fontsize=8.5,
-    )
-    if len(legend) > 1:
-        fig.legend(
-            handles=legend, loc="upper center",
-            bbox_to_anchor=(0.5, 1.0 - 0.78 / figure_height),
-            ncol=legend_ncol, fontsize=7.5, frameon=False,
-        )
-        top_band_inches = 1.35 + 0.18 * (legend_rows - 1)
-    else:
-        top_band_inches = 1.15
-    axes_top = 1.0 - top_band_inches / figure_height
-    axes_bottom = 0.62 / figure_height
-    fig.supxlabel(
-        "Estimated contamination rate", y=0.16 / figure_height, fontsize=9)
-    fig.subplots_adjust(
-        left=0.55 / figure_width,
-        right=1.0 - 0.18 / figure_width,
-        bottom=axes_bottom, top=axes_top,
-        wspace=0.22, hspace=0.36,
-    )
-    save_figure(fig, kde_dir / "kde_all_libraries")
-
-    if four_arm_mode:
-        # Fixed-cell stratification: every curve in a panel uses exactly the
-        # same barcodes.  This prevents a changed cell roster from masquerading
-        # as a contamination-distribution shift.
-        strata = (
-            ("changed_target", "Changed / reassigned target cells"),
-            ("scrutinized_other", "Scrutinized but unchanged cells"),
-            ("background", "Background cells"),
-        )
-        library_columns = min(5, max(1, len(libraries)))
-        library_blocks = int(math.ceil(len(libraries) / library_columns))
-        nrows = len(biological_conditions) * len(strata) * library_blocks
-        fig, axes = plt.subplots(
-            nrows, library_columns,
-            figsize=(max(9.0, 3.15 * library_columns),
-                     max(7.0, 2.25 * nrows + 1.7)),
-            squeeze=False,
-        )
-        panel = 0
-        for biological_condition in biological_conditions:
-            for stratum, stratum_label in strata:
-                for block in range(library_blocks):
-                    for column in range(library_columns):
-                        library_index = block * library_columns + column
-                        ax = axes.ravel()[panel]
-                        panel += 1
-                        if library_index >= len(libraries):
-                            ax.axis("off")
-                            continue
-                        library = libraries[library_index]
-                        common = four_arm_common.get(
-                            (biological_condition, library), set())
-                        scrutiny = scrutiny_by_library.get(library, {})
-                        barcodes = sorted(
-                            barcode for barcode in common
-                            if scrutiny.get(barcode, {}).get("stratum") == stratum
-                        )
-                        plotted = 0
-                        for arm_key in IDENTITY_AMBIENT_ARM_ORDER:
-                            key = arm_series.get(
-                                (biological_condition, arm_key))
-                            values = rates.get((key, library), {})
-                            arm_values = [
-                                values[barcode] for barcode in barcodes
-                                if barcode in values
-                            ]
-                            if draw_kde(
-                                    ax, arm_values,
-                                    condition_colors.get(key, "#666666"),
-                                    label=condition_labels.get(key, arm_key),
-                                    linestyle=condition_linestyles.get(key, "-")):
-                                plotted += 1
-                        ax.set_xlim(0, 1)
-                        ax.set_yticks([])
-                        ax.set_xticks([0, 0.25, 0.5, 0.75, 1])
-                        ax.tick_params(axis="x", labelsize=6)
-                        ax.grid(axis="x", alpha=0.15)
-                        ax.set_title(
-                            f"lib{library} | {stratum_label}\n"
-                            f"fixed n={len(barcodes):,}", fontsize=7.5)
-                        if plotted == 0:
-                            message = (
-                                "KDE omitted\n(n < 20)" if barcodes
-                                else "No cells in stratum")
-                            ax.text(
-                                0.5, 0.5, message, transform=ax.transAxes,
-                                ha="center", va="center", fontsize=7,
-                            )
-                        if column == 0:
-                            ax.set_ylabel("Density", fontsize=7)
-        for unused in range(panel, nrows * library_columns):
-            axes.ravel()[unused].axis("off")
-        handles = [
-            Line2D(
-                [0], [0],
-                color=condition_colors[arm_series[(biological_conditions[0], arm_key)]],
-                linestyle=condition_linestyles[
-                    arm_series[(biological_conditions[0], arm_key)]],
-                linewidth=2,
-                label=IDENTITY_AMBIENT_ARMS[arm_key]["short_label"],
-            )
-            for arm_key in IDENTITY_AMBIENT_ARM_ORDER
-            if (biological_conditions[0], arm_key) in arm_series
-            and any(
-                (arm_series[(biological_conditions[0], arm_key)], library)
-                in rates for library in libraries)
-        ]
-        fig.suptitle(
-            "Reconciliation four-arm contamination KDEs by fixed cell stratum",
-            fontsize=14, fontweight="bold", y=0.995,
-        )
-        fig.legend(
-            handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.958),
-            ncol=min(4, len(handles)), fontsize=8, frameon=False,
-        )
-        fig.supxlabel("Estimated contamination rate", fontsize=9)
-        fig.subplots_adjust(
-            left=0.055, right=0.99, bottom=0.025, top=0.895,
-            wspace=0.22, hspace=0.58,
-        )
-        save_figure(fig, kde_dir / "reconciliation_arms_stratified")
-
-        # Planned contrast heatmap.  Rows are declared scientific contrasts
-        # and fixed populations; columns are libraries.  It is intentionally
-        # descriptive and does not rank conditions.
-        contrast_order = [
-            "roster_effect_demux", "assignment_effect_augmented",
-            "replacement_sensitivity", "combined_production_change",
-        ]
-        population_order = [
-            "full_library", "changed_target", "scrutinized_other", "background",
-        ]
-        contrast_lookup = {
-            (str(row["condition"]), str(row["contrast"]),
-             str(row["population"]), int(row["library"])):
-                finite_number(row["median_delta"])
-            for row in contrast_rows
-        }
-        row_keys = [
-            (biological_condition, contrast, population)
-            for biological_condition in biological_conditions
-            for contrast in contrast_order
-            for population in population_order
-            if any(
-                (biological_condition, contrast, population, library)
-                in contrast_lookup for library in libraries)
-        ]
-        if row_keys:
-            matrix = np.full((len(row_keys), len(libraries)), np.nan)
-            for row_index, (bio, contrast, population) in enumerate(row_keys):
-                for column_index, library in enumerate(libraries):
-                    matrix[row_index, column_index] = contrast_lookup.get(
-                        (bio, contrast, population, library), np.nan)
-            finite = np.abs(matrix[np.isfinite(matrix)])
-            limit = max(
-                0.02, float(np.percentile(finite, 95))
-                if finite.size else 0.1)
-            cmap = matplotlib.colormaps.get_cmap("RdBu_r").copy()
-            cmap.set_bad("#E0E0E0")
-            fig, ax = plt.subplots(
-                figsize=(max(9, 0.36 * len(libraries) + 5),
-                         max(7, 0.36 * len(row_keys) + 2.5)))
-            image = ax.imshow(
-                np.ma.masked_invalid(matrix), aspect="auto", cmap=cmap,
-                vmin=-limit, vmax=limit, interpolation="nearest")
-            if matrix.size <= 140:
-                for row_index in range(matrix.shape[0]):
-                    for column_index in range(matrix.shape[1]):
-                        value = matrix[row_index, column_index]
-                        if np.isfinite(value):
-                            ax.text(
-                                column_index, row_index, f"{value:+.3f}",
-                                ha="center", va="center", fontsize=6,
-                            )
-            ax.set_xticks(range(len(libraries)))
-            ax.set_xticklabels(
-                [f"lib{x}" for x in libraries],
-                rotation=90 if len(libraries) > 12 else 0, fontsize=7)
-            ax.set_yticks(range(len(row_keys)))
-            ax.set_yticklabels([
-                f"{biological_labels[bio]} | {contrast} | {population}"
-                for bio, contrast, population in row_keys
-            ], fontsize=6.5)
-            ax.set_title(
-                "Planned reconciliation contrasts\n"
-                "Median paired contamination-rate delta (right arm − left arm)")
-            fig.colorbar(image, ax=ax, label="Median paired Δc")
-            fig.tight_layout()
-            save_figure(
-                fig, overview_dir / "reconciliation_planned_contrasts")
-
-        # Freeze-assignment audit remains visible even when all expected bars
-        # are zero; a zero-only panel is the desired all-clear result.
-        if switch_summary_rows:
-            rows = sorted(
-                switch_summary_rows,
-                key=lambda row: (
-                    int(row["library"]), str(row["condition"]),
-                    str(row["arm"])),
-            )
-            labels = [
-                f"lib{row['library']} {row['arm']}" for row in rows]
-            x = np.arange(len(rows))
-            planned = np.asarray([
-                int(row["n_input_vs_planned_mismatch"]) for row in rows])
-            frozen = np.asarray([
-                int(row["n_final_vs_input_switch"]) for row in rows])
-            if int(planned.sum()) == 0 and int(frozen.sum()) == 0:
-                fig, ax = plt.subplots(figsize=(8.5, 3.8))
-                ax.axis("off")
-                ax.text(
-                    0.5, 0.62, "PASS", ha="center", va="center",
-                    fontsize=30, fontweight="bold", color="#228833",
-                    transform=ax.transAxes)
-                ax.text(
-                    0.5, 0.38,
-                    f"0 assignment discrepancies across {len(rows)} arm/library checks",
-                    ha="center", va="center", fontsize=12,
-                    transform=ax.transAxes)
-                ax.set_title(
-                    "Reconciliation four-arm assignment-switch audit",
-                    pad=14)
-            else:
-                fig, ax = plt.subplots(
-                    figsize=(max(9, 0.42 * len(rows) + 4), 5.5))
-                width = 0.38
-                ax.bar(
-                    x - width / 2, planned, width,
-                    label="Input vs planned-basis mismatch", color="#CCBB44")
-                ax.bar(
-                    x + width / 2, frozen, width,
-                    label="Estimator final vs frozen input switch", color="#CC6677")
-                ax.axhline(0, color="#333333", linewidth=0.8)
-                ax.set_xticks(x)
-                ax.set_xticklabels(
-                    labels, rotation=90 if len(labels) > 8 else 20,
-                    ha="right", fontsize=7)
-                ax.set_ylabel("Number of assignment discrepancies")
-                ax.set_title("Reconciliation four-arm assignment-switch audit")
-                ax.legend(frameon=False, fontsize=8)
-                ax.grid(axis="y", alpha=0.2)
-            fig.tight_layout()
-            save_figure(
-                fig, overview_dir / "reconciliation_assignment_switch_audit")
-
-    # Transposed view: one condition per file, all libraries as panels.
-    for condition in conditions:
-        available = [library for library in libraries if (condition, library) in rates]
-        if not available:
-            continue
-        ncols = min(5, max(1, len(available)))
-        nrows = int(math.ceil(len(available) / ncols))
-        fig, axes = plt.subplots(
-            nrows, ncols,
-            figsize=(max(8.0, 3.1 * ncols), max(5.0, 2.45 * nrows + 1.25)),
-            squeeze=False,
-        )
-        for panel, library in enumerate(available):
-            ax = axes.ravel()[panel]
-            values = np.asarray(list(rates[(condition, library)].values()), dtype=float)
-            draw_kde(
-                ax, values, condition_colors[condition], linewidth=1.5,
-                linestyle=condition_linestyles[condition],
-            )
-            ax.set_xlim(0, 1)
-            ax.set_yticks([])
-            ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
-            ax.tick_params(axis="x", labelsize=6)
-            ax.grid(axis="x", alpha=0.15)
-            ax.set_title(f"lib{library} | n={len(values):,} | med={np.median(values):.3f}", fontsize=7.5)
-            if panel % ncols == 0:
-                ax.set_ylabel("Density", fontsize=7)
-        for panel in range(len(available), nrows * ncols):
-            axes.ravel()[panel].axis("off")
-        item = series_by_key[condition]
-        series_title = condition_labels[condition]
-        if len(biological_conditions) > 1:
-            series_title = (
-                f"{biological_labels[item['condition']]} | {series_title}"
-            )
-        figure_width, figure_height = fig.get_size_inches()
-        fig.suptitle(
-            f"{series_title}\nContamination-rate KDE by library",
-            fontsize=13, fontweight="bold",
-            y=1.0 - 0.14 / figure_height,
-        )
-        fig.supxlabel(
-            "Estimated contamination rate", y=0.15 / figure_height,
-            fontsize=9,
-        )
-        fig.subplots_adjust(
-            left=0.55 / figure_width,
-            right=1.0 - 0.18 / figure_width,
-            bottom=0.60 / figure_height,
-            top=1.0 - 1.15 / figure_height,
-            wspace=0.22, hspace=0.36,
-        )
-        save_figure(fig, per_condition_dir / f"{_ambient_condition_slug(condition)}_kde")
-
-    # Multi-library QC overview.  A heatmap is intentionally omitted for very
-    # small selections, where one or two colored rectangles look quantitative
-    # but communicate less than the metrics TSV and KDE/paired plots.
-    metric_by_key = {(row["condition"], int(row["library"])): row for row in metrics_rows}
-    ready_libraries = [
-        library for library in libraries
-        if any((condition, library) in metric_by_key for condition in conditions)
-    ]
-    qc_stem = overview_dir / "ambient_rate_qc_heatmaps"
-    if len(ready_libraries) < 4:
-        skip_figure(
-            qc_stem,
-            "requires at least four libraries; use ambient_rate_metrics.tsv "
-            "and the KDE/paired plots for small selections",
-        )
-    else:
-        def observed_upper(field, floor):
-            values = [
-                float(row[field]) for row in metrics_rows
-                if math.isfinite(float(row.get(field, math.nan)))
-            ]
-            if not values:
-                return floor
-            return min(1.0, max(floor, 1.10 * float(np.percentile(values, 98))))
-
-        panels = [
-            ("Median contamination rate", "median", "viridis",
-             0.0, observed_upper("median", 0.30), ".2f"),
-            ("Interquartile range", "iqr", "YlGnBu",
-             0.0, observed_upper("iqr", 0.20), ".2f"),
-            ("Cells with finite standard error", "frac_se_finite", "RdYlGn",
-             0.0, 1.0, ".2f"),
-            ("Median positive standard error", "median_se_nonzero", "magma",
-             0.0, observed_upper("median_se_nonzero", 0.15), ".2f"),
-        ]
-        fig, axes = plt.subplots(
-            2, 2,
-            figsize=(max(13, 0.34 * len(ready_libraries) + 6),
-                     max(8, 0.48 * len(conditions) + 5)),
-            squeeze=False,
-        )
-        for ax, (title, field, cmap_name, vmin, vmax, fmt) in zip(
-                axes.ravel(), panels):
-            matrix = np.full(
-                (len(conditions), len(ready_libraries)), np.nan)
-            for row_index, condition in enumerate(conditions):
-                for column_index, library in enumerate(ready_libraries):
-                    row = metric_by_key.get((condition, library))
-                    if row:
-                        value = row.get(field, math.nan)
-                        matrix[row_index, column_index] = (
-                            float(value) if value is not None else np.nan)
-            cmap = matplotlib.colormaps.get_cmap(cmap_name).copy()
-            cmap.set_bad("#E0E0E0")
-            image = ax.imshow(
-                np.ma.masked_invalid(matrix), aspect="auto", cmap=cmap,
-                vmin=vmin, vmax=vmax, interpolation="nearest",
-            )
-            if matrix.size <= 120 and len(ready_libraries) <= 20:
-                annotation_size = 7 if matrix.size <= 60 else 5.5
-                for row_index in range(matrix.shape[0]):
-                    for column_index in range(matrix.shape[1]):
-                        value = matrix[row_index, column_index]
-                        if np.isfinite(value):
-                            red, green, blue, _ = image.cmap(image.norm(value))
-                            luminance = (
-                                0.2126 * red + 0.7152 * green + 0.0722 * blue)
-                            ax.text(
-                                column_index, row_index, format(value, fmt),
-                                ha="center", va="center",
-                                fontsize=annotation_size,
-                                color="black" if luminance > 0.55 else "white",
-                            )
-            ax.set_xticks(range(len(ready_libraries)))
-            ax.set_xticklabels(
-                [f"lib{x}" for x in ready_libraries],
-                rotation=90 if len(ready_libraries) > 12 else 0,
-                fontsize=6,
-            )
-            ax.set_yticks(range(len(conditions)))
-            ax.set_yticklabels(
-                [condition_labels[x] for x in conditions], fontsize=7)
-            ax.set_xlabel("Library", fontsize=8)
-            ax.set_title(title, fontsize=10, fontweight="bold")
-            fig.colorbar(image, ax=ax, fraction=0.03, pad=0.02)
-        fig.suptitle(
-            "Ambient-RNA contamination QC across selected libraries",
-            fontsize=14, fontweight="bold", y=0.985,
-        )
-        fig.text(
-            0.5, 0.025,
-            "Gray = missing. SE coverage is the fraction of rate-bearing "
-            "cells with a finite standard error.",
-            ha="center", fontsize=8,
-        )
-        fig.subplots_adjust(
-            left=0.15, right=0.95, bottom=0.12, top=0.91,
-            wspace=0.32, hspace=0.42,
-        )
-        save_figure(fig, qc_stem)
-
-    # The former standalone SE page duplicated information and concealed
-    # missing-SE coverage.  Its useful metric now lives in the QC overview.
-    skip_figure(
-        overview_dir / "contamination_se_diagnostics",
-        "retired: finite-SE coverage and median positive SE are in "
-        "ambient_rate_qc_heatmaps",
-    )
-
-    # Per-library medians use a small-run paired-point fallback.  A one-value
-    # boxplot is not a distribution; connected points make the actual
-    # demux/reconciled comparison explicit instead.
-    box_series = []
-    for condition in conditions:
-        values = [
-            (library, float(metric_by_key[(condition, library)]["median"]))
-            for library in libraries if (condition, library) in metric_by_key
-        ]
-        if values:
-            box_series.append((condition, values))
-    median_stem = overview_dir / "library_median_distributions"
-    all_medians = [value for _, values in box_series for _, value in values]
-    if not all_medians or (len(ready_libraries) < 3 and len(box_series) < 2):
-        skip_figure(
-            median_stem,
-            "a distribution needs at least three libraries, or two plotted "
-            "series for the small-run paired-point view",
-        )
-    elif len(ready_libraries) < 3:
-        fig, ax = plt.subplots(
-            figsize=(max(8.0, 1.65 * len(box_series) + 3.5), 5.6))
-        x = np.arange(len(box_series))
-        by_library = {}
-        for series_index, (condition, values) in enumerate(box_series):
-            for library, value in values:
-                by_library.setdefault(library, []).append(
-                    (series_index, value, condition))
-        for library, points in sorted(by_library.items()):
-            points.sort()
-            ax.plot(
-                [point[0] for point in points],
-                [point[1] for point in points],
-                color="#999999", linewidth=1.1, alpha=0.75, zorder=1,
-            )
-            for series_index, value, condition in points:
-                ax.scatter(
-                    series_index, value, s=55,
-                    color=condition_colors[condition], zorder=3,
-                )
-                if sum(len(values) for _, values in box_series) <= 12:
-                    ax.annotate(
-                        f"lib{library}: {value:.3f}",
-                        (series_index, value), xytext=(0, 7),
-                        textcoords="offset points", ha="center", fontsize=7,
-                    )
-        ax.set_xticks(x)
-        ax.set_xticklabels(
-            [condition_labels[condition] for condition, _ in box_series],
-            rotation=18 if len(box_series) > 3 else 0,
-            ha="right" if len(box_series) > 3 else "center",
-        )
-        upper = min(1.0, max(0.30, 1.15 * max(all_medians)))
-        ax.set_ylim(0, upper)
-        ax.set_ylabel("Per-library median contamination rate")
-        ax.set_title(
-            "Per-library median contamination rate by plotted series",
-            pad=18,
-        )
-        ax.text(
-            0.5, 1.01, "Connected points represent the same library",
-            transform=ax.transAxes, ha="center", va="bottom", fontsize=8,
-        )
-        ax.grid(axis="y", alpha=0.2)
-        fig.subplots_adjust(left=0.13, right=0.98, bottom=0.18, top=0.84)
-        save_figure(fig, median_stem)
-    else:
-        fig, ax = plt.subplots(
-            figsize=(max(9.0, 0.25 * len(ready_libraries) + 6),
-                     max(5.0, 0.62 * len(box_series) + 2.5)))
-        box_values = [
-            [value for _, value in values] for _, values in box_series
-        ]
-        box_labels = [
-            f"{condition_labels[condition]} (n={len(values)})"
-            for condition, values in box_series
-        ]
-        try:
-            matplotlib_version = tuple(
-                int(part) for part in matplotlib.__version__.split(".")[:2])
-        except (TypeError, ValueError):
-            matplotlib_version = (0, 0)
-        label_argument = (
-            {"tick_labels": box_labels}
-            if matplotlib_version >= (3, 9)
-            else {"labels": box_labels}
-        )
-        boxes = ax.boxplot(
-            box_values, vert=False, patch_artist=True, showfliers=False,
-            **label_argument,
-        )
-        for patch, (condition, _) in zip(boxes["boxes"], box_series):
-            patch.set_facecolor(condition_colors[condition])
-            patch.set_alpha(0.55)
-        for index, (_, values) in enumerate(box_series, start=1):
-            offsets = (
-                np.linspace(-0.12, 0.12, len(values))
-                if len(values) > 1 else np.array([0.0])
-            )
-            ax.scatter(
-                [value for _, value in values], index + offsets,
-                s=14, color="#222222", alpha=0.58, zorder=3,
-            )
-        upper = min(1.0, max(0.30, 1.15 * max(all_medians)))
-        ax.set_xlim(0, upper)
-        ax.invert_yaxis()
-        ax.set_xlabel("Per-library median contamination rate")
-        ax.set_title("Distribution of per-library median contamination rates")
-        ax.grid(axis="x", alpha=0.2)
-        fig.subplots_adjust(left=0.24, right=0.98, bottom=0.13, top=0.90)
-        save_figure(fig, median_stem)
-
-    # Profile figures and descriptive L1 distances.  The first selected
-    # condition with assignments supplies Model A/B; there is no hidden
-    # IND_BASE dependency.
-    profile_distance_rows = []
-    species_colors = {"H": "#4477AA", "C": "#EE6677", "B": "#228833", "O": "#CCBB44", "Hy": "#AA3377"}
-
-    def stacked_profile_figure(
-            rows, title, xlabel, colors=None, x_upper=1.0):
-        components = sorted(set().union(*(profile.keys() for _, profile in rows)))
-        fig, ax = plt.subplots(figsize=(11, max(4, 0.48 * len(rows) + 1.8)))
-        left = np.zeros(len(rows))
-        cmap = matplotlib.colormaps.get_cmap("tab20")
-        for index, component in enumerate(components):
-            values = np.array([profile.get(component, 0.0) for _, profile in rows])
-            color = (colors or {}).get(component, cmap(index % 20))
-            ax.barh(np.arange(len(rows)), values, left=left, height=0.72, color=color, label=component)
-            left += values
-        ax.set_yticks(np.arange(len(rows)))
-        ax.set_yticklabels([label for label, _ in rows], fontsize=7)
-        ax.set_xlim(0, x_upper)
-        ax.invert_yaxis()
-        ax.set_xlabel(xlabel)
-        ax.set_title(title, fontweight="bold")
-        ax.legend(loc="center left", bbox_to_anchor=(1.01, 0.5), fontsize=6, ncol=1 if len(components) < 16 else 2)
-        ax.grid(axis="x", alpha=0.15)
-        fig.tight_layout()
-        return fig
-
-    for library in libraries:
-        demux_dir = (
-            Path(spec["mapping_root"])
-            / f"{spec.get('library_prefix', 'Tet_2025_Multiome-RNA_')}{library}"
-            / spec.get("demux_subdir", "demux_nomito")
-        )
-        assignment_map = {}
-        for condition in conditions:
-            assignment_map = assignments.get((condition, library), {})
-            if assignment_map:
-                break
-        if not assignment_map:
-            assignment_map, _ = _ambient_load_assignments(
-                str(demux_dir / f"lib{library}_demuxed")
-            )
-        model_a = _ambient_assignment_profile(assignment_map, equal_identities=True)
-        model_b = _ambient_assignment_profile(assignment_map, equal_identities=False)
-        empty_individual = _ambient_load_two_column_profile(
-            demux_dir / f"lib{library}_raw.contam_prof_empty"
-        )
-        empty_species = _ambient_load_two_column_profile(
-            demux_dir / f"lib{library}_raw.species_prof_empty"
-        )
-
-        individual_rows = []
-        if model_a and not four_arm_mode:
-            individual_rows.append(("Model A (equal identities)", model_a))
-        if model_b and not four_arm_mode:
-            individual_rows.append(("Model B (cell proportional)", model_b))
-        if empty_individual and not four_arm_mode:
-            individual_rows.append(("Empty drops", empty_individual))
-        n_individual_conditions = 0
-        for condition in conditions:
-            profile = individual_profiles.get((condition, library), {})
-            if not profile:
-                profile = _ambient_expand_species_profile(
-                    species_profiles.get((condition, library), {}), model_b
-                )
-            if profile:
-                individual_rows.append((condition_labels[condition], profile))
-                n_individual_conditions += 1
-                if not four_arm_mode:
-                    profile_distance_rows.append({
-                        "condition": condition,
-                        "library": library,
-                        "resolution": "individual",
-                        "l1_model_a": _ambient_profile_l1(profile, model_a),
-                        "l1_model_b": _ambient_profile_l1(profile, model_b),
-                        "l1_empty_drops": _ambient_profile_l1(
-                            profile, empty_individual),
-                    })
-        if n_individual_conditions:
-            fig = stacked_profile_figure(
-                individual_rows,
-                (f"lib{library}: reconciliation-arm normalized ambient "
-                 "profile fractions" if four_arm_mode else
-                 f"lib{library}: individual ambient profile"),
-                ("Normalized profile fraction (composition, not absolute burden)"
-                 if four_arm_mode else "Ambient fraction"),
-            )
-            save_figure(fig, profile_dir / f"lib{library}_ambient_profiles")
-
-        if four_arm_mode:
-            population_labels = {
-                "full_library": "all fixed-common cells",
-                "changed_target": "changed target cells",
-                "scrutinized_other": "scrutinized unchanged cells",
-                "background": "background cells",
-            }
-            burden_lookup = {}
-            arm_label_lookup = {}
-            for row in donor_burden_rows:
-                if int(row["library"]) != library:
-                    continue
-                row_key = (str(row["series_key"]), str(row["population"]))
-                burden_lookup.setdefault(row_key, {})[
-                    str(row["source_label"])] = float(
-                        row["mean_exact_contam_burden"])
-                arm_label_lookup[str(row["series_key"])] = (
-                    f"{row['arm']} {row['assignment_basis']}/"
-                    f"{row['roster_basis']}")
-            burden_rows_for_plot = []
-            for condition in conditions:
-                if series_by_key[condition].get("arm") not in {
-                        "A", "B", "C", "D"}:
-                    continue
-                for population in (
-                        "full_library", "changed_target",
-                        "scrutinized_other", "background"):
-                    profile = burden_lookup.get((condition, population), {})
-                    if profile:
-                        burden_rows_for_plot.append((
-                            f"{arm_label_lookup.get(condition, condition)} | "
-                            f"{population_labels[population]}",
-                            profile,
-                        ))
-            if burden_rows_for_plot:
-                burden_upper = min(
-                    1.0,
-                    max(
-                        0.05,
-                        1.10 * max(
-                            sum(profile.values())
-                            for _, profile in burden_rows_for_plot
-                        ),
-                    ),
-                )
-                fig = stacked_profile_figure(
-                    burden_rows_for_plot,
-                    f"lib{library}: exact donor-specific ambient burden",
-                    "Mean c × cell-specific scoring-profile mass",
-                    x_upper=burden_upper,
-                )
-                save_figure(
-                    fig,
-                    profile_dir /
-                    f"lib{library}_reconciliation_exact_donor_burden",
-                )
-
-        model_a_species = _ambient_profile_to_species(model_a)
-        model_b_species = _ambient_profile_to_species(model_b)
-        species_rows = []
-        if model_a_species and not four_arm_mode:
-            species_rows.append(("Model A (equal identities)", model_a_species))
-        if model_b_species and not four_arm_mode:
-            species_rows.append(("Model B (cell proportional)", model_b_species))
-        if empty_species and not four_arm_mode:
-            species_rows.append(("Empty drops", empty_species))
-        n_species_conditions = 0
-        for condition in conditions:
-            profile = species_profiles.get((condition, library), {})
-            if not profile:
-                profile = _ambient_profile_to_species(
-                    individual_profiles.get((condition, library), {})
-                )
-            else:
-                profile = _ambient_profile_to_species(profile)
-            if profile:
-                species_rows.append((condition_labels[condition], profile))
-                n_species_conditions += 1
-                if not four_arm_mode:
-                    profile_distance_rows.append({
-                        "condition": condition,
-                        "library": library,
-                        "resolution": "species",
-                        "l1_model_a": _ambient_profile_l1(
-                            profile, model_a_species),
-                        "l1_model_b": _ambient_profile_l1(
-                            profile, model_b_species),
-                        "l1_empty_drops": _ambient_profile_l1(
-                            profile, empty_species),
-                    })
-        if n_species_conditions:
-            fig = stacked_profile_figure(
-                species_rows,
-                f"lib{library}: species-level ambient profile",
-                "Ambient fraction",
-                colors=species_colors,
-            )
-            save_figure(fig, profile_dir / f"lib{library}_species_profiles")
-
-    _ambient_atomic_tsv(
-        data_dir / "ambient_profile_distances.tsv",
-        ["condition", "library", "resolution", "l1_model_a", "l1_model_b", "l1_empty_drops"],
-        profile_distance_rows,
-    )
-
-    gate_stem = overview_dir / "geometry_gate_real_library_overview"
-    gate_table = data_dir / "geometry_gate_by_library.tsv"
-    if gate_rows:
-        _ambient_atomic_tsv(
-            gate_table,
-            ["condition", "library", "n_rows", "n_triggered",
-             "fraction_triggered", "mean_selected_minus_base_c",
-             "mean_selected_minus_base_c_triggered", "audit_path"],
-            gate_rows,
-        )
-        if sum(int(row["n_triggered"]) for row in gate_rows) == 0:
-            skip_figure(
-                gate_stem,
-                "no geometry-gate activations in the selected libraries; "
-                "see geometry_gate_by_library.tsv for the all-clear record",
-            )
-        else:
-            fig, axes = plt.subplots(
-                2, 1,
-                figsize=(max(10, 0.38 * len(gate_rows) + 4), 8.2),
-                sharex=True,
-            )
-            labels = [
-                f"lib{row['library']}"
-                if len(set(x["condition"] for x in gate_rows)) == 1
-                else (
-                    f"{condition_labels.get(row['condition'], row['condition'])} "
-                    f"| lib{row['library']}"
-                )
-                for row in gate_rows
-            ]
-            colors = [
-                condition_colors.get(row["condition"], "#4477AA")
-                for row in gate_rows
-            ]
-            x = np.arange(len(gate_rows))
-            fractions = np.asarray(
-                [float(row["fraction_triggered"]) for row in gate_rows])
-            fraction_bars = axes[0].bar(x, fractions, color=colors, alpha=0.82)
-            axes[0].set_ylim(0, 1)
-            axes[0].set_ylabel("Fraction gate-triggered")
-            axes[0].set_title("Geometry-gate activation")
-            for bar, row, value in zip(fraction_bars, gate_rows, fractions):
-                axes[0].text(
-                    bar.get_x() + bar.get_width() / 2,
-                    min(0.98, value + 0.025),
-                    f"{int(row['n_triggered'])}/{int(row['n_rows'])}",
-                    ha="center", va="bottom", fontsize=7,
-                )
-
-            movements = np.asarray([
-                float(row.get(
-                    "mean_selected_minus_base_c_triggered", math.nan))
-                for row in gate_rows
-            ])
-            finite_movements = np.abs(movements[np.isfinite(movements)])
-            movement_limit = (
-                max(0.05, 1.20 * float(finite_movements.max()))
-                if finite_movements.size else 0.05
-            )
-            movement_values = np.nan_to_num(movements, nan=0.0)
-            movement_bars = axes[1].bar(
-                x, movement_values, color=colors, alpha=0.82)
-            axes[1].axhline(0, color="#333333", linewidth=0.9)
-            axes[1].set_ylim(-movement_limit, movement_limit)
-            axes[1].set_ylabel("Mean selected c − base c\n(triggered cells)")
-            axes[1].set_xticks(x)
-            axes[1].set_xticklabels(
-                labels, rotation=90 if len(labels) > 8 else 20,
-                ha="right", fontsize=7,
-            )
-            for bar, value in zip(movement_bars, movements):
-                if np.isfinite(value):
-                    offset = 0.025 * movement_limit
-                    axes[1].text(
-                        bar.get_x() + bar.get_width() / 2,
-                        value + (offset if value >= 0 else -offset),
-                        f"{value:+.3f}", ha="center",
-                        va="bottom" if value >= 0 else "top", fontsize=7,
-                    )
-            for ax in axes:
-                ax.grid(axis="y", alpha=0.2)
-            fig.suptitle(
-                "Observed CK geometry-gate behavior",
-                fontsize=14, fontweight="bold", y=0.98,
-            )
-            fig.subplots_adjust(
-                left=0.12, right=0.98, bottom=0.20, top=0.88, hspace=0.38)
-            save_figure(fig, gate_stem)
-    else:
-        if gate_table.is_file() or gate_table.is_symlink():
-            gate_table.unlink()
-        skip_figure(
-            gate_stem,
-            "no geometry-gate audit data were available for this selection",
-        )
-
-    # Combine per-task contam.R status without making R plots a gate for Python.
-    status_rows = []
-    for status_path in sorted((plot_root / "contam_r" / "status").glob("*.tsv")):
-        with status_path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
-            for row in csv.DictReader(handle, delimiter="\t"):
-                try:
-                    selected_library = int(str(
-                        row.get("library", "")).removeprefix("lib"))
-                except ValueError:
-                    continue
-                if (selected_library in set(libraries) and
-                        str(row.get("series_key", "")) in set(conditions)):
-                    status_rows.append(row)
-    _ambient_atomic_tsv(
-        data_dir / "contam_r_status.tsv",
-        ["library", "condition", "assignment_source", "series_key",
-         "status", "reason", "source_prefix"],
-        status_rows,
-    )
-
-    _ambient_atomic_tsv(
-        data_dir / "plot_decisions.tsv",
-        ["figure", "status", "reason"],
-        plot_decisions,
-    )
-    _ambient_atomic_tsv(
-        data_dir / "plot_manifest.tsv",
-        ["path"],
-        ({"path": path} for path in sorted(generated)),
-    )
-    if four_arm_mode and four_arm_hard_failures:
-        unique_failures = _ambient_unique(four_arm_hard_failures)
-        raise RuntimeError(
-            "four-arm AMBIENT_PLOTS validation failed: "
-            + "; ".join(unique_failures[:12])
-            + (f"; plus {len(unique_failures) - 12} more"
-               if len(unique_failures) > 12 else "")
-        )
-    print(f"AMBIENT_PLOTS wrote {len(generated)} figure files under {plot_root}")
+    """Compatibility entry; implementation: ambient_figures.ambient_run_python_plot_worker."""
+    return ambient_figures.ambient_run_python_plot_worker(spec_path)
 
 
 # =============================================================================
@@ -17916,7 +6684,7 @@ def diagnose(libs, cond_list, condition_selection_label, het_enabled=False):
     # Binary availability
     print("--- Binaries ---")
     for bname in ["demux_parallel", "tet_ambient_profile", "tet_contam_estimate"]:
-        bpath = os.path.join(SOFTWARE_BIN, bname)
+        bpath = os.path.join(TET_MITO_BIN if bname == "mt_fusion_ratio" else SOFTWARE_BIN, bname)
         status = "✅" if os.path.isfile(bpath) else "❌"
         print(f"  {status} {bname}: {bpath}")
     print()
@@ -18271,7 +7039,7 @@ def preflight_validate(lib_nums, cond_list, stages, args=None):
     if "IDENTITY_SCORE" in stages:
         required_bins.append("tetra_score_calls")
     for bname in required_bins:
-        bpath = os.path.join(SOFTWARE_BIN, bname)
+        bpath = os.path.join(TET_MITO_BIN if bname == "mt_fusion_ratio" else SOFTWARE_BIN, bname)
         if not os.path.isfile(bpath):
             failures.append(f"Binary missing: {bpath}")
         elif not os.access(bpath, os.X_OK):
@@ -18373,7 +7141,7 @@ def preflight_validate(lib_nums, cond_list, stages, args=None):
 
     if ("MT_FUSION" in stages and args is not None and
             args.mt_rna_ambient_condition):
-        mt_binary = os.path.join(SOFTWARE_BIN, "mt_fusion_ratio")
+        mt_binary = os.path.join(TET_MITO_BIN, "mt_fusion_ratio")
         if os.path.isfile(mt_binary) and os.access(mt_binary, os.X_OK):
             try:
                 capability = subprocess.run(
@@ -19453,7 +8221,7 @@ def run(args):
     # Resolve stages
     if args.stage:
         stages = {stage.strip() for stage in args.stage.upper().split(",") if stage.strip()}
-        valid_stages = {"CLEANUP_RESULTS", "CONDF", "DEMUX", "ATAC_DEMUX", JOINT_DOUBLET_STAGE, "EMPTY_DROPS", "CONTAM", "GEX_AMBIENT", "AMBIENT_PLOTS", "AMBIENT_VALIDATE", "AMBIENT_SWAP_TEST", "PLOIDY_NN", "TETRA_REFINE", "POSTHOC", "POSTHOC_SUMMARY", "UNEXPECTED_COMPONENT_NN", "HYBRID", "IDENTITY_SCORE", "IDENTITY_SCORE_AGGREGATE_ONLY", CANDIDATE_AXIS_STAGE, IDENTITY_READINESS_STAGE, IDENTITY_FILL_MISSING_STAGE, "IDENTITY_RECONCILIATION", "IDENTITY_FINAL_EVIDENCE", "IDENTITY_FINAL_EVIDENCE_ONLY", "IDENTITY_FINALIZE_ONLY", "IDENTITY_RECONCILE_ONLY", "MT_FUSION", "MT_POPULATION"}
+        valid_stages = {"ATAC_REFRESH", "CLEANUP_RESULTS", "CONDF", "DEMUX", "ATAC_DEMUX", JOINT_DOUBLET_STAGE, "EMPTY_DROPS", "CONTAM", "GEX_AMBIENT", "AMBIENT_PLOTS", "AMBIENT_VALIDATE", "AMBIENT_SWAP_TEST", "PLOIDY_NN", "TETRA_REFINE", "POSTHOC", "POSTHOC_SUMMARY", "UNEXPECTED_COMPONENT_NN", "HYBRID", "IDENTITY_SCORE", "IDENTITY_SCORE_AGGREGATE_ONLY", CANDIDATE_AXIS_STAGE, IDENTITY_READINESS_STAGE, IDENTITY_FILL_MISSING_STAGE, "IDENTITY_RECONCILIATION", "IDENTITY_FINAL_EVIDENCE", "IDENTITY_FINAL_EVIDENCE_ONLY", "IDENTITY_FINALIZE_ONLY", "IDENTITY_RECONCILE_ONLY", "MT_FUSION", "MT_POPULATION"}
         bad_stages = stages - valid_stages
         if bad_stages:
             print(f"❌ Unknown stages: {bad_stages}. Valid: {', '.join(sorted(valid_stages))}")
@@ -19462,6 +8230,12 @@ def run(args):
         stages = {"CONDF", "DEMUX", "CONTAM"}
         if any(c.get("needs_empty_drops") for c in cond_list):
             stages.add("EMPTY_DROPS")
+
+    if "ATAC_REFRESH" in stages:
+        if stages != {"ATAC_REFRESH"}:
+            raise ValueError("ATAC_REFRESH includes its complete demux/ambient/reconciliation chain; select it alone")
+        from atac_refresh import run_refresh
+        return run_refresh(sys.modules[__name__], args, lib_nums)
 
     if "ATAC_DEMUX" in stages:
         if stages != {"ATAC_DEMUX"}:
@@ -20902,123 +9676,12 @@ def run(args):
 
     # ---- Stage 8 HYBRID: Post-hoc reconciliation ----
     if "HYBRID" in stages:
-        print("--- Stage 8 HYBRID: post-hoc individual/species reconciliation ---")
-        for lib_num in lib_nums:
-            if check_file_exists(get_hybrid_summary_path(lib_num)) and not args.force:
-                print(f"  ✅ lib{lib_num}: HYBRID output exists, skipping")
-                continue
-
-            deps = []
-            if posthoc_job_ids.get(lib_num):
-                deps.append(posthoc_job_ids[lib_num])
-            for cond_name in (args.hybrid_individual_condition, args.hybrid_species_condition, args.hybrid_fixed_species_condition):
-                if cond_name:
-                    jid = contam_job_ids.get((cond_name, "demux", lib_num))
-                    if jid:
-                        deps.append(jid)
-
-            # Validate every prerequisite independently. One available producer
-            # must not mask an unrelated missing condition or POSTHOC product.
-            missing_hybrid = []
-            if not posthoc_job_ids.get(lib_num):
-                for path in (get_swap_report_path(lib_num), get_call_qc_path(lib_num),
-                             get_species_qc_path(lib_num)):
-                    if not check_file_exists(path):
-                        missing_hybrid.append(path)
-            for cond_name, needs_profile in (
-                    (args.hybrid_individual_condition, False),
-                    (args.hybrid_species_condition, True),
-                    (args.hybrid_fixed_species_condition, True)):
-                if not cond_name or contam_job_ids.get(
-                        (cond_name, "demux", lib_num)):
-                    continue
-                prefix = get_contam_prefix(lib_num, cond_name)
-                if not check_file_exists(prefix + ".contam_rate"):
-                    missing_hybrid.append(prefix + ".contam_rate")
-                if (needs_profile and
-                        not (check_file_exists(prefix + ".species_prof") or
-                             check_file_exists(prefix + ".contam_prof"))):
-                    missing_hybrid.append(prefix + ".species_prof")
-            if missing_hybrid:
-                print(f"  ⚠️  lib{lib_num}: HYBRID prerequisites missing, skipping")
-                for path in missing_hybrid:
-                    print(f"       {path}")
-                continue
-
-            script_path = generate_hybrid_script(
-                lib_num, dep_job_ids=deps, force=args.force,
-                individual_condition=args.hybrid_individual_condition,
-                species_condition=args.hybrid_species_condition,
-                fixed_species_condition=args.hybrid_fixed_species_condition)
-            generated.append(("HYBRID", f"lib{lib_num}", script_path))
-            print(f"  Generated: lib{lib_num}")
-            if args.submit:
-                jid = submit_job(script_path)
-                if jid:
-                    hybrid_job_ids[lib_num] = jid
-                    print(f"  ✅ lib{lib_num}: job {jid}")
-        print()
+        legacy.run_hybrid(lib_nums, args, generated, posthoc_job_ids,
+                          contam_job_ids, hybrid_job_ids)
 
     # ---- Stage 8a IDENTITY_SCORE_AGGREGATE_ONLY: frozen-score v6.1 reporting ----
-    if "IDENTITY_SCORE_AGGREGATE_ONLY" in stages:
-        print("--- Stage 8a IDENTITY_SCORE_AGGREGATE_ONLY: frozen pairs/probabilities -> QC-scoped aggregate ---")
-        aggregate_script = generate_identity_probability_aggregate_script(
-            lib_nums, args, reuse_frozen=True)
-        generated.append((
-            "IDENTITY_PROBABILITY_AGGREGATE", "selected_libraries",
-            aggregate_script))
-        if args.submit:
-            identity_probability_aggregate_job_id = submit_job(
-                aggregate_script)
-            print(
-                "  IDENTITY_PROBABILITY_AGGREGATE: job "
-                f"{identity_probability_aggregate_job_id}")
-        print()
-
-    # ---- Stage 8b IDENTITY_SCORE: post-reconciliation targeted probabilities ----
-    if "IDENTITY_SCORE" in stages:
-        print("--- Stage 8b IDENTITY_SCORE: reconciled proposals -> exact original/swap pairs -> probabilities -> aggregate ---")
-        pair_script = generate_identity_score_pair_manifest_script(
-            lib_nums, args)
-        generated.append((
-            "IDENTITY_SCORE_PAIRS", "selected_libraries", pair_script))
-        if args.submit:
-            identity_score_pair_manifest_job_id = submit_job(pair_script)
-            print(
-                "  IDENTITY_SCORE_PAIRS: job "
-                f"{identity_score_pair_manifest_job_id}")
-        for lib_num in lib_nums:
-            pair_dependency = (
-                [identity_score_pair_manifest_job_id]
-                if identity_score_pair_manifest_job_id else None)
-            score_script = generate_identity_probability_score_script(
-                lib_num, args,
-                dep_job_ids=pair_dependency)
-            generated.append((
-                "IDENTITY_PROBABILITY_SCORE", f"lib{lib_num}",
-                score_script))
-            if args.submit:
-                job_id = submit_job(score_script)
-                if job_id:
-                    identity_probability_job_ids[lib_num] = job_id
-                print(f"  lib{lib_num}: targeted probability job {job_id}")
-
-        aggregate_deps = list(identity_probability_job_ids.values())
-        if identity_score_pair_manifest_job_id:
-            aggregate_deps.append(identity_score_pair_manifest_job_id)
-        aggregate_script = generate_identity_probability_aggregate_script(
-            lib_nums, args,
-            dep_job_ids=aggregate_deps if args.submit else None)
-        generated.append((
-            "IDENTITY_PROBABILITY_AGGREGATE", "selected_libraries",
-            aggregate_script))
-        if args.submit:
-            identity_probability_aggregate_job_id = submit_job(
-                aggregate_script)
-            print(
-                "  IDENTITY_PROBABILITY_AGGREGATE: job "
-                f"{identity_probability_aggregate_job_id}")
-        print()
+    if {"IDENTITY_SCORE", "IDENTITY_SCORE_AGGREGATE_ONLY"} & stages:
+        legacy.run_identity_score(stages, lib_nums, args, generated)
 
     # ---- Stage 8f IDENTITY_RECONCILIATION_READINESS: all-library audit ----
     if IDENTITY_READINESS_STAGE in stages:
@@ -21534,6 +10197,119 @@ def parse_atac_demux_mask(value):
     return parsed
 
 
+# =============================================================================
+# Bounded nuclear allele-specific ATAC pilot
+# =============================================================================
+
+ASATAC_STAGES = frozenset({"ASATAC", "ASATAC_EXTRACT", "ASATAC_REDUCE",
+                           "ASATAC_FIT", "ASATAC_CORRESPONDENCE", "ASATAC_COHORT"})
+ASATAC_OUTPUT_ROOT = os.path.join(PROJECT_ROOT, "ATAC", "ASATAC")
+ASATAC_DARNU_WORKER = _project_default('ASATAC_DARNU_WORKER')
+
+
+_ASATAC_BACKEND = None
+
+
+def _load_asatac_backend(directory=None):
+    """Load the optional external workflow only when an ASATAC route is used."""
+    import importlib.util
+    global _ASATAC_BACKEND
+    if directory is None and _ASATAC_BACKEND is not None:
+        return _ASATAC_BACKEND
+    selected = directory if directory is not None else os.environ.get('ASATAC_BIN')
+    if selected is not None and not str(selected).strip():
+        raise ValueError('ASATAC_BIN/--asatac-bin must name a nonempty directory')
+    candidates = ([Path(selected).expanduser().resolve()] if selected is not None else [
+        Path('/nvme/software/packages/asatac/dev/bin'),
+        Path(__file__).resolve().parents[2] / 'asatac' / 'scripts',
+    ])
+    path = next((directory / 'orchestrate_asatac.py' for directory in candidates
+                 if (directory / 'orchestrate_asatac.py').is_file()), None)
+    if path is None:
+        raise ValueError('ASATAC is installed separately. Set --asatac-bin or ASATAC_BIN '
+                         'to its scripts/bin directory; searched: ' + ', '.join(map(str, candidates)))
+    if _ASATAC_BACKEND is not None and Path(_ASATAC_BACKEND.__file__).resolve() == path.resolve():
+        return _ASATAC_BACKEND
+    name = '_cellbouncer_external_asatac'
+    spec = importlib.util.spec_from_file_location(name, path)
+    backend = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    sys.modules[name] = backend
+    try:
+        spec.loader.exec_module(backend)
+        if getattr(backend, 'ASATAC_BACKEND_API', None) != 1:
+            raise ValueError(f'Unsupported ASATAC backend interface: {path}')
+        backend.bind_context(sys.modules[__name__])
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+        raise
+    _ASATAC_BACKEND = backend
+    return backend
+
+
+def _asatac_file(value, label):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_file(value, label)
+
+
+def _asatac_table(path, columns):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_table(path, columns)
+
+
+def _asatac_h5ad(path):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_h5ad(path)
+
+
+def _asatac_reduced(path):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_reduced(path)
+
+
+def _asatac_extracted(path):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_extracted(path)
+
+
+def _asatac_inferred(root):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_inferred(root)
+
+
+def _asatac_resources(config, stage):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_resources(config, stage)
+
+
+def _asatac_script(root, config, stage, commands, imports='', dependencies=(), array=None, native=None, hal=False, hal_stats=False, script_name=None, dependency_kind='afterok'):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_script(root, config, stage, commands, imports, dependencies, array, native, hal, hal_stats, script_name, dependency_kind)
+
+
+def _asatac_submit(script, root, submit):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_submit(script, root, submit)
+
+
+def _asatac_diagnostic_job(root, config, stage, label, reporter, job_id, outputs):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend()._asatac_diagnostic_job(root, config, stage, label, reporter, job_id, outputs)
+
+
+def asatac_submit_fit(spec_path):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend().asatac_submit_fit(spec_path)
+
+
+def run_asatac(args, stages):
+    """Compatibility entry for the separately installed ASATAC workflow."""
+    return _load_asatac_backend(getattr(args, "asatac_bin", None)).run_asatac(args, stages)
+
+
 def parse_args():
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -21554,6 +10330,8 @@ Examples:
   orchestrate_tetraploid.py --condition-set all --stage CONTAM --submit
   orchestrate_tetraploid.py --stage DEMUX --libraries 1 2 --submit
   orchestrate_tetraploid.py --stage ATAC_DEMUX --libraries 7 19 --atac-demux-main-vcf /absolute/panel.bcf --submit
+  orchestrate_tetraploid.py --stage ASATAC --asatac-config /absolute/pilot.json --submit
+  orchestrate_tetraploid.py --stage ASATAC_CORRESPONDENCE --asatac-config /absolute/pilot.json --submit
   orchestrate_tetraploid.py --stage JOINT_DOUBLET --libraries 1-40 --submit
   orchestrate_tetraploid.py --stage JOINT_DOUBLET --libraries 1-40 --joint-doublet-action STATUS --joint-doublet-rna-score-job-id 95999 --joint-doublet-atac-score-job-id 96000
   orchestrate_tetraploid.py --stage JOINT_DOUBLET --libraries 1-40 --joint-doublet-action PARTIAL_GATHER --joint-doublet-rna-score-job-id 95999 --joint-doublet-atac-score-job-id 96000 --submit
@@ -21575,6 +10353,10 @@ Stages (run in order):
   CLEANUP_RESULTS = standalone cleanup retaining newest completed generated results
   CONDF       = .condf generation (3 jobs total, library-independent)
   DEMUX       = demux (1 job per library; managed VCF holders coexist by reservation)
+  ASATAC = bounded fragment extraction, shared peak reduction, native DArnu prepare/fit/report
+  ASATAC_EXTRACT, ASATAC_REDUCE, ASATAC_FIT = independently selectable pilot recovery stages
+  ASATAC_COHORT = validate completed per-library counts and prepare a joint model input
+  ASATAC_CORRESPONDENCE = optional independent AncV1 block correspondence annotation
   ATAC_DEMUX  = selected-library ATAC-primary workers using a configured BCF directly
   JOINT_DOUBLET = full joint scoring plus orchestrator-managed STATUS, TRIM, paired PARTIAL_GATHER, and post-gather ANALYZE actions
   EMPTY_DROPS = empty drops ambient profile (1 job per library)
@@ -21633,15 +10415,15 @@ Named condition sets:
   ck-minimal              SX0, SX0_GATED, SX025_GATED
 """)
 
-    parser.add_argument("--libraries", nargs="+", default=None,
+    parser.add_argument("--libraries", nargs="+", default=_run_default('libraries'),
                         help="Library numbers or ranges (e.g., 1 2 8 or 1-40)")
-    parser.add_argument("--conditions", nargs="+", default=None,
+    parser.add_argument("--conditions", nargs="+", default=_run_default('conditions'),
                         help=("Explicit condition abbreviations to run. Overrides "
                               "--condition-set."))
     parser.add_argument(
         "--contam-assignment-source",
         choices=["demux", "reconciled", "both", IDENTITY_AMBIENT_SELECTOR],
-        default="demux",
+        default=_run_default('contam_assignment_source'),
         help=("Assignments used by CONTAM, GEX_AMBIENT, and AMBIENT_PLOTS. AMBIENT_VALIDATE "
               "automatically uses the applied E/F comparison. demux preserves "
               "the historical output location; reconciled writes below each "
@@ -21650,7 +10432,7 @@ Named condition sets:
               "identity/ambient-roster experiment with frozen assignments."))
     parser.add_argument(
         "--reconciliation-candidate-set",
-        choices=["applied", "exploratory"], default="applied",
+        choices=["applied", "exploratory"], default=_run_default('reconciliation_candidate_set'),
         help=("Candidate identities propagated into reconciliation-four-arm "
               "ambient rosters. applied is the production-safe default and "
               "admits only applied reconciliations/validated final receivers. "
@@ -21661,7 +10443,7 @@ Named condition sets:
                         default=DEFAULT_CONDITION_SET,
                         help=("Named condition roster. Default: focused. The full "
                               "historical registry remains available with all."))
-    parser.add_argument("--stage", default=None,
+    parser.add_argument("--stage", default=_run_default('stage'),
                         help=("Run comma-separated stages; use AMBIENT_PLOTS for "
                               "non-ranking plots or AMBIENT_VALIDATE for the "
                               "standard applied-assignment control; use "
@@ -21669,6 +10451,11 @@ Named condition sets:
                               "assignment test; use GEX_AMBIENT for genome-wide "
                               "ambient-expression profiles; use CLEANUP_RESULTS alone to retain "
                               "only the newest generated results across all stages"))
+    parser.add_argument("--asatac-bin", default=os.environ.get("ASATAC_BIN"),
+                        help="Directory containing the separately installed ASATAC workflow")
+    parser.add_argument("--asatac-config", default=_run_default('asatac_config'), help="Selected ASATAC pilot input/config JSON; see run_asatac contract")
+    parser.add_argument("--asatac-output-root", default=_run_default('asatac_output_root'), help="Override ASATAC output namespace")
+    parser.add_argument("--_asatac-submit-fit", default=_run_default('_asatac_submit_fit'), help=argparse.SUPPRESS)
     parser.add_argument("--submit", action="store_true",
                         help="Actually submit jobs to SLURM (default is dry run)")
     parser.add_argument("--skip-demux", action="store_true",
@@ -21688,7 +10475,7 @@ Named condition sets:
         help=("Explicit-off compatibility spelling. HET diagnostics are already "
               "disabled by default."))
     parser.add_argument(
-        "--resume-failed-demux-libraries", nargs="+", default=[],
+        "--resume-failed-demux-libraries", nargs="+", default=_run_default('resume_failed_demux_libraries'),
         metavar="LIBRARY",
         help=("Run one raw-only recovery recount for these libraries when the "
               "required filtered bundle is complete, preserving that bundle and retaining normal "
@@ -21696,7 +10483,7 @@ Named condition sets:
               "the same values as --libraries, for example 1-12 19 27."))
     parser.add_argument(
         "--demux-threads", "--demux-filtered-threads",
-        dest="demux_filtered_threads", type=int, default=80,
+        dest="demux_filtered_threads", type=int, default=_run_default('demux_filtered_threads'),
         help=("Worker threads for the fused filtered/raw dual-panel BAM traversal. "
               "Default: 80. Filtered count matrices are dense and shared; raw-only "
               "barcodes are sparse and lock-sharded "
@@ -21704,7 +10491,7 @@ Named condition sets:
               "count no longer multiplies the dominant memory structures. The "
               "older --demux-filtered-threads spelling remains an alias."))
     parser.add_argument(
-        "--demux-thread-override", action="append", default=[],
+        "--demux-thread-override", action="append", default=_run_default('demux_thread_override'),
         metavar="LIB:THREADS",
         help=("Override DEMUX workers for one selected library without slowing "
               "the rest, for example --demux-thread-override 19:64. Repeat for "
@@ -21717,6 +10504,36 @@ Named condition sets:
               "DEMUX CONDF symlinks while retaining the normal "
               "expected-lines restriction, selection audit, resources, daemon "
               "node placement, force/reuse behavior, and output-root layout."))
+    refresh_group = parser.add_argument_group("final-generation ATAC_REFRESH")
+    refresh_group.add_argument("--atac-refresh-output-root", default=_run_default('atac_refresh_output_root'),
+                               help="Default: <atac-demux-output-root>/full_length_refresh_v1")
+    refresh_group.add_argument("--atac-refresh-publish", action="store_true",
+                               help="After successful all-40 validation, replace old orchestrator-owned ATAC and reconciliation products")
+    refresh_group.add_argument("--atac-refresh-max-concurrent", type=int, default=_run_default('atac_refresh_max_concurrent'),
+                               help="Initial cap on shared-filesystem BAM readers/fit tasks; override explicitly")
+    refresh_group.add_argument("--atac-refresh-demux-threads", type=int, default=_run_default('atac_refresh_demux_threads'))
+    refresh_group.add_argument("--atac-refresh-count-shards", type=int, default=_run_default('atac_refresh_count_shards'),
+                               help="Disjoint contig groups checkpointing the existing primary demux counter")
+    refresh_group.add_argument("--atac-refresh-demux-memory", default=_run_default('atac_refresh_demux_memory'))
+    refresh_group.add_argument("--atac-refresh-extract-threads", type=int, default=_run_default('atac_refresh_extract_threads'))
+    refresh_group.add_argument("--atac-refresh-extract-memory", default=_run_default('atac_refresh_extract_memory'))
+    refresh_group.add_argument("--atac-refresh-fit-cpus", type=int, default=_run_default('atac_refresh_fit_cpus'))
+    refresh_group.add_argument("--atac-refresh-fit-memory", default=_run_default('atac_refresh_fit_memory'))
+    refresh_group.add_argument("--atac-refresh-final-memory", default=_run_default('atac_refresh_final_memory'))
+    refresh_group.add_argument("--atac-ambient-min-noncell-fragments", type=int, default=_run_default('atac_ambient_min_noncell_fragments'))
+    refresh_group.add_argument("--atac-ambient-max-noncell-fragments", type=int, default=_run_default('atac_ambient_max_noncell_fragments'))
+    refresh_group.add_argument("--atac-ambient-max-noncell-barcodes", type=int, default=_run_default('atac_ambient_max_noncell_barcodes'))
+    refresh_group.add_argument("--atac-ambient-min-profile-fragments", type=int, default=_run_default('atac_ambient_min_profile_fragments'))
+    refresh_group.add_argument("--atac-ambient-min-profile-barcodes", type=int, default=_run_default('atac_ambient_min_profile_barcodes'))
+    refresh_group.add_argument("--atac-ambient-min-cell-fragments", type=int, default=_run_default('atac_ambient_min_cell_fragments'))
+    refresh_group.add_argument("--atac-ambient-support-delta", type=float, default=_run_default('atac_ambient_support_delta'))
+    refresh_group.add_argument("--atac-ambient-source-file", default=_run_default('atac_ambient_source_file'),
+                               help="Optional additional atomic source roster/template; default reuses the RNA ambient roster when available")
+    refresh_group.add_argument("--atac-refresh-background-sample-modulus", type=int, default=_run_default('atac_refresh_background_sample_modulus'))
+    refresh_group.add_argument("--atac-refresh-chunk-groups", type=int, default=_run_default('atac_refresh_chunk_groups'))
+    refresh_group.add_argument("--atac-refresh-time", default=_run_default('atac_refresh_time'))
+    refresh_group.add_argument("--atac-refresh-partition", default=SLURM_PARTITION)
+    refresh_group.add_argument("--atac-refresh-nodelist", default=_run_default('atac_refresh_nodelist'))
     atac_group = parser.add_argument_group("integrated ATAC_DEMUX")
     atac_group.add_argument(
         "--atac-demux-output-root", default=DEFAULT_ATAC_DEMUX_OUTPUT_ROOT,
@@ -21726,188 +10543,45 @@ Named condition sets:
         "--atac-demux-atac-root", default=ATAC_MAPPING_ROOT,
         help="Root containing Tet_2025_Multiome-ATAC_<N>/atac.bam")
     atac_group.add_argument(
-        "--atac-demux-rna-barcode-root", default=None,
+        "--atac-demux-rna-barcode-root", default=_run_default('atac_demux_rna_barcode_root'),
         help=("Optional root containing final called-cell whitelists under "
               "Tet_2025_Multiome-RNA_<N>/filtered/barcodes.tsv.gz. "
               "Default: --mapping-input-root."))
     atac_group.add_argument(
-        "--atac-demux-main-vcf", default=None,
+        "--atac-demux-main-vcf", default=_run_default('atac_demux_main_vcf'),
         help="Absolute main genotype BCF for direct-BCF ATAC demux (required)")
     atac_group.add_argument(
-        "--atac-demux-min-mapq", type=int, default=30,
+        "--atac-demux-min-mapq", type=int, default=_run_default('atac_demux_min_mapq'),
         help="Minimum ATAC BAM mapping quality")
     atac_group.add_argument(
         "--atac-demux-exclude-flags", type=parse_atac_demux_mask,
-        default=0xF04,
+        default=_run_default('atac_demux_exclude_flags'),
         help="Base-0 BAM flag exclusion mask")
     atac_group.add_argument(
-        "--atac-demux-variant-qual", type=int, default=50)
+        "--atac-demux-variant-qual", type=int, default=_run_default('atac_demux_variant_qual'))
     atac_group.add_argument(
-        "--atac-demux-doublet-rate", type=float, default=0.5)
+        "--atac-demux-doublet-rate", type=float, default=_run_default('atac_demux_doublet_rate'))
     atac_group.add_argument(
-        "--atac-demux-error-ref", type=float, default=0.005)
+        "--atac-demux-error-ref", type=float, default=_run_default('atac_demux_error_ref'))
     atac_group.add_argument(
-        "--atac-demux-error-alt", type=float, default=0.005)
+        "--atac-demux-error-alt", type=float, default=_run_default('atac_demux_error_alt'))
     atac_group.add_argument(
-        "--atac-demux-error-sigma", type=float, default=0.1)
+        "--atac-demux-error-sigma", type=float, default=_run_default('atac_demux_error_sigma'))
     atac_group.add_argument(
-        "--atac-demux-runner-ups", type=int, default=8)
+        "--atac-demux-runner-ups", type=int, default=_run_default('atac_demux_runner_ups'))
     atac_group.add_argument(
-        "--atac-demux-close-threshold", type=float, default=20.0)
+        "--atac-demux-close-threshold", type=float, default=_run_default('atac_demux_close_threshold'))
     atac_group.add_argument(
-        "--atac-demux-threads", type=int, default=80)
+        "--atac-demux-threads", type=int, default=_run_default('atac_demux_threads'))
     atac_group.add_argument(
-        "--atac-demux-cpus", type=int, default=90)
+        "--atac-demux-cpus", type=int, default=_run_default('atac_demux_cpus'))
     atac_group.add_argument(
-        "--atac-demux-memory", default="1000G")
+        "--atac-demux-memory", default=_run_default('atac_demux_memory'))
     atac_group.add_argument(
-        "--atac-demux-time", default="7-00:00:00")
+        "--atac-demux-time", default=_run_default('atac_demux_time'))
     atac_group.add_argument(
         "--atac-demux-partition", default=SLURM_PARTITION)
-    joint_group = parser.add_argument_group("all-library JOINT_DOUBLET")
-    joint_group.add_argument(
-        "--joint-doublet-output-root", default=None,
-        help=("Absolute output root for per-library ledgers, RNA/ATAC scores, "
-              "Library-25 calibration, and the ranked aggregate ledger. "
-              "Default: <aggregate_library_analysis>/joint_doublet."))
-    joint_group.add_argument("--joint-doublet-source-output-root", default=None)
-    joint_group.add_argument("--joint-doublet-validation-root", default=None)
-    joint_group.add_argument(
-        "--joint-doublet-task-search-root",
-        default="/mnt/beegfs/home/b/Doublet_ATAC_RNA/task_scratch",
-        help=("BeeGFS search root used only to recover already-completed "
-              "per-library no-rescore inputs omitted from compact returns."))
-    joint_group.add_argument(
-        "--joint-doublet-targeted-output-root",
-        default=("/mnt/beegfs/tetraploid_multiome_cis_trans/3P/analysis/"
-                 "aggregate_library_analysis/"
-                 "joint_doublet_validation_20260920_v4/"
-                 "proposed_targeted_validation_optimized_unsubmitted_v3"),
-        help=("Absolute destination for the rendered, unsubmitted targeted "
-              "validation workload."))
-    joint_group.add_argument(
-        "--joint-doublet-tool-bin-root", default=SOFTWARE_BIN,
-        help="One directory containing the matched orchestrator, helper, and scorer")
-    joint_group.add_argument("--joint-doublet-calibration-library", type=int, default=25)
-    joint_group.add_argument("--joint-doublet-heldout-libraries", nargs="+", type=int, default=[])
-    joint_group.add_argument("--joint-doublet-regression-libraries", nargs="+", type=int, default=[])
-    joint_group.add_argument(
-        "--joint-doublet-evidence-mode", choices=["SITE_AND_MOLECULE"],
-        default="SITE_AND_MOLECULE")
-    joint_group.add_argument("--joint-doublet-frozen-spec", default=None)
-    joint_group.add_argument("--joint-doublet-targeted-input-manifest", default=None)
-    joint_group.add_argument("--joint-doublet-frozen-comparisons", default=None,
-        help="Original target_cells_and_matched_comparisons.tsv; preserve the exact mappings")
-    joint_group.add_argument("--joint-doublet-repair-plan", default=None)
-    joint_group.add_argument("--joint-doublet-repair-cpus", type=int, default=40)
-    joint_group.add_argument("--joint-doublet-repair-threads", type=int, default=32)
-    joint_group.add_argument("--joint-doublet-repair-memory", default="256G")
-    joint_group.add_argument("--joint-doublet-repair-max-concurrent", type=int, default=2)
-    joint_group.add_argument("--joint-doublet-score-max-concurrent", type=int, default=4)
-    joint_group.add_argument("--joint-doublet-validation-worker-cpus", type=int, default=8)
-    joint_group.add_argument("--joint-doublet-validation-worker-memory", default="32G")
-    joint_group.add_argument("--joint-doublet-validation-max-concurrent", type=int, default=12)
-    joint_group.add_argument("--joint-doublet-temp-root", default=None)
-    joint_group.add_argument(
-        "--joint-doublet-action", type=str.upper,
-        choices=JOINT_DOUBLET_ACTIONS, default="FULL",
-        help=("FULL preserves the production fan-out. STATUS audits an "
-              "existing run. TRIM dry-runs or submits a live elapsed-time "
-              "cancellation policy. PARTIAL_GATHER submits one paired-only "
-              "aggregate that waits for Library 25. ANALYZE performs "
-              "streaming diagnostics on one completed gather without "
-              "rescoring. WORKER actions are orchestrator-managed and not "
-              "normally invoked directly."))
-    joint_group.add_argument(
-        "--joint-doublet-rna-score-job-id", default=None,
-        help=("Existing RNA score array id for STATUS, TRIM, or "
-              "PARTIAL_GATHER. Saved automatically for newly submitted runs."))
-    joint_group.add_argument(
-        "--joint-doublet-atac-score-job-id", default=None,
-        help=("Existing ATAC score array id for STATUS, TRIM, or "
-              "PARTIAL_GATHER. Saved automatically for newly submitted runs."))
-    joint_group.add_argument(
-        "--joint-doublet-gather-job-id", default=None,
-        help=("Existing full-gather id. TRIM cancels it after cancelling any "
-              "array element because its afterok dependency is then obsolete."))
-    joint_group.add_argument(
-        "--joint-doublet-partial-output-root", default=None,
-        help=("Optional absolute output root for a managed paired partial "
-              "gather. Default for PARTIAL_GATHER: "
-              "<joint-root>/partial_gathers/paired_<UTC>. Required as the "
-              "completed gather input for ANALYZE."))
-    joint_group.add_argument(
-        "--joint-doublet-analysis-output-root", default=None,
-        help=("Optional output root for ANALYZE. Default: "
-              "<joint-doublet-partial-output-root>/post_gather_analysis."))
-    joint_group.add_argument(
-        "--joint-doublet-trim-modality", type=str.upper,
-        choices=["RNA", "ATAC", "BOTH"], default="ATAC",
-        help="Score array(s) managed by JOINT_DOUBLET --action TRIM")
-    joint_group.add_argument(
-        "--joint-doublet-min-running-hours", type=float, default=4.0,
-        help=("TRIM retains running tasks at or above this elapsed time and "
-              "cancels shorter running and pending tasks. Default: 4."))
-    joint_group.add_argument(
-        "--joint-doublet-protected-libraries", nargs="+", type=int,
-        default=[25],
-        help=("Libraries TRIM must retain regardless of elapsed time. "
-              "Library 25 is always protected."))
-    joint_group.add_argument(
-        "--joint-doublet-atac-vcf", default=DEFAULT_JOINT_DOUBLET_ATAC_VCF,
-        help="Direct ATAC BCF used only for the independent joint pileup pass")
-    joint_group.add_argument(
-        "--joint-doublet-ambient-condition", default=REFINE_CONTAM_CONDITION,
-        help="RNA contamination condition supplying optional rate/profile inputs")
-    joint_group.add_argument(
-        "--joint-doublet-ambient-assignment-source",
-        choices=["demux", "reconciled"], default="demux")
-    joint_group.add_argument(
-        "--joint-doublet-max-runner-ups", type=int, default=8)
-    joint_group.add_argument(
-        "--joint-doublet-uncertain-llr", type=float, default=20.0)
-    joint_group.add_argument(
-        "--joint-doublet-min-evidence", type=int, default=10)
-    joint_group.add_argument(
-        "--joint-doublet-max-second-fraction", type=float, default=0.95)
-    joint_group.add_argument(
-        "--joint-doublet-folds", type=int, default=5)
-    joint_group.add_argument(
-        "--joint-doublet-rna-error-ref", type=float, default=0.001)
-    joint_group.add_argument(
-        "--joint-doublet-rna-error-alt", type=float, default=0.001)
-    joint_group.add_argument(
-        "--joint-doublet-atac-error-ref", type=float, default=0.005)
-    joint_group.add_argument(
-        "--joint-doublet-atac-error-alt", type=float, default=0.005)
-    joint_group.add_argument(
-        "--joint-doublet-atac-threads", type=int, default=32)
-    joint_group.add_argument(
-        "--joint-doublet-prepare-cpus", type=int, default=1)
-    joint_group.add_argument(
-        "--joint-doublet-atac-cpus", type=int, default=40)
-    joint_group.add_argument(
-        "--joint-doublet-score-cpus", type=int, default=8)
-    joint_group.add_argument(
-        "--joint-doublet-gather-cpus", type=int, default=1)
-    joint_group.add_argument(
-        "--joint-doublet-analysis-cpus", type=int, default=1,
-        help=("CPUs for the single-pass gzip/TSV post-gather analysis. "
-              "The parser is intentionally one-pass and one-core."))
-    joint_group.add_argument(
-        "--joint-doublet-prepare-memory", default="8G")
-    joint_group.add_argument(
-        "--joint-doublet-atac-memory", default="256G")
-    joint_group.add_argument(
-        "--joint-doublet-score-memory", default="32G")
-    joint_group.add_argument(
-        "--joint-doublet-gather-memory", default="256G")
-    joint_group.add_argument(
-        "--joint-doublet-analysis-memory", default="64G")
-    joint_group.add_argument(
-        "--joint-doublet-time", default="7-00:00:00")
-    joint_group.add_argument(
-        "--joint-doublet-partition", default=SLURM_PARTITION)
+    doublet.add_arguments(parser)
     parser.add_argument(
         "--mapping-input-root", default=PRODUCTION_MAPPING_ROOT,
         help=("Absolute mapping-output root containing "
@@ -21930,7 +10604,7 @@ Named condition sets:
               "roots derive their own figures directory unless overridden."))
     parser.add_argument(
         "--demux-output-root",
-        dest="demux_output_root", default=None,
+        dest="demux_output_root", default=_run_default('demux_output_root'),
         help=("Optional legacy alternate root for DEMUX outputs only. Inputs "
               "come from --mapping-input-root; outputs are written under "
               "<root>/Tet_2025_Multiome-RNA_<N>/demux_nomito/. "
@@ -21953,7 +10627,7 @@ Named condition sets:
                               "which consume node-local shared-memory panels. "
                               "Pass an empty string only when the requested segments "
                               "are provisioned on every eligible node."))
-    parser.set_defaults(manage_vcf_daemons=True)
+    parser.set_defaults(manage_vcf_daemons=MANAGE_VCF_DAEMONS)
     parser.add_argument(
         "--manage-vcf-daemons", dest="manage_vcf_daemons",
         action="store_true",
@@ -21980,77 +10654,77 @@ Named condition sets:
                         help="Also run selected-condition aggregate contamination plotting")
     parser.add_argument("--ambient-plot-root", default=AMBIENT_PLOT_ROOT,
                         help="Aggregate root for AMBIENT_PLOTS outputs")
-    parser.add_argument("--ambient-plot-label", default=None,
+    parser.add_argument("--ambient-plot-label", default=_run_default('ambient_plot_label'),
                         help="Optional output label; default is deterministic from selected conditions")
-    parser.add_argument("--ambient-reference-condition", default=None,
+    parser.add_argument("--ambient-reference-condition", default=_run_default('ambient_reference_condition'),
                         help="Selected reference condition for descriptive paired deltas")
     parser.add_argument(
         "--gex-cluster-source", choices=["auto", "h5ad", "manual"],
-        default="auto",
+        default=_run_default('gex_cluster_source'),
         help=("Cluster source for GEX_AMBIENT. auto (default) creates stable "
               "RNA-only numbered Leiden groups; h5ad reuses an obs column; "
               "manual consumes --gex-clusters-template."))
     parser.add_argument(
-        "--gex-clusters-template", default=None,
+        "--gex-clusters-template", default=_run_default('gex_clusters_template'),
         help=("Manual-mode headerless barcode<tab>cluster file template supporting "
               "{lib}, {lib_num}, or {library}. Labels may be biological names or "
               "arbitrary group numbers."))
     parser.add_argument(
-        "--gex-h5ad-cluster-column", default="leiden",
+        "--gex-h5ad-cluster-column", default=_run_default('gex_h5ad_cluster_column'),
         help="H5AD obs column reused by --gex-cluster-source h5ad")
     parser.add_argument(
-        "--gex-marker-genes", default=None,
+        "--gex-marker-genes", default=_run_default('gex_marker_genes'),
         help=("Optional one-gene-per-line file forced into the automatic RNA "
               "feature union; it is not a cell-type assignment file."))
     parser.add_argument(
-        "--gex-auto-data-features", type=int, default=5000,
+        "--gex-auto-data-features", type=int, default=_run_default('gex_auto_data_features'),
         help=("Top raw-UMI Poisson-deviance genes used by automatic clustering "
               "before adding optional marker genes; 0 uses all detected genes."))
     parser.add_argument(
-        "--gex-auto-min-genes", type=int, default=200,
+        "--gex-auto-min-genes", type=int, default=_run_default('gex_auto_min_genes'),
         help=("Permissive detected-gene floor for cells that define the Leiden "
               "graph. Cells below it are retained by nearest-cluster transfer."))
     parser.add_argument(
-        "--gex-auto-neighbors", type=int, default=40,
+        "--gex-auto-neighbors", type=int, default=_run_default('gex_auto_neighbors'),
         help="Neighbors in the automatic RNA graph (default follows the final notebook workflow)")
     parser.add_argument(
-        "--gex-auto-pca-components", type=int, default=20,
+        "--gex-auto-pca-components", type=int, default=_run_default('gex_auto_pca_components'),
         help="Raw-MEX log-normalized truncated-SVD dimensions for automatic clustering")
     parser.add_argument(
-        "--gex-auto-resolution-grid", default="0.15,0.25,0.35,0.5",
+        "--gex-auto-resolution-grid", default=_run_default('gex_auto_resolution_grid'),
         help=("Comma-separated Leiden resolutions tested for stability and "
               "separation; no target cluster count is imposed."))
     parser.add_argument(
-        "--gex-auto-stability-repeats", type=int, default=3,
+        "--gex-auto-stability-repeats", type=int, default=_run_default('gex_auto_stability_repeats'),
         help="Leiden repeats per resolution used to measure ARI stability")
     parser.add_argument(
-        "--gex-auto-exclude-genes-regex", default=r"^(MT-|RPS|RPL)",
+        "--gex-auto-exclude-genes-regex", default=_run_default('gex_auto_exclude_genes_regex'),
         help=("Genes excluded only from automatic clustering. They remain in "
               "the ambient_rna_gex fit and genome-wide output."))
-    parser.add_argument("--gex-auto-random-seed", type=int, default=1729,
+    parser.add_argument("--gex-auto-random-seed", type=int, default=_run_default('gex_auto_random_seed'),
                         help="Deterministic SVD/Leiden/transfer seed")
     parser.add_argument(
-        "--gex-analysis-name", default="full_gene_rna_leiden_v1",
+        "--gex-analysis-name", default=_run_default('gex_analysis_name'),
         help=("Versioned GEX_AMBIENT namespace. Change this when clusters, feature "
               "selection, or other analysis-defining inputs change."))
     parser.add_argument("--gex-ambient-root", default=GEX_AMBIENT_ROOT,
                         help="Aggregate root for GEX_AMBIENT comparison tables")
-    parser.add_argument("--gex-feature-type", default="Gene Expression",
+    parser.add_argument("--gex-feature-type", default=_run_default('gex_feature_type'),
                         help="Feature type passed to tet_contam_estimate --feature_type")
     parser.add_argument(
-        "--gex-skip-genes-regex", default="",
+        "--gex-skip-genes-regex", default=_run_default('gex_skip_genes_regex'),
         help=("Regex passed to --skip_genes_regex. Default is empty so the "
               "genome-wide diagnostic does not silently discard MT genes."))
     parser.add_argument(
         "--gex-round-counts", action="store_true",
         help=("Stochastically round the corrected MEX to integers. Default keeps "
               "deterministic fractional counts via --noround for diagnostics."))
-    parser.add_argument("--gex-min-cluster-cells", type=int, default=25,
+    parser.add_argument("--gex-min-cluster-cells", type=int, default=_run_default('gex_min_cluster_cells'),
                         help=("Minimum cells required in every nuisance cluster "
                               "after intersecting MEX and valid contam_rate barcodes"))
-    parser.add_argument("--gex-cpus", type=int, default=8)
-    parser.add_argument("--gex-memory-gb", type=int, default=128)
-    parser.add_argument("--gex-top-n", type=int, default=200,
+    parser.add_argument("--gex-cpus", type=int, default=_run_default('gex_cpus'))
+    parser.add_argument("--gex-memory-gb", type=int, default=_run_default('gex_memory_gb'))
+    parser.add_argument("--gex-top-n", type=int, default=_run_default('gex_top_n'),
                         help="Number of ranked ambient genes retained per run in the summary")
 
     parser.add_argument("--with-hybrid", action="store_true",
@@ -22078,78 +10752,78 @@ Named condition sets:
         default=RECONCILIATION_FIGURE_ROOT,
         help=("Physical directory for final reconciliation figures; kept "
               "separate from reconciliation tables and assignments."))
-    parser.add_argument("--mt-library-id-template", default="lib{lib}",
+    parser.add_argument("--mt-library-id-template", default=_run_default('mt_library_id_template'),
                         help="Manifest library_id template; supports {lib}, {lib_num}, and {library}")
-    parser.add_argument("--mt-bam-template", default=None,
+    parser.add_argument("--mt-bam-template", default=_run_default('mt_bam_template'),
                         help="Optional BAM path template; supports {lib}, {lib_num}, and {library}; default uses get_bam_path()")
     parser.add_argument(
         "--mt-assignment-source", choices=["reconciled", "demux", "refined", "auto"],
-        default="reconciled",
+        default=_run_default('mt_assignment_source'),
         help=("Assignment source for mt_fusion_ratio. Default: reconciled single-cell assignments; "
               "auto is retained as an alias for reconciled and does not silently fall back."))
     parser.add_argument(
-        "--mt-rna-ambient-condition", default=None,
+        "--mt-rna-ambient-condition", default=_run_default('mt_rna_ambient_condition'),
         help=("Optional contamination condition whose per-cell RNA contam_rate "
               "is annotated in MT_FUSION and analyzed by MT_POPULATION."))
     parser.add_argument(
         "--mt-rna-ambient-assignment-source",
         choices=["demux", "reconciled", *IDENTITY_AMBIENT_ARM_ORDER],
-        default="reconciled",
+        default=_run_default('mt_rna_ambient_assignment_source'),
         help=("Assignment/roster variant of --mt-rna-ambient-condition. "
               "The four explicit arm keys let MT_FUSION consume the matched "
               "controlled per-barcode RNA covariate; reconciled_augmented is "
               "arm C. This does not change MT cell identities, which remain "
               "controlled independently by --mt-assignment-source."))
     parser.add_argument(
-        "--mt-rna-ambient-max", type=float, default=None,
+        "--mt-rna-ambient-max", type=float, default=_run_default('mt_rna_ambient_max'),
         help=("Optional RNA contamination cutoff. MT_FUSION records the flag; "
               "MT_POPULATION excludes missing or above-cutoff cells. Omit to "
               "annotate and report associations without filtering."))
-    parser.add_argument("--mt-assay-mode", choices=["RNA", "ATAC", "GENERIC"], default="RNA")
-    parser.add_argument("--mt-likelihood", choices=["beta_binomial", "binomial"], default="beta_binomial")
-    parser.add_argument("--mt-ambient-profile-template", default=None,
+    parser.add_argument("--mt-assay-mode", choices=["RNA", "ATAC", "GENERIC"], default=_run_default('mt_assay_mode'))
+    parser.add_argument("--mt-likelihood", choices=["beta_binomial", "binomial"], default=_run_default('mt_likelihood'))
+    parser.add_argument("--mt-ambient-profile-template", default=_run_default('mt_ambient_profile_template'),
                         help="Optional per-library mt ambient-profile template; explicit source overrides automatic MT non-cell barcode generation")
-    parser.add_argument("--mt-empty-barcodes-template", default=None,
+    parser.add_argument("--mt-empty-barcodes-template", default=_run_default('mt_empty_barcodes_template'),
                         help="Optional per-library non-cell barcode template for mt ambient estimation; explicit source overrides automatic generation")
     parser.add_argument(
         "--mt-ambient-qc-max",
         type=float,
-        default=None,
+        default=_run_default('mt_ambient_qc_max'),
         help=("Maximum independently estimated MT ambient fraction allowed for parental-ratio inference; "
               "with no explicit ambient source, derive same-library chrM non-cell barcodes automatically")
     )
     parser.add_argument("--mt-ambient-none", action="store_true",
                         help=("Explicit no-ambient mode. This is already the default when neither an "
                               "mt ambient profile nor an empty-barcode file is supplied."))
-    parser.add_argument("--mt-site-calibration", default=None,
+    parser.add_argument("--mt-site-calibration", default=_run_default('mt_site_calibration'),
                         help="Optional learned site-calibration TSV passed to mt_fusion_ratio")
-    parser.add_argument("--mt-site-calibration-stratum-template", default=None,
+    parser.add_argument("--mt-site-calibration-stratum-template", default=_run_default('mt_site_calibration_stratum_template'),
                         help="Optional site-calibration stratum template; supports {lib}, {lib_num}, and {library}")
-    parser.add_argument("--mt-rho-mode", choices=["free", "fixed", "low_information_fixed", "shrink"], default="free")
-    parser.add_argument("--mt-pooled-rho", type=float, default=None)
-    parser.add_argument("--mt-rho-reference", default=None)
-    parser.add_argument("--mt-rho-low-information-molecules", type=int, default=50)
-    parser.add_argument("--mt-rho-prior-strength", type=float, default=10.0)
+    parser.add_argument("--mt-rho-mode", choices=["free", "fixed", "low_information_fixed", "shrink"], default=_run_default('mt_rho_mode'))
+    parser.add_argument("--mt-pooled-rho", type=float, default=_run_default('mt_pooled_rho'))
+    parser.add_argument("--mt-rho-reference", default=_run_default('mt_rho_reference'))
+    parser.add_argument("--mt-rho-low-information-molecules", type=int, default=_run_default('mt_rho_low_information_molecules'))
+    parser.add_argument("--mt-rho-prior-strength", type=float, default=_run_default('mt_rho_prior_strength'))
     parser.add_argument(
-        "--mt-site-influence-mode", choices=["full", "none"], default="none",
+        "--mt-site-influence-mode", choices=["full", "none"], default=_run_default('mt_site_influence_mode'),
         help=("Per-site leave-one-out influence diagnostics for MT_FUSION. Default: none "
               "for production speed; site-count rows and schema are still written. Use full "
               "when LOO diagnostic values are specifically required."))
-    parser.add_argument("--mt-mask-bed", default=None)
+    parser.add_argument("--mt-mask-bed", default=_run_default('mt_mask_bed'))
     parser.add_argument("--mt-atac-include-singletons", action="store_true")
-    parser.add_argument("--mt-single-parent-epsilon", type=float, default=0.02)
-    parser.add_argument("--mt-profile-grid-step", type=float, default=0.005)
-    parser.add_argument("--mt-group-by", default="assay_mode,parent_pair_id,fusion_replicate_id")
-    parser.add_argument("--mt-population-prefix", default=None,
+    parser.add_argument("--mt-single-parent-epsilon", type=float, default=_run_default('mt_single_parent_epsilon'))
+    parser.add_argument("--mt-profile-grid-step", type=float, default=_run_default('mt_profile_grid_step'))
+    parser.add_argument("--mt-group-by", default=_run_default('mt_group_by'))
+    parser.add_argument("--mt-population-prefix", default=_run_default('mt_population_prefix'),
                         help="Optional output prefix for final population files; default is <mt-output-root>/population/mt_population")
-    parser.add_argument("--mt-meaningful-sd", type=float, default=0.05)
-    parser.add_argument("--mt-min-cells", type=int, default=20)
-    parser.add_argument("--mt-delta-bic", type=float, default=10.0)
-    parser.add_argument("--mt-min-component-fraction", type=float, default=0.10)
-    parser.add_argument("--mt-min-component-cells", type=int, default=10)
-    parser.add_argument("--mt-min-component-separation", type=float, default=0.10)
-    parser.add_argument("--mt-membership-threshold", type=float, default=0.80)
-    parser.add_argument("--mt-min-confident-fraction", type=float, default=0.70)
+    parser.add_argument("--mt-meaningful-sd", type=float, default=_run_default('mt_meaningful_sd'))
+    parser.add_argument("--mt-min-cells", type=int, default=_run_default('mt_min_cells'))
+    parser.add_argument("--mt-delta-bic", type=float, default=_run_default('mt_delta_bic'))
+    parser.add_argument("--mt-min-component-fraction", type=float, default=_run_default('mt_min_component_fraction'))
+    parser.add_argument("--mt-min-component-cells", type=int, default=_run_default('mt_min_component_cells'))
+    parser.add_argument("--mt-min-component-separation", type=float, default=_run_default('mt_min_component_separation'))
+    parser.add_argument("--mt-membership-threshold", type=float, default=_run_default('mt_membership_threshold'))
+    parser.add_argument("--mt-min-confident-fraction", type=float, default=_run_default('mt_min_confident_fraction'))
     parser.add_argument("--with-identity-reconciliation", action="store_true",
                         help=("Append the RNA-centered IDENTITY_RECONCILIATION "
                               "composite stage with frozen nuclear and ambient evidence"))
@@ -22170,49 +10844,49 @@ Named condition sets:
                         help="MT haplotype-group sidecar")
     parser.add_argument("--mt-haplotype-pairwise", default=MT_PANEL_FILES["haplotype_pairwise"],
                         help="MT pairwise-resolution sidecar")
-    parser.add_argument("--identity-evidence-mode", choices=["rna", "rna-atac"], default="rna",
+    parser.add_argument("--identity-evidence-mode", choices=["rna", "rna-atac"], default=_run_default('identity_evidence_mode'),
                         help="rna never opens/validates ATAC inputs; rna-atac adds optional ATAC evidence")
     parser.add_argument("--identity-with-atac", action="store_true",
                         help="Alias for --identity-evidence-mode rna-atac")
-    parser.add_argument("--atac-panel", default=None,
+    parser.add_argument("--atac-panel", default=_run_default('atac_panel'),
                         help="Explicit ATAC genotype panel for rna-atac scoring")
-    parser.add_argument("--atac-het-panel", default=None,
+    parser.add_argument("--atac-het-panel", default=_run_default('atac_het_panel'),
                         help="Optional ATAC het-balance panel")
-    parser.add_argument("--atac-barcode-map", default=None,
+    parser.add_argument("--atac-barcode-map", default=_run_default('atac_barcode_map'),
                         help="Optional ATAC->RNA barcode map path/template")
-    parser.add_argument("--rna-barcode-whitelist", default=None,
+    parser.add_argument("--rna-barcode-whitelist", default=_run_default('rna_barcode_whitelist'),
                         help="RNA whitelist path/template used to construct an ATAC map")
-    parser.add_argument("--atac-barcode-whitelist", default=None,
+    parser.add_argument("--atac-barcode-whitelist", default=_run_default('atac_barcode_whitelist'),
                         help="ATAC whitelist path/template used to construct an ATAC map")
     parser.add_argument("--identity-atac-root", default=ATAC_MAPPING_ROOT,
                         help="Root containing Tet_2025_Multiome-ATAC_N/atac.bam")
-    parser.add_argument("--identity-atac-bam-template", default=None,
+    parser.add_argument("--identity-atac-bam-template", default=_run_default('identity_atac_bam_template'),
                         help="Optional explicit ATAC BAM template supporting {lib}")
     parser.add_argument("--identity-require-mt", action="store_true",
                         help="Make missing/failed mt identity evidence fatal")
     parser.add_argument(
-        "--identity-mt-memory", default="128G",
+        "--identity-mt-memory", default=_run_default('identity_mt_memory'),
         help=("SLURM memory allocation for each MT identity-score job "
               "(default 128G)"))
-    parser.add_argument("--identity-auto-apply", dest="identity_auto_apply", action="store_true", default=True,
+    parser.add_argument("--identity-auto-apply", dest="identity_auto_apply", action="store_true", default=_run_default('identity_auto_apply'),
                         help="Apply DECISIVE policy-supported identity changes (default)")
     parser.add_argument("--identity-no-auto-apply", dest="identity_auto_apply", action="store_false",
                         help="Review-only override: write reconciliation decisions without applying changes")
-    parser.add_argument("--identity-candidate-top-k", type=int, default=5)
-    parser.add_argument("--identity-max-candidates", type=int, default=12)
-    parser.add_argument("--identity-site-folds", type=int, default=5)
+    parser.add_argument("--identity-candidate-top-k", type=int, default=_run_default('identity_candidate_top_k'))
+    parser.add_argument("--identity-max-candidates", type=int, default=_run_default('identity_max_candidates'))
+    parser.add_argument("--identity-site-folds", type=int, default=_run_default('identity_site_folds'))
     parser.add_argument(
-        "--identity-probability-resamples", type=int, default=100,
+        "--identity-probability-resamples", type=int, default=_run_default('identity_probability_resamples'),
         help="Deterministic bootstrap/downsample replicates per identity pair")
     parser.add_argument(
-        "--identity-probability-seed", type=int, default=1729,
+        "--identity-probability-seed", type=int, default=_run_default('identity_probability_seed'),
         help="Base seed for reproducible identity-score stability audits")
     parser.add_argument(
-        "--identity-poor-fit-residual", type=float, default=0.30,
+        "--identity-poor-fit-residual", type=float, default=_run_default('identity_poor_fit_residual'),
         help=("Absolute allele-fraction residual above which neither compared "
               "candidate is treated as fitting (default 0.30)"))
     parser.add_argument(
-        "--identity-score-output-root", default=None,
+        "--identity-score-output-root", default=_run_default('identity_score_output_root'),
         help=("Aggregate score output; default "
               "<identity-reconciliation-root>/"
               "reconciliation_swap_score_summary_v6_1 (or the separate "
@@ -22222,28 +10896,28 @@ Named condition sets:
         help=("Optional completed controlled ambient-analysis root used only "
               "for separate c/multimodality annotations; empty disables"))
     parser.add_argument(
-        "--identity-score-ambient-condition", default=None,
+        "--identity-score-ambient-condition", default=_run_default('identity_score_ambient_condition'),
         help=("Optional controlled ambient condition; default prefers the "
               "production CK gated condition when present"))
     parser.add_argument(
-        "--identity-candidate-axis-event-id", default=None,
+        "--identity-candidate-axis-event-id", default=_run_default('identity_candidate_axis_event_id'),
         help=("Optional exact frozen supported event ID; omit with proposal for "
               "routine automatic enumeration, or supply both for one-library diagnostics"))
     parser.add_argument(
-        "--identity-candidate-axis-proposal", default=None,
+        "--identity-candidate-axis-proposal", default=_run_default('identity_candidate_axis_proposal'),
         help=("Optional exact fixed candidate-B identity paired with the event-ID "
               "diagnostic override; never expands to a roster-wide search"))
     parser.add_argument(
-        "--identity-candidate-axis-output-root", default=None,
+        "--identity-candidate-axis-output-root", default=_run_default('identity_candidate_axis_output_root'),
         help=("Absolute isolated output root containing score_pairs, scorer, "
               "aggregate, and logs; required for standalone candidate-axis "
               "runs and optional as a compatible frozen root for routine reconciliation"))
     parser.add_argument(
-        "--identity-candidate-axis-v6-3-root", default=None,
+        "--identity-candidate-axis-v6-3-root", default=_run_default('identity_candidate_axis_v6_3_root'),
         help=("Optional absolute frozen V6.3 aggregate root containing cell and "
               "review-only score tables for verbatim baseline priority"))
     parser.add_argument(
-        "--identity-review-input", default=None,
+        "--identity-review-input", default=_run_default('identity_review_input'),
         help=("Optional final review TSV with library, barcode_or_event_id, "
               "review_disposition, and rationale"))
     parser.add_argument("--lib19-full-test", action="store_true",
@@ -22277,26 +10951,38 @@ Named condition sets:
                         help="Pass --scoring_only to run_tetra_refine_for_library.py")
     parser.add_argument("--expected-pool-metadata", default=EXPECTED_POOL_METADATA,
                         help="Expected pool metadata TSV, e.g. pool_combinations.tsv")
-    parser.add_argument("--allowed-identities", default=None,
+    parser.add_argument("--allowed-identities", default=_run_default('allowed_identities'),
                         help="Optional explicit constrained identity universe for swap audit")
-    parser.add_argument("--hybrid-individual-condition", default="IND_RF",
+    parser.add_argument("--hybrid-individual-condition", default=_run_default('hybrid_individual_condition'),
                         help="Individual-native condition used by HYBRID reconciliation")
-    parser.add_argument("--hybrid-species-condition", default="SP_RF",
+    parser.add_argument("--hybrid-species-condition", default=_run_default('hybrid_species_condition'),
                         help="Species-native condition used by HYBRID reconciliation")
-    parser.add_argument("--hybrid-fixed-species-condition", default="SP_FIXED_EMPTY",
+    parser.add_argument("--hybrid-fixed-species-condition", default=_run_default('hybrid_fixed_species_condition'),
                         help="Fixed-empty species comparator used by HYBRID reconciliation")
 
     gex_add_internal_worker_argument(parser)
     ambient_add_internal_worker_argument(parser)
     parser.add_argument(
-        "--_identity-final-evidence-worker", default=None,
+        "--_identity-final-evidence-worker", default=_run_default('_identity_final_evidence_worker'),
         help=argparse.SUPPRESS)
 
+    _configure_run_defaults(parser)
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    if args._asatac_submit_fit:
+        _load_asatac_backend(getattr(args, "asatac_bin", None))
+        asatac_submit_fit(args._asatac_submit_fit)
+        return 0
+    asatac_stages = {x.strip().upper() for x in str(args.stage or "").split(",") if x.strip()}
+    if asatac_stages & ASATAC_STAGES:
+        try:
+            return run_asatac(args, asatac_stages)
+        except (ValueError, KeyError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
     # This is a scientific-control-plane invariant, not a data-dependent
     # validation.  Reject it before the generic workflow validates or probes
     # any configured project root (O06).
@@ -22318,6 +11004,28 @@ def main():
             args._identity_final_evidence_worker)
         return
     return run(args)
+
+
+# Backend implementations retain the original functions above as thin public
+# wrappers. Bind only after configuration and helper definitions are complete.
+import orchestrator_jobs
+import orchestrator_workers
+import importlib.util as _importlib_util
+
+AMBIENT_FIGURES_SCRIPT = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "plot", "ambient_figures.py")
+ambient_figures = sys.modules.get("ambient_figures")
+if ambient_figures is None:
+    _plot_module_spec = _importlib_util.spec_from_file_location(
+        "ambient_figures", AMBIENT_FIGURES_SCRIPT)
+    ambient_figures = _importlib_util.module_from_spec(_plot_module_spec)
+    sys.modules["ambient_figures"] = ambient_figures
+    _plot_module_spec.loader.exec_module(ambient_figures)
+_core_context = sys.modules[__name__]
+orchestrator_jobs.bind_context(_core_context)
+orchestrator_workers.bind_context(_core_context)
+ambient_figures.bind_context(_core_context)
 
 
 if __name__ == "__main__":

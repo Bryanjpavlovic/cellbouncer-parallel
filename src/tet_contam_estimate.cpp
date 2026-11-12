@@ -1,4 +1,6 @@
 #include <limits>
+#include <unistd.h>
+#include <climits>
 #include <cfloat>
 #include <cerrno>
 // ============================================================================
@@ -51,8 +53,8 @@ using std::endl;
 using namespace std;
 
 // Version tracking
-const string QC_VERSION = "4.7-fixed-assignment-comparison";
-const string QC_VERSION_MSG = "Adds iterative fixed-assignment fitting for controlled identity/ambient-roster comparisons while preserving historical behavior unless --freeze_assignments is requested";
+const string QC_VERSION = "4.9-native-train-freeze";
+const string QC_VERSION_MSG = "Adds explicit TRAIN hyperparameter export and frozen EVAL scoring for native ambient comparisons; default fitting behavior preserved";
 const string TOOL_NAME = "tet_contam_estimate";
 
 static string assignment_update_mode_name(bool run_once, bool freeze_assignments){
@@ -126,7 +128,9 @@ static void write_run_contract_json(
     const string& profile_holdout_basis,
     unsigned long profile_holdout_count,
     const string& surface_selector_path,
-    const string& surface_output_path){
+    const string& surface_output_path,
+    const string& export_hyperparameters_path,
+    const string& fixed_hyperparameters_path){
 
     ofstream out(path.c_str());
     if (!out.is_open()){
@@ -192,7 +196,10 @@ static void write_run_contract_json(
     path_field("fix_r", fix_r_path);
     path_field("profile_holdout_barcodes", profile_holdout_path);
     path_field("r_c_surface_selector", surface_selector_path);
-    path_field("r_c_surface_out", surface_output_path, false);
+    path_field("r_c_surface_out", surface_output_path);
+    path_field("export_fitted_hyperparameters", export_hyperparameters_path);
+    out << "  \"hyperparameter_learning_disabled\": " << (!fixed_hyperparameters_path.empty() ? "true" : "false") << ",\n";
+    path_field("fixed_hyperparameters", fixed_hyperparameters_path, false);
     out << "}\n";
     out.close();
 }
@@ -573,6 +580,9 @@ void help(int code){
     fprintf(stderr, "    --warm_start -W FILE   Load ambient profile as solver starting point.\n");
     fprintf(stderr, "                           FILE is .contam_prof_empty or .species_prof_empty.\n");
     fprintf(stderr, "                           Profile is freely refined during estimation.\n");
+    fprintf(stderr, "    --export_fitted_hyperparameters FILE  Export accepted TRAIN priors/dispersion/settings.\n");
+    fprintf(stderr, "    --fixed_hyperparameters FILE  Score EVAL with all population quantities frozen from TRAIN.\n");
+    fprintf(stderr, "    --native-comparison-capabilities  Print supported train/freeze contract and exit.\n");
     fprintf(stderr, "    --fixed_ambient -A FILE  Lock ambient profile (oracle/diagnostic only).\n");
     fprintf(stderr, "    --run_class CLASS  unspecified, production, or oracle. Production rejects answer-key inputs.\n");
     fprintf(stderr, "    --run_contract FILE  Write machine-readable input/run contract (default: <prefix>.run_contract.json).\n\n");
@@ -602,6 +612,7 @@ void help(int code){
     fprintf(stderr, "                        FILE (2 cols: identity<TAB>r, e.g. C40670+CongoA4B<TAB>0.4941)\n");
     fprintf(stderr, "                        and solve c alone. Identities absent from FILE keep the\n");
     fprintf(stderr, "                        normal free-r fit. The pooling policy is FILE's business.\n");
+    fprintf(stderr, "    --uncertainty-replay --selected-prefix PREFIX --output-prefix NEW_PREFIX [--config JSON]\n");
     fprintf(stderr, "    --adaptive_prior    Auto-detect pathological distributions, apply fixed prior fallback\n");
     fprintf(stderr, "    --run_once -r       Single pass, no iterative convergence; supplied identities remain fixed\n");
     fprintf(stderr, "                        Mutually exclusive with --freeze_assignments.\n");
@@ -905,7 +916,9 @@ void infer_from_genotypes(string& output_prefix,
     const string& profile_holdout_basis,
     // O53 step 2: candidate-keyed ambient-profile rows
     bool candidate_keyed_rows,
-    double candidate_keyed_split){
+    double candidate_keyed_split,
+    const string& export_hyperparameters_file,
+    const string& fixed_hyperparameters_file){
 
     // Hardcoded solver parameters (no longer CLI-configurable)
     int n_mixprop_trials = 10;
@@ -1429,7 +1442,14 @@ void infer_from_genotypes(string& output_prefix,
             cf.set_species_counts(sp_counts, sp_expfracs);
         }
 
-        cf.fit();
+        try {
+            if (!fixed_hyperparameters_file.empty())
+                cf.load_fixed_hyperparameters(fixed_hyperparameters_file, samples);
+            cf.fit();
+        } catch (const std::exception& error){
+            fprintf(stderr, "ERROR: native fit: %s\n", error.what());
+            exit(1);
+        }
 
         for (int i = 0; i < (int)samples.size(); ++i){
             if (cf.contam_prof.count(i) > 0){
@@ -1516,6 +1536,13 @@ void infer_from_genotypes(string& output_prefix,
         }
 
         if (last_iter_accepted){
+            if (!export_hyperparameters_file.empty()){
+                try { cf.export_fitted_hyperparameters(export_hyperparameters_file, samples); }
+                catch (const std::exception& error){
+                    fprintf(stderr,"ERROR: native hyperparameter export: %s\n",error.what());
+                    exit(1);
+                }
+            }
             cf.write_cell_fit_diagnostics(output_prefix + ".contam_diagnostics.tsv",
                 samples, libname, cellranger, seurat, underscore);
             cf.write_cell_source_profile(output_prefix + ".cell_source_profile.tsv",
@@ -1683,9 +1710,9 @@ void infer_from_genotypes(string& output_prefix,
                 bc_out = bc_str;
             }
             double r_val = ar->second;
-            double r_se_val = allele_ratio_se.count(ar->first) > 0 ? allele_ratio_se[ar->first] : 0.0;
+            double r_se_val = allele_ratio_se.count(ar->first) > 0 ? allele_ratio_se[ar->first] : std::numeric_limits<double>::quiet_NaN();
             double c_val = contam_rate.count(ar->first) > 0 ? contam_rate[ar->first] : -1.0;
-            double c_se_val = contam_rate_se.count(ar->first) > 0 ? contam_rate_se[ar->first] : 0.0;
+            double c_se_val = contam_rate_se.count(ar->first) > 0 ? contam_rate_se[ar->first] : std::numeric_limits<double>::quiet_NaN();
             string ident = "NA";
             if (assn.count(ar->first) > 0){
                 ident = idx2name(assn[ar->first], samples);
@@ -1966,6 +1993,26 @@ void process_gex_data(string& output_prefix,
 }
 
 int main(int argc, char *argv[]) {
+    if (argc==2 && string(argv[1])=="--native-comparison-capabilities"){
+        printf("{\"contract\":\"native_train_freeze_v1\",\"hyperparameter_format\":\"native_fitted_hyperparameters_tsv_v1\",\"export_fitted_hyperparameters\":true,\"fixed_hyperparameters\":true,\"evaluation_population_learning\":false,\"source_exclusion_supported\":true,\"receiver_reference_expectations_complete\":true,\"fixed_ambient_profile_invariant\":true}\n");
+        return 0;
+    }
+    // Public cache-only path. The installed Python worker streams each cache
+    // once and evaluates the same category likelihood without invoking a fit
+    // per cell or opening a BAM. exec preserves exit status and signal handling.
+    if(argc>1 && string(argv[1])=="--uncertainty-replay"){
+        char executable[PATH_MAX+1];
+        const ssize_t n=readlink("/proc/self/exe",executable,PATH_MAX);
+        if(n<0){ perror("resolve estimator path"); return 1; }
+        executable[n]='\0';
+        string root(executable); root=root.substr(0,root.find_last_of('/'));
+        string worker=root+"/nuclear_ambient_replay.py";
+        if(access(worker.c_str(),R_OK)!=0) worker=root+"/scripts/nuclear_ambient_replay.py";
+        vector<string> command={"python3","-B",worker};
+        for(int i=2;i<argc;++i) command.push_back(argv[i]);
+        vector<char*> av; for(auto& item:command) av.push_back(&item[0]); av.push_back(NULL);
+        execvp(av[0],av.data()); perror("cached uncertainty replay"); return 1;
+    }
 
     static struct option long_options[] = {
        {"output_prefix", required_argument, 0, 'o'},
@@ -2040,6 +2087,8 @@ int main(int argc, char *argv[]) {
        {"profile_holdout_barcodes", required_argument, 0, 2040},
        {"profile_holdout_basis", required_argument, 0, 2041},
        {"freeze_assignments", no_argument, 0, 2042},
+       {"export_fitted_hyperparameters", required_argument, 0, 2043},
+       {"fixed_hyperparameters", required_argument, 0, 2044},
        {0, 0, 0, 0}
     };
 
@@ -2088,6 +2137,7 @@ int main(int argc, char *argv[]) {
     // Warm start / fixed ambient
     string warm_start_file = "";
     string fixed_ambient_file = "";
+    string export_hyperparameters_file, fixed_hyperparameters_file;
 
     // Species regularization
     bool species_regularize = false;
@@ -2374,6 +2424,12 @@ int main(int argc, char *argv[]) {
             case 'r':
                 run_once = true;
                 break;
+            case 2043:
+                export_hyperparameters_file = optarg;
+                break;
+            case 2044:
+                fixed_hyperparameters_file = optarg;
+                break;
             case 'b':
                 bootstrap = atoi(optarg);
                 break;
@@ -2408,6 +2464,21 @@ int main(int argc, char *argv[]) {
     // Validation
     // ========================================================================
     validate_assignment_update_mode(run_once, freeze_assignments);
+    if (!export_hyperparameters_file.empty() || !fixed_hyperparameters_file.empty()){
+        if (use_interspecies || species_regularize || !species_counts_file.empty() ||
+                !(run_once || freeze_assignments) || !profile_holdout_barcodes_file.empty()){
+            fprintf(stderr,"ERROR: native train/freeze requires individual mode, frozen assignments and physically separate TRAIN/EVAL input bundles (no partial profile holdout).\n");
+            exit(1);
+        }
+        if (!fixed_hyperparameters_file.empty() && fixed_ambient_file.empty()){
+            fprintf(stderr,"ERROR: --fixed_hyperparameters requires --fixed_ambient.\n");
+            exit(1);
+        }
+        if (!fixed_hyperparameters_file.empty() && fixed_hyperparameters_file==export_hyperparameters_file){
+            fprintf(stderr,"ERROR: cannot overwrite the source TRAIN hyperparameter artifact.\n");
+            exit(1);
+        }
+    }
     if (source_exclusion_explicit){
         if (!std::isfinite(source_exclusion_strength) ||
             source_exclusion_strength < 0.0 || source_exclusion_strength > 1.0){
@@ -2853,6 +2924,11 @@ int main(int argc, char *argv[]) {
     bool load_gex = (barcodesfile != "" && featuresfile != "" && matrixfile != "");
     bool genotype_inference_ran = false;
 
+    if ((!export_hyperparameters_file.empty() || !fixed_hyperparameters_file.empty()) &&
+            (file_exists(prof_name) || file_exists(rate_name))){
+        fprintf(stderr,"ERROR: native train/freeze needs a fresh output prefix; refusing previous/partial native results.\n");
+        exit(1);
+    }
     if (file_exists(prof_name) && file_exists(rate_name)){
         if (!load_gex){
             fprintf(stderr, "ERROR: previous run detected, and no gene expression data "
@@ -2934,7 +3010,8 @@ int main(int argc, char *argv[]) {
             profile_holdout_barcodes,
             profile_holdout_basis,
             candidate_keyed_rows,
-            candidate_keyed_split);
+            candidate_keyed_split,
+            export_hyperparameters_file, fixed_hyperparameters_file);
     }
 
     if (genotype_inference_ran){
@@ -2954,7 +3031,8 @@ int main(int argc, char *argv[]) {
             condition_key, synthetic_id, source_exclusion_strength,
             source_exclusion_explicit, profile_holdout_barcodes_file,
             profile_holdout_basis, (unsigned long)profile_holdout_barcodes.size(),
-            r_c_surface_selector_file, r_c_surface_out_file);
+            r_c_surface_selector_file, r_c_surface_out_file,
+            export_hyperparameters_file, fixed_hyperparameters_file);
     }
     else{
         fprintf(stderr, "Existing contamination estimates reused for GEX processing; "

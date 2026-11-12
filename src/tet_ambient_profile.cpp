@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <utility>
 #include <math.h>
+#include <cfloat>
 #include <zlib.h>
 #include <random>
 #include <htswrapper/robin_hood/robin_hood.h>
@@ -54,7 +55,7 @@ using std::cout;
 using std::endl;
 using namespace std;
 
-const string TOOL_VERSION = "2.6-adaptive-simplex";
+const string TOOL_VERSION = "2.6.1-adaptive-simplex";
 const string TOOL_NAME = "tet_ambient_profile";
 
 
@@ -675,12 +676,15 @@ int main(int argc, char *argv[]){
     fprintf(stderr, "Estimating ambient profile...\n");
     cf.set_init_c(1.0);
     cf.fit();
-    fprintf(stderr, "Ambient profile estimation complete.\n");
-
     const double full_bulk_loglik = cf.final_loglik;
-    const bool full_bulk_loglik_valid = cf.final_loglik_valid;
+    const bool full_bulk_loglik_valid = cf.final_loglik_valid &&
+        std::isfinite(full_bulk_loglik) && full_bulk_loglik != -DBL_MAX &&
+        cf.multistart_successful_starts > 0 && cf.multistart_near_optimal_count > 0;
+    fprintf(stderr, full_bulk_loglik_valid
+        ? "Ambient profile estimation complete.\n"
+        : "ERROR: no stationary bulk profile was fitted; no profile will be exported.\n");
     // Print estimated profile
-    for (int i = 0; i < (int)samples.size(); i++){
+    for (int i = 0; full_bulk_loglik_valid && i < (int)samples.size(); i++){
         if (cf.contam_prof.count(i) > 0){
             fprintf(stderr, "  %s: %.6f\n", samples[i].c_str(), cf.contam_prof[i]);
         }
@@ -689,7 +693,7 @@ int main(int argc, char *argv[]){
     // ---- Bootstrap ----
 
     map<int, double> contam_prof_conc;
-    if (n_bootstrap > 0){
+    if (full_bulk_loglik_valid && n_bootstrap > 0){
         fprintf(stderr, "Bootstrapping (%d replicates)...\n", n_bootstrap);
         cf.bootstrap_amb_prof(n_bootstrap, contam_prof_conc);
         fprintf(stderr, "Bootstrap complete.\n");
@@ -697,7 +701,10 @@ int main(int argc, char *argv[]){
 
     // ---- Write output ----
 
-    if (use_interspecies){
+    if (!full_bulk_loglik_valid){
+        // In particular, do not write the untouched uniform initialization.
+        // Diagnostics below remain available even though the command fails.
+    } else if (use_interspecies){
         // Native species output: samples are already species labels, so the
         // ordinary contamination profile is the species profile.
         FILE* outf = fopen(output_file.c_str(), "w");
@@ -777,6 +784,10 @@ int main(int argc, char *argv[]){
             fprintf(diagf, "bulk_log_likelihood\t%.10f\n", full_bulk_loglik);
             fprintf(diagf, "bulk_log_likelihood_valid\t%s\n",
                 full_bulk_loglik_valid ? "true" : "false");
+            fprintf(diagf, "profile_fit_status\t%s\n", full_bulk_loglik_valid
+                ? "PASS" : "FAILED_NO_CERTIFIED_PROFILE");
+            fprintf(diagf, "profile_exported\t%s\n",
+                full_bulk_loglik_valid ? "true" : "false");
             fprintf(diagf, "error_ref\t%.6f\n", error_ref);
             fprintf(diagf, "error_alt\t%.6f\n", error_alt);
             if (!libname.empty()){
@@ -794,6 +805,7 @@ int main(int argc, char *argv[]){
         }
     }
 
+    if (!full_bulk_loglik_valid) return 1;
     fprintf(stderr, "Done.\n");
     return 0;
 }

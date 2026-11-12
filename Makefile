@@ -32,9 +32,6 @@ CXXFLAGS_TET = -std=c++11 -fPIC -D_REENTRANT -DBC_LENX2=$(BC_LENX2) -DKX2=$(KX2)
 CXXFLAGS_CACHE = -std=c++17 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) -Wall -Wextra -pedantic
 CXXFLAGS_MT = -std=c++17 -fPIC -D_REENTRANT -DCELLBOUNCER_SOURCE_REVISION=\"$(SOURCE_REVISION)\" -O3 $(ARCHFLAGS) -Wall -Wextra -pedantic
 CXXFLAGS_SCRUB = -std=c++11 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) -Wall -Wextra
-CXXFLAGS_ARM_CNV = -std=c++17 -fPIC -D_REENTRANT \
-                   -DBC_LENX2=$(BC_LENX2) -DKX2=$(KX2) \
-                   -O3 $(ARCHFLAGS) -fopenmp -Wall -Wextra -pedantic
 CFLAGS = -fPIC -DBC_LENX2=$(BC_LENX2) -DKX2=$(KX2) -O3 $(ARCHFLAGS)
 
 # Refactored sources include the unified headers directly.
@@ -64,20 +61,21 @@ HTSWRAPPER_HEADER_STAMP = include/htswrapper/.headers_installed
 # optimML is patched only in a private build copy. The vendored source remains
 # unchanged, and the patch is rebuilt when this Makefile changes.
 OPTIMML_PATCH_DIR = build/optimML_cellbouncer
-OPTIMML_PATCH_STAMP = $(OPTIMML_PATCH_DIR)/.cellbouncer_patch_v4
+OPTIMML_PATCH_STAMP = $(OPTIMML_PATCH_DIR)/.cellbouncer_patch_v6_scalar_interface
 OPTIMML_SOURCE_FILES = $(shell find dependencies/optimML -type f \
     -not -path '*/build/*' -not -path '*/lib/*' 2>/dev/null)
 
 # Executables installed for orchestrated production stages.
-ORCHESTRATOR_BINS = demux_parallel vcf_loader_daemon tet_ambient_profile \
+ORCHESTRATOR_BINS = demux_parallel atac_fragment_evidence vcf_loader_daemon tet_ambient_profile \
                     tet_contam_estimate legacy2c_contam_estimate \
                     tetra_score_calls tetra_refine mt_identity_score \
-                    bam_window_coverage downsample_vcf_parallel tetra_arm_ase
+                    bam_window_coverage downsample_vcf_parallel
 AUX_ROOT_BINS = demux_mt demux_species demux_tags doublet_dragon bulkprops \
-                bam_ram_host_daemon genotype_scrub_bam snps_per_read \
-                mt_fusion_ratio
+                bam_ram_host_daemon genotype_scrub_bam snps_per_read
+# Include stale root build products for tools now owned by tet-mito.
 DEPRECATED_BINS = demux_vcf quant_contam quant3_contam quant3_contam_ap \
-                  quant3_contam_empty_drops downsample_vcf
+                  quant3_contam_empty_drops downsample_vcf \
+                  mt_fusion_ratio mt_molecule_extract libmt_nuclear_bridge.so
 UTIL_BINS = utils/refine_vcf utils/bam_indiv_rg utils/bam_split_bcs \
             utils/bam_cb_cache_extract utils/combine_species_counts \
             utils/composite_bam2counts \
@@ -92,7 +90,14 @@ endif
 
 all: dependencies orchestrator_tools auxiliary_tools utilities
 
-orchestrator_tools: $(ORCHESTRATOR_BINS)
+ORCHESTRATOR_LIBS =
+
+orchestrator_tools: $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS)
+
+atac_fragment_evidence: src/atac_fragment_evidence.cpp
+	$(COMP) -O3 -std=c++11 $(ARCHFLAGS) -I$(HTSLIB_INCLUDE) $< -o $@ \
+	    -L$(HTSLIB_LIB) $(HTSLIB_RPATH_FLAG) -lhts -lz -lpthread
+
 auxiliary_tools: $(AUX_ROOT_BINS)
 utilities: $(UTIL_BINS)
 dependencies: $(DEPS)
@@ -191,11 +196,6 @@ downsample_vcf_parallel: src/downsample_vcf_parallel.cpp \
 	    src/downsample_vcf_parallel.cpp -o $@ \
 	    $(PANEL_RUNTIME_FLAGS) $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-tetra_arm_ase: src/tetra_arm_ase.cpp lib/libhtswrapper.a \
-    $(HTSWRAPPER_HEADER_STAMP)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_ARM_CNV) src/tetra_arm_ase.cpp \
-	    -o $@ $(LFLAGS_TET) lib/libhtswrapper.a -lhts -lz -lpthread
-
 # -----------------------------------------------------------------------------
 # Build-target compatibility for the existing compcb shell function
 # -----------------------------------------------------------------------------
@@ -255,10 +255,6 @@ snps_per_read: src/snps_per_read.cpp | lib/libhtswrapper.a
 	$(COMP) $(CXXIFLAGS) -std=c++17 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) \
 	    -fopenmp -Wall -Wextra src/snps_per_read.cpp -o $@ \
 	    $(LFLAGS) -lhts -lz -lpthread
-
-mt_fusion_ratio: src/mt_fusion_ratio.cpp src/mt_ratio_model.cpp src/mt_ratio_model.h src/mt_evidence.cpp src/mt_evidence.h
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) src/mt_fusion_ratio.cpp src/mt_ratio_model.cpp src/mt_evidence.cpp \
-	    -o $@ $(LFLAGS) $(DEPS_MT)
 
 mt_identity_score: src/mt_identity_score.cpp src/mt_evidence.cpp src/mt_evidence.h
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) src/mt_identity_score.cpp src/mt_evidence.cpp \
@@ -379,7 +375,7 @@ lib/libmixturedist.a:
 	cd dependencies/mixtureDist && $(MAKE) PREFIX=../..
 	cd dependencies/mixtureDist && $(MAKE) install PREFIX=../..
 
-$(OPTIMML_PATCH_STAMP): $(OPTIMML_SOURCE_FILES) Makefile
+$(OPTIMML_PATCH_STAMP): $(OPTIMML_SOURCE_FILES) Makefile build_support/repair_optimml_scalar.py
 	rm -rf $(OPTIMML_PATCH_DIR)
 	mkdir -p build
 	cp -a dependencies/optimML $(OPTIMML_PATCH_DIR)
@@ -409,6 +405,7 @@ $(OPTIMML_PATCH_STAMP): $(OPTIMML_SOURCE_FILES) Makefile
 	grep -Fq 'mixcompsum_f += mixcompfracs[i][k] / (exp(-x[n_param - nmixcomp + k]) + 1);' $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp
 	test "$$(grep -Fc 'delta_thresh = 1e-6;' $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp)" -eq 2
 	grep -Fq 'mixcompsum_f += mixcompfracs_sparse[jid][k] / (exp(-x[n_param - nmixcomp + k]) + 1);' $(OPTIMML_PATCH_DIR)/src/multivar.cpp
+	python3 build_support/repair_optimml_scalar.py $(OPTIMML_PATCH_DIR)
 	touch $@
 
 lib/liboptimml.a: $(OPTIMML_PATCH_STAMP)
@@ -457,7 +454,7 @@ clean_build:
 	rm -f build/*.o
 
 clean_binaries:
-	rm -f $(ORCHESTRATOR_BINS) $(AUX_ROOT_BINS) $(DEPRECATED_BINS) test_ambient_math
+	rm -f $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS) $(AUX_ROOT_BINS) $(DEPRECATED_BINS) test_ambient_math
 	rm -f $(UTIL_BINS) utils/get_unique_kmers
 	# Remove old FASTQ utilities now built and installed by align_pipelines.
 	rm -f utils/atac_fq_preprocess utils/split_read_files bin/atac_fq_preprocess bin/split_read_files
@@ -472,7 +469,7 @@ clean_all: clean clean_deps
 
 install: all
 	mkdir -p $(PREFIX)/bin
-	cp $(ORCHESTRATOR_BINS) $(AUX_ROOT_BINS) $(UTIL_BINS) $(PREFIX)/bin/
+	cp $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS) $(AUX_ROOT_BINS) $(UTIL_BINS) $(PREFIX)/bin/
 	@if [ -d scripts ]; then \
 	    cp scripts/*.py $(PREFIX)/bin/ 2>/dev/null || true; \
 	    chmod +x $(PREFIX)/bin/*.py 2>/dev/null || true; \

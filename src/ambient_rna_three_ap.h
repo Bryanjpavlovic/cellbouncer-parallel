@@ -483,6 +483,7 @@ class contamFinder3{
             bool prior_applied;
             std::string interval_method;
             std::string optimizer_status;
+            std::string uncertainty_status;
             std::string r_validation_status;
             std::string diagnostic_fallback_status;
             std::string prior_group;
@@ -517,6 +518,12 @@ class contamFinder3{
         bool heterotypic_contam_prior_valid;
         bool twocomp_contam_prior_valid;
         double dispersion_phi;
+        bool fitted_hyperparameters_frozen = false;
+        std::string fitted_hyperparameter_configuration() const;
+        double dispersion_pearson_ss = 0.0, dispersion_pearson_df = 0.0;
+        robin_hood::unordered_map<unsigned long, double> selected_raw_c_se;
+        robin_hood::unordered_map<unsigned long, int> selected_prior_applied;
+        map<unsigned long, string> selected_uncertainty_status;
 
         std::pair<double, double> prior_for_cell(unsigned long barcode,
             bool is_heterotypic, std::string& group) const;
@@ -929,6 +936,12 @@ class contamFinder3{
         // ---- Configuration methods ----
 
         void set_error_rates(double e_r, double e_a);
+        // Native train/freeze comparison: population quantities are exported
+        // from TRAIN only; EVAL fits only its own c/r against supplied pi.
+        void export_fitted_hyperparameters(const std::string& path,
+            const std::vector<std::string>& samples) const;
+        void load_fixed_hyperparameters(const std::string& path,
+            const std::vector<std::string>& samples);
         void model_other_species();
         void model_single_species();
         void set_mixprop_trials(int nt);

@@ -1,0 +1,659 @@
+{
+  "schema_version": 1,
+  "project": {
+    "AMBIENT_R_MODULE": "R/4.5.1",
+    "AMBIENT_PYTHON_MODULES": [
+      "miniforge/3",
+      "genomics-base/latest"
+    ],
+    "AMBIENT_DEPLOYED_CONTAM_R": "/nvme/software/packages/cellbouncer/dev/plot/contam.R",
+    "PROJECT_ROOT": "/mnt/beegfs/tetraploid_multiome_cis_trans",
+    "SOFTWARE_BIN": "/nvme/software/packages/cellbouncer/dev/bin",
+    "TET_MITO_BIN": "/nvme/software/packages/tet-mito/dev/bin",
+    "SOFTWARE_PLOT": "/nvme/software/packages/cellbouncer/dev/plot",
+    "NOMITO_PANEL_DIR": "/mnt/beegfs/home/b/vcfdownsample/Downsample_ATAC_Species_poolInformer/NoMito",
+    "PLOIDY_MODEL_ROOT": "/mnt/beegfs/tetmultiome_rna_mapped/ploidy_classifier",
+    "PLOIDY_NN_H5AD": "/mnt/beegfs/tetraploid_multiome_cis_trans/3P/archive/tetraploid_reanalysis_20260904_v1/ploidy_input/all40.filtered_normed.h5ad",
+    "PLOIDY_NN_MODULE": "ploidy-inference/latest",
+    "DEFAULT_JOINT_DOUBLET_ATAC_VCF": "/mnt/beegfs/tetraploid_multiome_cis_trans/3P/archive/legacy_partial_rna_pre_full_saturation/mapping_output/aggregate_library_analysis/vcf_panel_build/atac_full_bam_cells_noncell_all40_20260901_v8_incremental_corrected/panels/tet.vars.atac_cells.demux_20M.bcf",
+    "LIB_PREFIX": "Tet_2025_Multiome-RNA_",
+    "DEMUX_SUBDIR": "demux_nomito",
+    "SHARED_VCF": {
+      "interindiv_20M": "/demux_vcf_20M",
+      "interindiv_het_10M": "/demux_vcf_20M_het",
+      "species_20M": "/demux_vcf_20M_species"
+    },
+    "SLURM_PARTITION": "compute",
+    "SLURM_TIME": "7-00:00:00",
+    "DAEMON_NODELIST": "pika,char",
+    "MANAGE_VCF_DAEMONS": true,
+    "VCF_DAEMON_MEM_GB": 64,
+    "VCF_DAEMON_CREATE_WAIT_SECONDS": 1800,
+    "VCF_DAEMON_CLEANUP_WAIT_SECONDS": 300,
+    "MODULES": [
+      "miniforge/3",
+      "genomics-base/latest",
+      "htslib/1.20",
+      "cellbouncer/dev"
+    ],
+    "ALL_LIBRARIES": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40
+    ],
+    "LIB_INFO": {
+      "1": {
+        "batch": 1,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "2": {
+        "batch": 1,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "3": {
+        "batch": 1,
+        "lib_type": "Standard",
+        "tets": 10,
+        "dips": 0
+      },
+      "4": {
+        "batch": 1,
+        "lib_type": "Standard",
+        "tets": 10,
+        "dips": 0
+      },
+      "5": {
+        "batch": 1,
+        "lib_type": "Pool",
+        "tets": 84,
+        "dips": 0
+      },
+      "6": {
+        "batch": 1,
+        "lib_type": "Pool",
+        "tets": 84,
+        "dips": 0
+      },
+      "7": {
+        "batch": 1,
+        "lib_type": "Diploid",
+        "tets": 0,
+        "dips": 19
+      },
+      "8": {
+        "batch": 1,
+        "lib_type": "Diploid",
+        "tets": 0,
+        "dips": 21
+      },
+      "9": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "10": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "11": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 10,
+        "dips": 2
+      },
+      "12": {
+        "batch": 2,
+        "lib_type": "Diploid",
+        "tets": 1,
+        "dips": 19
+      },
+      "13": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "14": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "15": {
+        "batch": 2,
+        "lib_type": "Pool",
+        "tets": 77,
+        "dips": 15
+      },
+      "16": {
+        "batch": 2,
+        "lib_type": "Pool",
+        "tets": 77,
+        "dips": 15
+      },
+      "17": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "18": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "19": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 10,
+        "dips": 2
+      },
+      "20": {
+        "batch": 2,
+        "lib_type": "Diploid",
+        "tets": 1,
+        "dips": 19
+      },
+      "21": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "22": {
+        "batch": 2,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "23": {
+        "batch": 2,
+        "lib_type": "Pool",
+        "tets": 77,
+        "dips": 15
+      },
+      "24": {
+        "batch": 2,
+        "lib_type": "Pool",
+        "tets": 77,
+        "dips": 15
+      },
+      "25": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 10,
+        "dips": 6
+      },
+      "26": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "27": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 11,
+        "dips": 0
+      },
+      "28": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 10,
+        "dips": 1
+      },
+      "29": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 6
+      },
+      "30": {
+        "batch": 3,
+        "lib_type": "Diploid",
+        "tets": 8,
+        "dips": 15
+      },
+      "31": {
+        "batch": 3,
+        "lib_type": "Pool",
+        "tets": 46,
+        "dips": 0
+      },
+      "32": {
+        "batch": 3,
+        "lib_type": "Pool",
+        "tets": 46,
+        "dips": 0
+      },
+      "33": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 11,
+        "dips": 6
+      },
+      "34": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 12,
+        "dips": 0
+      },
+      "35": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 13,
+        "dips": 0
+      },
+      "36": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 9,
+        "dips": 1
+      },
+      "37": {
+        "batch": 3,
+        "lib_type": "Standard",
+        "tets": 11,
+        "dips": 5
+      },
+      "38": {
+        "batch": 3,
+        "lib_type": "Diploid",
+        "tets": 7,
+        "dips": 15
+      },
+      "39": {
+        "batch": 3,
+        "lib_type": "Pool",
+        "tets": 46,
+        "dips": 0
+      },
+      "40": {
+        "batch": 3,
+        "lib_type": "Pool",
+        "tets": 46,
+        "dips": 0
+      }
+    },
+    "ASATAC_DARNU_WORKER": "/nvme/software/packages/darnu/latest/scripts/tetra_glm_v2/tetra_joint_atac.py",
+    "AMBIENT_SPECIES_RULES": [
+      {
+        "prefix": "Chinobo",
+        "species": "Hy"
+      },
+      {
+        "prefix": "Congo",
+        "species": "B"
+      },
+      {
+        "prefix": "JOS",
+        "species": "O"
+      },
+      {
+        "prefix": "C",
+        "species": "C",
+        "digits_only": true
+      },
+      {
+        "prefix": "H",
+        "species": "H"
+      },
+      {
+        "prefix": "KOLF",
+        "species": "H"
+      }
+    ],
+    "AMBIENT_SPECIES_LABELS": [
+      "H",
+      "C",
+      "B",
+      "O",
+      "Hy"
+    ],
+    "AMBIENT_SPECIES_MIXTURES": {
+      "Hy": [
+        [
+          "C",
+          0.5
+        ],
+        [
+          "B",
+          0.5
+        ]
+      ]
+    },
+    "ATAC_LIB_PREFIX": "Tet_2025_Multiome-ATAC_",
+    "SBATCH_RESOURCES": {
+      "generate_vcf_daemon_holder_script": {
+        "cpus": 1
+      },
+      "generate_vcf_daemon_cleanup_script": {
+        "cpus": 1,
+        "memory": "2G"
+      },
+      "generate_condf_script": {
+        "memory": "512G"
+      },
+      "generate_demux_script": {
+        "memory": "1000G"
+      },
+      "generate_empty_drops_script": {
+        "cpus": 8,
+        "memory": "64G"
+      },
+      "generate_contam_script": {
+        "cpus": 8,
+        "memory": "16G"
+      },
+      "generate_ploidy_nn_script": {
+        "cpus": 16,
+        "memory": "256G"
+      },
+      "generate_tetra_refine_script": {
+        "cpus": 8,
+        "memory": "32G"
+      },
+      "generate_posthoc_script": {
+        "cpus": 8,
+        "memory": "16G"
+      },
+      "generate_posthoc_summary_script": {
+        "cpus": 1,
+        "memory": "8G"
+      },
+      "generate_unexpected_component_nn_script": {
+        "cpus": 1,
+        "memory": "8G"
+      },
+      "generate_unexpected_component_nn_aggregate_script": {
+        "cpus": 1,
+        "memory": "4G"
+      },
+      "generate_posthoc_aggregate_script": {
+        "cpus": 1,
+        "memory": "4G"
+      },
+      "generate_ambient_validation_profile_script": {
+        "cpus": 1,
+        "memory": "8G"
+      },
+      "generate_ambient_validation_fixed_script": {
+        "cpus": 8,
+        "memory": "32G"
+      },
+      "generate_ambient_validation_aggregate_script": {
+        "cpus": 2,
+        "memory": "16G"
+      },
+      "generate_ambient_swap_profile_script": {
+        "cpus": 1,
+        "memory": "8G"
+      },
+      "generate_ambient_swap_arm_script": {
+        "cpus": 8,
+        "memory": "32G"
+      },
+      "generate_ambient_swap_aggregate_script": {
+        "cpus": 1,
+        "memory": "4G"
+      },
+      "generate_cleanup_results_script": {
+        "cpus": 1,
+        "memory": "4G"
+      },
+      "generate_gex_auto_cluster_script": {
+        "cpus": 8,
+        "memory": "128G"
+      },
+      "generate_gex_ambient_summary_script": {
+        "cpus": 1,
+        "memory": "8G"
+      },
+      "ambient_generate_plot_job_bundle.r_array": {
+        "cpus": 1,
+        "memory": "8G"
+      },
+      "ambient_generate_plot_job_bundle.aggregate": {
+        "cpus": 2,
+        "memory": "8G"
+      }
+    }
+  },
+  "defaults": {
+    "_gex_ambient_summary_worker": null,
+    "_gex_auto_cluster_worker": null,
+    "_gex_cluster_intersection_worker": null,
+    "_ambient_plots_worker": null,
+    "_cleanup_results_worker": null,
+    "_publish_figure_shortcut": null,
+    "libraries": null,
+    "conditions": null,
+    "contam_assignment_source": "demux",
+    "reconciliation_candidate_set": "applied",
+    "stage": null,
+    "asatac_config": null,
+    "asatac_output_root": null,
+    "_asatac_submit_fit": null,
+    "resume_failed_demux_libraries": [],
+    "demux_filtered_threads": 80,
+    "demux_thread_override": [],
+    "atac_refresh_output_root": null,
+    "atac_refresh_max_concurrent": 2,
+    "atac_refresh_demux_threads": 32,
+    "atac_refresh_count_shards": 16,
+    "atac_refresh_demux_memory": "128G",
+    "atac_refresh_extract_threads": 4,
+    "atac_refresh_extract_memory": "64G",
+    "atac_refresh_fit_cpus": 8,
+    "atac_refresh_fit_memory": "64G",
+    "atac_refresh_final_memory": "64G",
+    "atac_ambient_min_noncell_fragments": 2,
+    "atac_ambient_max_noncell_fragments": 100,
+    "atac_ambient_max_noncell_barcodes": 50000,
+    "atac_ambient_min_profile_fragments": 1000,
+    "atac_ambient_min_profile_barcodes": 10,
+    "atac_ambient_min_cell_fragments": 20,
+    "atac_ambient_support_delta": 8.0,
+    "atac_ambient_source_file": null,
+    "atac_refresh_background_sample_modulus": 16,
+    "atac_refresh_chunk_groups": 1000000,
+    "atac_refresh_time": "7-00:00:00",
+    "atac_refresh_nodelist": null,
+    "atac_demux_rna_barcode_root": null,
+    "atac_demux_main_vcf": null,
+    "atac_demux_min_mapq": 30,
+    "atac_demux_exclude_flags": 3844,
+    "atac_demux_variant_qual": 50,
+    "atac_demux_doublet_rate": 0.5,
+    "atac_demux_error_ref": 0.005,
+    "atac_demux_error_alt": 0.005,
+    "atac_demux_error_sigma": 0.1,
+    "atac_demux_runner_ups": 8,
+    "atac_demux_close_threshold": 20.0,
+    "atac_demux_threads": 80,
+    "atac_demux_cpus": 90,
+    "atac_demux_memory": "1000G",
+    "atac_demux_time": "7-00:00:00",
+    "joint_doublet_output_root": null,
+    "joint_doublet_source_output_root": null,
+    "joint_doublet_validation_root": null,
+    "joint_doublet_task_search_root": "/mnt/beegfs/home/b/Doublet_ATAC_RNA/task_scratch",
+    "joint_doublet_targeted_output_root": "/mnt/beegfs/tetraploid_multiome_cis_trans/3P/analysis/aggregate_library_analysis/joint_doublet_validation_20260920_v4/proposed_targeted_validation_optimized_unsubmitted_v3",
+    "joint_doublet_calibration_library": 25,
+    "joint_doublet_heldout_libraries": [],
+    "joint_doublet_regression_libraries": [],
+    "joint_doublet_evidence_mode": "SITE_AND_MOLECULE",
+    "joint_doublet_frozen_spec": null,
+    "joint_doublet_targeted_input_manifest": null,
+    "joint_doublet_frozen_comparisons": null,
+    "joint_doublet_repair_plan": null,
+    "joint_doublet_repair_cpus": 40,
+    "joint_doublet_repair_threads": 32,
+    "joint_doublet_repair_memory": "256G",
+    "joint_doublet_repair_max_concurrent": 2,
+    "joint_doublet_score_max_concurrent": 4,
+    "joint_doublet_validation_worker_cpus": 8,
+    "joint_doublet_validation_worker_memory": "32G",
+    "joint_doublet_validation_max_concurrent": 12,
+    "joint_doublet_temp_root": null,
+    "joint_doublet_action": "FULL",
+    "joint_doublet_rna_score_job_id": null,
+    "joint_doublet_atac_score_job_id": null,
+    "joint_doublet_gather_job_id": null,
+    "joint_doublet_partial_output_root": null,
+    "joint_doublet_analysis_output_root": null,
+    "joint_doublet_trim_modality": "ATAC",
+    "joint_doublet_min_running_hours": 4.0,
+    "joint_doublet_protected_libraries": [
+      25
+    ],
+    "joint_doublet_ambient_assignment_source": "demux",
+    "joint_doublet_max_runner_ups": 8,
+    "joint_doublet_uncertain_llr": 20.0,
+    "joint_doublet_min_evidence": 10,
+    "joint_doublet_max_second_fraction": 0.95,
+    "joint_doublet_folds": 5,
+    "joint_doublet_rna_error_ref": 0.001,
+    "joint_doublet_rna_error_alt": 0.001,
+    "joint_doublet_atac_error_ref": 0.005,
+    "joint_doublet_atac_error_alt": 0.005,
+    "joint_doublet_atac_threads": 32,
+    "joint_doublet_prepare_cpus": 1,
+    "joint_doublet_atac_cpus": 40,
+    "joint_doublet_score_cpus": 8,
+    "joint_doublet_gather_cpus": 1,
+    "joint_doublet_analysis_cpus": 1,
+    "joint_doublet_prepare_memory": "8G",
+    "joint_doublet_atac_memory": "256G",
+    "joint_doublet_score_memory": "32G",
+    "joint_doublet_gather_memory": "256G",
+    "joint_doublet_analysis_memory": "64G",
+    "joint_doublet_time": "7-00:00:00",
+    "demux_output_root": null,
+    "ambient_plot_label": null,
+    "ambient_reference_condition": null,
+    "gex_cluster_source": "auto",
+    "gex_clusters_template": null,
+    "gex_h5ad_cluster_column": "leiden",
+    "gex_marker_genes": null,
+    "gex_auto_data_features": 5000,
+    "gex_auto_min_genes": 200,
+    "gex_auto_neighbors": 40,
+    "gex_auto_pca_components": 20,
+    "gex_auto_resolution_grid": "0.15,0.25,0.35,0.5",
+    "gex_auto_stability_repeats": 3,
+    "gex_auto_exclude_genes_regex": "^(MT-|RPS|RPL)",
+    "gex_auto_random_seed": 1729,
+    "gex_analysis_name": "full_gene_rna_leiden_v1",
+    "gex_feature_type": "Gene Expression",
+    "gex_skip_genes_regex": "",
+    "gex_min_cluster_cells": 25,
+    "gex_cpus": 8,
+    "gex_memory_gb": 128,
+    "gex_top_n": 200,
+    "mt_library_id_template": "lib{lib}",
+    "mt_bam_template": null,
+    "mt_assignment_source": "reconciled",
+    "mt_rna_ambient_condition": null,
+    "mt_rna_ambient_assignment_source": "reconciled",
+    "mt_rna_ambient_max": null,
+    "mt_assay_mode": "RNA",
+    "mt_likelihood": "beta_binomial",
+    "mt_ambient_profile_template": null,
+    "mt_empty_barcodes_template": null,
+    "mt_ambient_qc_max": null,
+    "mt_site_calibration": null,
+    "mt_site_calibration_stratum_template": null,
+    "mt_rho_mode": "free",
+    "mt_pooled_rho": null,
+    "mt_rho_reference": null,
+    "mt_rho_low_information_molecules": 50,
+    "mt_rho_prior_strength": 10.0,
+    "mt_site_influence_mode": "none",
+    "mt_mask_bed": null,
+    "mt_single_parent_epsilon": 0.02,
+    "mt_profile_grid_step": 0.005,
+    "mt_group_by": "assay_mode,parent_pair_id,fusion_replicate_id",
+    "mt_population_prefix": null,
+    "mt_meaningful_sd": 0.05,
+    "mt_min_cells": 20,
+    "mt_delta_bic": 10.0,
+    "mt_min_component_fraction": 0.1,
+    "mt_min_component_cells": 10,
+    "mt_min_component_separation": 0.1,
+    "mt_membership_threshold": 0.8,
+    "mt_min_confident_fraction": 0.7,
+    "identity_evidence_mode": "rna",
+    "atac_panel": null,
+    "atac_het_panel": null,
+    "atac_barcode_map": null,
+    "rna_barcode_whitelist": null,
+    "atac_barcode_whitelist": null,
+    "identity_atac_bam_template": null,
+    "identity_mt_memory": "128G",
+    "identity_auto_apply": true,
+    "identity_candidate_top_k": 5,
+    "identity_max_candidates": 12,
+    "identity_site_folds": 5,
+    "identity_probability_resamples": 100,
+    "identity_probability_seed": 1729,
+    "identity_poor_fit_residual": 0.3,
+    "identity_score_output_root": null,
+    "identity_score_ambient_condition": null,
+    "identity_candidate_axis_event_id": null,
+    "identity_candidate_axis_proposal": null,
+    "identity_candidate_axis_output_root": null,
+    "identity_candidate_axis_v6_3_root": null,
+    "identity_review_input": null,
+    "allowed_identities": null,
+    "hybrid_individual_condition": "IND_RF",
+    "hybrid_species_condition": "SP_RF",
+    "hybrid_fixed_species_condition": "SP_FIXED_EMPTY",
+    "_identity_final_evidence_worker": null
+  }
+}
