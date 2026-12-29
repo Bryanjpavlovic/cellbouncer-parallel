@@ -428,7 +428,9 @@ static bool validate_and_restrict_panel_to_bam(
         ++it;
     }
 
-    if (summary.shared_bam_contigs == 0) {
+    // Disk loading has already intersected the BAM and VCF headers. An
+    // entirely filtered panel has no remaining records to test for overlap.
+    if (summary.nonempty_panel_contigs > 0 && summary.shared_bam_contigs == 0) {
         if (allow_empty) {
             fprintf(stderr,
                 "WARNING: optional %s has zero shared BAM/panel contigs; "
@@ -3045,6 +3047,11 @@ int main(int argc, char *argv[]) {
 
     // Counts-only native species reassignment is an isolated diagnostic mode.
     // Return before BAM/VCF/species-panel validation so it cannot trigger a recount.
+    if (dump_source_observations && (n_threads <= 1 || dump_conditional ||
+            !species_reassign_from_prefix.empty())){
+        fprintf(stderr, "ERROR: --dump_source_observations requires a parallel BAM count (threads > 1)\n");
+        return 1;
+    }
     if (!species_reassign_from_prefix.empty()){
         return reassign_native_species_from_existing(
             species_reassign_from_prefix, output_prefix, species_doublet_rate,
@@ -3394,6 +3401,10 @@ int main(int argc, char *argv[]) {
     // the BAM counting pass, so a run that loads existing counts (or takes the
     // single-threaded fallback, which has no pileup support) would silently
     // publish a demux bundle without the promised pileup files. Refuse instead.
+    if (dump_source_observations && load_counts){
+        fprintf(stderr, "ERROR: --dump_source_observations needs --force_recount for existing counts\n");
+        return 1;
+    }
     if (dump_pileup && load_counts){
         fprintf(stderr, "ERROR: --dump_pileup requires a BAM counting pass; existing counts were loaded\n");
         fprintf(stderr, "  Rerun with --force_recount to produce the pileup sidecars\n");
@@ -3821,12 +3832,14 @@ int main(int argc, char *argv[]) {
         const bool use_fused_counting =
             fused_raw_output || sparse_raw_only_recovery;
 
-        // Legacy mixed-panel modes retain their historical combined-panel
-        // representation. COUNT_ONLY never enters this branch, including
-        // optional diagnostic invocations.
+        // The synthetic provenance writer lives in the dual traversal.
+        // COUNT_ONLY keeps overlapping sites on both panels and finalizes
+        // the two sets of counts independently. Leave ordinary jobs alone.
         bool use_dual_counting = false;
         if (n_threads > 1 && has_species_vcf
-            && (species_mode == SpeciesPanelMode::AUGMENT 
+            && ((dump_source_observations && species_counts_output &&
+                 species_mode == SpeciesPanelMode::COUNT_ONLY)
+                || species_mode == SpeciesPanelMode::AUGMENT
                 || species_mode == SpeciesPanelMode::BOTH
                 || (species_mode == SpeciesPanelMode::FILTER &&
                     species_counts_output))){
