@@ -4213,6 +4213,16 @@ void contamFinder3::est_contam_cells_global(){
     selected_prior_applied.clear();
     selected_uncertainty_status.clear();
     
+    // A second, unweighted fit on only the assigned rows estimates a
+    // different rate. Keep the joint CK estimate through global refinement.
+    if (!bulk_mode && !atac_dna_mode && !inter_species && !species_mode &&
+            !fixed_amb_prof && candidate_keyed_rows && candidate_keyed_split < 1.0 &&
+            !idx2samp.empty() && multistart_successful_starts > 0){
+        contam_cell_prior = c_init;
+        contam_cell_prior_var = -1;
+        return;
+    }
+
     vector<double> n;
     vector<double> k;
     vector<double> p_e;
@@ -6503,23 +6513,81 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
             "skipping ambient profile solve (keeping current profile)\n");
         return -DBL_MAX;
     }
-    if (!solver.add_mixcomp(mixfracs) || !solver.add_mixcomp_fracs(startprops)){
-        fprintf(stderr, "WARNING: ambient mixture component setup failed "
-            "(empty or mismatched matrix); skipping ambient profile solve "
-            "(keeping current profile)\n");
-        return -DBL_MAX;
+    // Ordinary CK RNA has a concave objective on a closed simplex. Jointly
+    // x = (c*pi, 1-c). With c fixed, put (1-c_i)*p_ei in every column and
+    // solve for x = pi. A source can then enter even from zero starting mass.
+    const bool direct_ck = !bulk_mode && !atac_dna_mode && !inter_species &&
+        candidate_keyed_rows && candidate_keyed_split < 1.0 && !idx2samp.empty();
+    vector<vector<double> > design;
+    vector<double> trials, successes;
+    double ll_offset = 0;
+    if (direct_ck){
+        double sum = 0;
+        for (double v : startprops) sum += v;
+        for (double& v : startprops) v = sum > 0 ? v/sum : 1./startprops.size();
+        // Pool identical transformed rows, weighting successes and trials
+        // once. Restore the original binomial constants using p=.5, since
+        // pooling changes the likelihood by a p-independent constant.
+        map<vector<double>, pair<double,double> > groups;
+        for (size_t i = 0; i < n.size(); ++i){
+            if (!weights[i] || !n[i]) continue;
+            vector<double> row = mixfracs[i];
+            if (solve_for_c){
+                row.push_back(p_e[i]);
+            } else {
+                for (double& v : row) v = (1-c[i])*p_e[i] + c[i]*v;
+            }
+            auto& counts = groups[row];
+            counts.first += weights[i]*n[i];
+            counts.second += weights[i]*k[i];
+            ll_offset += weights[i]*logbinom(n[i], k[i], 0.5);
+        }
+        for (const auto& group : groups){
+            design.push_back(group.first);
+            trials.push_back(group.second.first);
+            successes.push_back(group.second.second);
+            ll_offset -= logbinom(trials.back(), successes.back(), 0.5);
+        }
+    } else {
+        if (!solver.add_mixcomp(mixfracs) || !solver.add_mixcomp_fracs(startprops)){
+            fprintf(stderr, "WARNING: ambient mixture component setup failed "
+                "(empty or mismatched matrix); skipping ambient profile solve "
+                "(keeping current profile)\n");
+            return -DBL_MAX;
+        }
+        solver.add_data("n", n);
+        solver.add_data("k", k);
+        solver.add_data("p_e", p_e);
+        solver.add_weights(weights);
+        if (solve_for_c) solver.constrain_01(0);
+        else solver.add_data("c", c);
     }
-    solver.add_data("n", n);
-    solver.add_data("k", k);
-    solver.add_data("p_e", p_e);
-    solver.add_weights(weights);
-    if (solve_for_c){
-        solver.constrain_01(0);
-    }
-    else{
-        solver.add_data("c", c);
-    }
-    //solver.set_delta(1e-6);
+    auto solve_profile = [&](vector<double>& start) {
+        if (!direct_ck){
+            if (&start != &startprops) solver.add_mixcomp_fracs(start);
+            return solver.solve();
+        }
+        vector<double> point = start;
+        if (solve_for_c){
+            const double rate = max(0., min(1., init_c));
+            for (double& v : point) v *= rate;
+            point.push_back(1-rate);
+        }
+        const auto fit = solve_bulk_profile_on_simplex(design, {}, trials, successes, point);
+        if (!fit.success) return false;
+        double mass = 0;
+        for (size_t j = 0; j < start.size(); ++j) mass += fit.proportions[j];
+        if (solve_for_c) solver.results.assign(1, min(1., mass));
+        // At c=0 there is no information about the source composition.
+        // Preserve the normalized initial profile instead of dividing by c.
+        solver.results_mixcomp = startprops;
+        if (mass > 0){
+            for (size_t j = 0; j < start.size(); ++j)
+                solver.results_mixcomp[j] = fit.proportions[j]/mass;
+        }
+        solver.log_likelihood = fit.log_likelihood + ll_offset;
+        return isfinite(solver.log_likelihood);
+    };
 
     if (solve_for_c){
         // First time. Try a few starting conditions and get the maximum LL.
@@ -6535,8 +6603,7 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
         double maxll = -1e30;
 
         try {
-            solver.solve();
-            if (std::isfinite(solver.log_likelihood) && std::isfinite(solver.results[0])){
+            if (solve_profile(startprops) && std::isfinite(solver.log_likelihood) && std::isfinite(solver.results[0])){
                 any_solve_succeeded = true;
                 maxll = solver.log_likelihood;
                 lls.push_back(solver.log_likelihood);
@@ -6553,18 +6620,17 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
         // first start is the supplied/warm-start profile and the second is
         // uniform.  Remaining starts are deterministic Dirichlet(1) draws so
         // repeated benchmark runs are byte-for-byte reproducible with respect
-        // to optimizer initialization.  A negative value preserves the legacy
-        // candidate-count-scaled behavior.
-        const bool use_uniform_start = (profile_total_starts < 0 || profile_total_starts >= 2);
+        // to optimizer initialization. The concave direct fit needs only one
+        // default start. Honor explicit restart counts for stability checks.
+        const int starts = direct_ck ? max(1, profile_total_starts) : profile_total_starts;
+        const bool use_uniform_start = (starts < 0 || starts >= 2);
         if (use_uniform_start){
             try {
                 vector<double> mptest;
                 for (int i = 0; i < (int)startprops.size(); ++i){
                     mptest.push_back(1.0/startprops.size());
                 }
-                solver.add_mixcomp_fracs(mptest);
-                solver.solve();
-                if (std::isfinite(solver.log_likelihood) && std::isfinite(solver.results[0])){
+                if (solve_profile(mptest) && std::isfinite(solver.log_likelihood) && std::isfinite(solver.results[0])){
                     any_solve_succeeded = true;
                     if (solver.log_likelihood > maxll){
                         maxll = solver.log_likelihood;
@@ -6579,8 +6645,8 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
             }
         }
 
-        int ntrials = profile_total_starts >= 0
-            ? std::max(0, profile_total_starts - 2)
+        int ntrials = starts >= 0
+            ? std::max(0, starts - 2)
             : (int)contam_prof.size() * n_mixprop_trials;
         // Starts actually configured for this solve: the supplied/warm start,
         // the uniform start when enabled, and the deterministic Dirichlet
@@ -6606,9 +6672,7 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
                 for (int j = 0; j < (int)trialprops.size(); ++j){
                     trialprops[j] /= trialsum;
                 }
-                solver.add_mixcomp_fracs(trialprops);
-                solver.solve();
-                if (std::isfinite(solver.log_likelihood) && std::isfinite(solver.results[0])){
+                if (solve_profile(trialprops) && std::isfinite(solver.log_likelihood) && std::isfinite(solver.results[0])){
                     any_solve_succeeded = true;
                     size_t this_idx = lls.size();
                     lls.push_back(solver.log_likelihood);
@@ -6684,6 +6748,7 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
             multistart_best_ll = -DBL_MAX;
             multistart_second_best_ll = -DBL_MAX;
             multistart_near_optimal_l1_spread = std::numeric_limits<double>::quiet_NaN();
+            if (direct_ck) throw runtime_error("No CK profile start converged");
             fprintf(stderr, "WARNING: all ambient profile mixture solves failed; keeping initial profile\n");
         }
     }
@@ -6821,12 +6886,10 @@ double contamFinder3::update_amb_prof_mixture(bool solve_for_c, double& init_c, 
         }
     }
     else{
-        // Preserve the historical single no-c refinement for ordinary cell
-        // profile estimation.  Only bulk empty-droplet fitting uses the direct
-        // simplex optimizer above.
+        // Fixed-rate refinement uses a single warm start.
         bool solve_ok = false;
         try {
-            solve_ok = solver.solve() &&
+            solve_ok = solve_profile(startprops) &&
                 std::isfinite(solver.log_likelihood) &&
                 solver.results_mixcomp.size() == startprops.size();
         } catch (...) {

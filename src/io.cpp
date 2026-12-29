@@ -155,9 +155,9 @@ void parse_idfile(string& idfile,
             }
         }
         sort(singles.begin(), singles.end());
-        for (int i = 0; i < singles.size()-1; ++i){
+        for (size_t i = 0; i + 1 < singles.size(); ++i){
             int idx1 = singles[i];
-            for (int j = i + 1; j < singles.size(); ++j){
+            for (size_t j = i + 1; j < singles.size(); ++j){
                 int idx2 = singles[j];
                 int k = hap_comb_to_idx(idx1, idx2, samples.size());
                 if (ids_allowed.find(k) == ids_allowed.end()){

@@ -980,15 +980,15 @@ void infer_from_genotypes(string& output_prefix,
     if (idfile_given){
         parse_idfile(idfile, samples, allowed_ids, allowed_ids2, true);
         if (allowed_ids.size() == 0){
-            fprintf(stderr, "No valid individual names found in file %s; allowing "
-                "all possible individuals\n", idfile.c_str());
+            fprintf(stderr, "ERROR: no valid individual names found in %s\n", idfile.c_str());
+            exit(1);
         }
     }
     if (idfile_doublet_given){
         parse_idfile(idfile_doublet, samples, allowed_ids, allowed_ids2, false);
         if (allowed_ids.size() == 0){
-            fprintf(stderr, "No valid individual names found in file %s; allowing "
-                "all possible individuals\n", idfile_doublet.c_str());
+            fprintf(stderr, "ERROR: no valid individual names found in %s\n", idfile_doublet.c_str());
+            exit(1);
         }
     }
 
@@ -1029,17 +1029,23 @@ void infer_from_genotypes(string& output_prefix,
     set<int> profile_allowed_ids = ambient_candidate_ids.empty() ? allowed_ids : ambient_candidate_ids;
     if (!ambient_candidate_ids.empty()){
         fprintf(stderr, "Separate ambient candidate restriction active: %lu source singlets; "
-            "receiver reassignment remains restricted to %lu identities.\n",
-            profile_allowed_ids.size(), allowed_ids.size());
+            "receiver identities %s.\n", profile_allowed_ids.size(),
+            allowed_ids.empty() ? "unrestricted" : "restricted by the receiver roster");
     }
-    if (profile_allowed_ids.empty()){
+    // Without a roster, contamFinder3 derives sources from the active
+    // assignments and the parents of assigned pairs on each iteration.
+    // An explicitly supplied empty restriction is not that default.
+    if (profile_allowed_ids.empty() && (ids_restricted || tetraploid_aware)){
         fprintf(stderr, "ERROR: ambient source candidate set is empty.\n");
         exit(1);
     }
 
-    // Counts must retain both receiver identity rows and source singlet rows.
+    // An empty receiver roster means load all identities. Turning it into a
+    // source-only filter drops the observations of receivers outside the pool.
     set<int> count_allowed_ids = allowed_ids;
-    count_allowed_ids.insert(profile_allowed_ids.begin(), profile_allowed_ids.end());
+    if (!count_allowed_ids.empty()){
+        count_allowed_ids.insert(profile_allowed_ids.begin(), profile_allowed_ids.end());
+    }
 
     enforce_native_dimensions(use_interspecies ? NativePanelMode::INTERSPECIES_NATIVE : NativePanelMode::INTERINDIVIDUAL_NATIVE,
         counts_name, condf_name, samples);

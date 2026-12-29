@@ -62,7 +62,7 @@ HTSWRAPPER_HEADER_STAMP = include/htswrapper/.headers_installed
 # optimML is patched only in a private build copy. The vendored source remains
 # unchanged, and the patch is rebuilt when this Makefile changes.
 OPTIMML_PATCH_DIR = build/optimML_cellbouncer
-OPTIMML_PATCH_STAMP = $(OPTIMML_PATCH_DIR)/.cellbouncer_patch_v6_scalar_interface
+OPTIMML_PATCH_STAMP = $(OPTIMML_PATCH_DIR)/.cellbouncer_patch_v7_weighted_score
 OPTIMML_SOURCE_FILES = $(shell find dependencies/optimML -type f \
     -not -path '*/build/*' -not -path '*/lib/*' 2>/dev/null)
 
@@ -472,6 +472,9 @@ $(OPTIMML_PATCH_STAMP): $(OPTIMML_SOURCE_FILES) Makefile build_support/repair_op
 	sed -i \
 	    -e 's|mixcompsum_f += mixcompfracs_sparse\[jid\]\[k\] / (exp(-x\[k\]) + 1);|mixcompsum_f += mixcompfracs_sparse[jid][k] / (exp(-x[n_param - nmixcomp + k]) + 1);|' \
 	    $(OPTIMML_PATCH_DIR)/src/multivar.cpp
+	# eval_ll_x(i) already returns w_i * ll_i. Rank restarts on the
+	# same objective as the gradient, without weighting that score again.
+	sed -i '/double multivar::eval_ll_all()/,/^    }/ { /if (this->weights.size() > 0){/,+2d; }' $(OPTIMML_PATCH_DIR)/src/multivar.cpp
 	grep -Fq 'if (-dot(g, p) >= 0) throw 1;' $(OPTIMML_PATCH_DIR)/src/stlbfgs/stlbfgs.cpp
 	grep -Fq 'if (!std::isfinite(alpha)) throw 2;' $(OPTIMML_PATCH_DIR)/src/stlbfgs/stlbfgs.cpp
 	grep -Fq 'mixcompsum_f += mixcompfracs_sparse[i][k] / (exp(-x[n_param - nmixcomp + k]) + 1);' $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp
