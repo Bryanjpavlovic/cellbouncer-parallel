@@ -1,4 +1,5 @@
 #include "mt_evidence.h"
+#include "identity_capture_keys.h"
 
 #include <htslib/sam.h>
 #include <htslib/vcf.h>
@@ -67,14 +68,14 @@ char nt16_to_base(int code){
 }
 
 struct MoleculeKey {
-    std::string barcode;
+    const std::string* barcode = nullptr; // Owned by the immutable target set.
     int site=-1;
     std::string umi;
     bool operator==(const MoleculeKey& o) const { return site==o.site && barcode==o.barcode && umi==o.umi; }
 };
 struct MoleculeHash {
     size_t operator()(const MoleculeKey& k) const {
-        size_t h=std::hash<std::string>()(k.barcode);
+        size_t h=std::hash<std::string>()(*k.barcode);
         h ^= std::hash<std::string>()(k.umi) + 0x9e3779b9 + (h<<6) + (h>>2);
         h ^= std::hash<int>()(k.site) + 0x9e3779b9 + (h<<6) + (h>>2);
         return h;
@@ -182,19 +183,55 @@ Panel load_panel(const std::string& path,const std::string& chrom,int min_depth,
     return panel;
 }
 
-CellCounts count_bam_once(const std::string& bam_path,const Panel& panel,const std::unordered_set<std::string>& targets,const std::string& barcode_tag,const std::string& umi_tag,int min_mapq,int min_baseq,int threads,CountStats& stats){
+// Preserve candidate identifiers in output. Only the 10x nucleotide barcode
+// with no suffix and its explicit GEM group 1 spelling denote the same cell.
+std::string gem1_alias(const std::string& barcode) {
+    const std::string key = IdentityCaptureKeys::canonical(barcode);
+    if (key != barcode) return key;
+    return barcode.size() == 16 && !IdentityCaptureKeys::raw_sequence(barcode).empty()
+        ? barcode + "-1" : std::string();
+}
+
+static std::unordered_map<std::string, const std::string*> capture_targets(
+        const std::unordered_set<std::string>& targets) {
+    std::unordered_map<std::string, const std::string*> keys;
+    for (const auto& target : targets) {
+        auto add = [&](const std::string& spelling) {
+            auto inserted = keys.emplace(spelling, &target);
+            if (!inserted.second && *inserted.first->second != target)
+                throw std::runtime_error("Ambiguous MT candidate barcode aliases: " + spelling);
+        };
+        add(target);
+        const auto alias = gem1_alias(target);
+        if (!alias.empty()) add(alias);
+    }
+    return keys;
+}
+
+CellCounts count_bam_once(const std::string& bam_path,const Panel& panel,const std::unordered_set<std::string>& targets,const std::string& barcode_tag,const std::string& umi_tag,int min_mapq,int min_baseq,int threads,CountStats& stats,bool inspect_aliases_only){
+    const auto keys = capture_targets(targets);
     samFile* fp=sam_open(bam_path.c_str(),"r"); if(!fp) throw std::runtime_error("Could not open BAM: "+bam_path); if(threads>1) hts_set_threads(fp,threads);
     bam_hdr_t* hdr=sam_hdr_read(fp); hts_idx_t* idx=sam_index_load(fp,bam_path.c_str()); if(!hdr||!idx){if(hdr)bam_hdr_destroy(hdr);if(idx)hts_idx_destroy(idx);sam_close(fp);throw std::runtime_error("BAM header/index unavailable: "+bam_path);} int tid=bam_name2id(hdr,panel.chrom.c_str()); if(tid<0){hts_idx_destroy(idx);bam_hdr_destroy(hdr);sam_close(fp);throw std::runtime_error("BAM lacks mitochondrial contig: "+panel.chrom);}
     hts_itr_t* itr=sam_itr_queryi(idx,tid,0,hdr->target_len[tid]); bam1_t* rec=bam_init1();
     std::unordered_map<MoleculeKey,uint8_t,MoleculeHash> mol;
-    while(sam_itr_next(fp,itr,rec)>=0){
+    if (!itr) { hts_idx_destroy(idx); bam_hdr_destroy(hdr); sam_close(fp); bam_destroy1(rec); throw std::runtime_error("Cannot create indexed MT iterator: "+bam_path); }
+    int read_status = 0;
+    while((read_status=sam_itr_next(fp,itr,rec))>=0){
         ++stats.reads_seen; uint16_t f=rec->core.flag; if(f&(BAM_FUNMAP|BAM_FSECONDARY|BAM_FSUPPLEMENTARY|BAM_FQCFAIL|BAM_FDUP)) continue; if(rec->core.qual<min_mapq) continue;
-        uint8_t* cbp=bam_aux_get(rec,barcode_tag.c_str()); uint8_t* ubp=bam_aux_get(rec,umi_tag.c_str()); if(!cbp||!ubp) continue; const char* cb=bam_aux2Z(cbp); const char* ub=bam_aux2Z(ubp); if(!cb||!ub||!targets.count(cb)) continue; ++stats.reads_accepted;
+        uint8_t* cbp=bam_aux_get(rec,barcode_tag.c_str()); uint8_t* ubp=bam_aux_get(rec,umi_tag.c_str()); if(!cbp||!ubp) continue; const char* cb=bam_aux2Z(cbp); const char* ub=bam_aux2Z(ubp); if(!cb||!ub) continue; const auto target=keys.find(cb); if(target==keys.end()) continue; ++stats.reads_accepted;
+        const bool alias = *target->second != cb;
+        if (inspect_aliases_only && !alias) continue;
         int64_t rs=rec->core.pos,re=bam_endpos(rec); auto it=std::lower_bound(panel.sites.begin(),panel.sites.end(),rs,[](const Site&s,int64_t p){return s.pos<p;});
-        for(;it!=panel.sites.end()&&it->pos<re;++it){ int bq=0; int code=base_at_ref_pos(rec,it->pos,&bq); if(code<0||bq<min_baseq) continue; char base=nt16_to_base(code); int allele=base==it->ref?0:(base==it->alt?1:-1); if(allele<0) continue; ++stats.observations; int si=(int)(&(*it)-panel.sites.data()); MoleculeKey key{cb,si,ub}; auto m=mol.find(key); if(m==mol.end()) mol.emplace(std::move(key),(uint8_t)allele); else if(m->second!=(uint8_t)allele) m->second=2; }
+        for(;it!=panel.sites.end()&&it->pos<re;++it){ int bq=0; int code=base_at_ref_pos(rec,it->pos,&bq); if(code<0||bq<min_baseq) continue; char base=nt16_to_base(code); int allele=base==it->ref?0:(base==it->alt?1:-1); if(allele<0) continue; ++stats.observations;
+            if (alias) ++stats.alias_observations;
+            if (inspect_aliases_only) break;
+            int si=(int)(&(*it)-panel.sites.data()); MoleculeKey key{target->second,si,ub}; auto m=mol.find(key); if(m==mol.end()) mol.emplace(std::move(key),(uint8_t)allele); else if(m->second!=(uint8_t)allele) m->second=2; }
+        if (inspect_aliases_only && stats.alias_observations) break;
     }
-    CellCounts out; for(const auto& kv:mol){ if(kv.second>1){++stats.conflicting_molecules;continue;} auto& c=out[kv.first.barcode][kv.first.site]; if(kv.second==0)++c.ref;else++c.alt; ++stats.molecules; }
-    bam_destroy1(rec);hts_itr_destroy(itr);hts_idx_destroy(idx);bam_hdr_destroy(hdr);sam_close(fp);return out;
+    CellCounts out; for(const auto& kv:mol){ if(kv.second>1){++stats.conflicting_molecules;continue;} auto& c=out[*kv.first.barcode][kv.first.site]; if(kv.second==0)++c.ref;else++c.alt; ++stats.molecules; }
+    bam_destroy1(rec);hts_itr_destroy(itr);hts_idx_destroy(idx);bam_hdr_destroy(hdr);sam_close(fp);
+    if (read_status < -1) throw std::runtime_error("Failed reading indexed MT alignments: "+bam_path);
+    return out;
 }
 
 double binomial_log_pmf(uint64_t alt, uint64_t ref, double q) {
@@ -239,7 +276,6 @@ Score score_genotype(const Panel& panel,
     }
     if (idx.size() == 1) idx.push_back(idx[0]);
 
-    std::unordered_set<int> used;
     for (const auto& kv : counts) {
         const int si = kv.first;
         if (si < 0 || si >= static_cast<int>(panel.sites.size())) continue;
@@ -250,9 +286,8 @@ Score score_genotype(const Panel& panel,
         p = err + (1.0 - 2.0 * err) * p;
         out.log_likelihood += beta_binomial_log_pmf(kv.second.alt, kv.second.ref, p, rho);
         out.molecules += kv.second.total();
-        used.insert(si);
+        ++out.sites; // The count map already has one entry per site.
     }
-    out.sites = static_cast<int>(used.size());
     out.scoreable = out.molecules > 0;
     return out;
 }

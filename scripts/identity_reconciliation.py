@@ -9,6 +9,7 @@ identity_reconciliation_common.py rather than a separate YAML file.
 from __future__ import annotations
 
 import sys
+from identity_replay_context import active as _saved_replay, policy as _replay_policy
 
 
 # -----------------------------------------------------------------------------
@@ -22,21 +23,45 @@ import gzip
 import json
 import math
 import os
+import multiprocessing
+import pickle
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from functools import partial
+from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic
 import re
 import statistics
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 from datetime import datetime, timezone
-from itertools import chain
+from itertools import chain, groupby, tee
 from pathlib import Path
 from typing import Dict, List, Tuple
+from identity_measured_endpoint import MEASURED_ENDPOINT_FIELDS
+
+from occupancy_population import (
+    CapturePopulations, HELD_STATUSES, HOMOTET_CONFOUND, PAIR_CONFOUND, POPULATION_FIELDS,
+    POPULATION_RULE, UNMEASURED, frozen_evidence, adjudicate_endpoints, capture_barcode_key, callable_diploid_donors, CONTROL_SOURCE_FIELDS, nn_call_agrees,
+)
+
+from occupancy_empirical import (
+    EMPIRICAL_DOUBLET, EMPIRICAL_FIELDS, EMPIRICAL_FUSION, REFERENCE_POLICY,
+    EmpiricalOccupancy, assay_support, count_reference_coverage, empirical_mt_contrast,
+    reference_coverage_text,
+)
+
+OCCUPANCY_FIELDS = (*POPULATION_FIELDS, *EMPIRICAL_FIELDS)
 
 from identity_reconciliation_common import (
+    EMPIRICAL_DOUBLET_ACTION, measured_doublet_proposal, confirmed_doublet_proposal,
     ASSIGNMENT_STATUSES, ASSIGNMENT_STATUS_APPLIED, ASSIGNMENT_STATUS_FINE,
     ASSIGNMENT_STATUS_REVIEW, DOWNSTREAM_SAFE_ASSIGNMENT_FIELDS,
     SCHEMA_VERSION, THREE_STATE_ASSIGNMENT_FIELDS, canonical_genotype,
     canonical_uid_set, clean, derive_downstream_safe_assignment,
-    derive_three_state_assignment, format_value, iter_tsv, json_dump_atomic,
+    derive_three_state_assignment, RETENTION_FIELDS, RULED_OUT_DONOR_RELEASE, published_retention_incumbent, release_masks_single_uid,
+    DEMUX_BASELINE_RETENTION, POPULATION_RELEASE_FIELDS, _release_comparison, _reason_tokens,
+    _review_dispositions, _three_state_review_reason, retention_incumbent, direct_release_endpoint,
+    format_value, iter_tsv, json_dump_atomic,
     natural_key, reconciliation_action_class, sha256_file,
     write_headerless_tsv, write_tsv,
 )
@@ -444,7 +469,7 @@ FIELDS = [
     "expected_genotype_status", "project_genotype_status", "biological_admissibility",
     "physical_resolution_status", "source_identity",
     "replaced_component", "replacement_component", "preserved_partner",
-    "candidate_priority", "candidate_generation_notes", "schema_version",
+    "candidate_priority", "candidate_generation_notes", "candidate_scope_complete", "schema_version",
 ]
 CANDIDATE_EVENT_FIELDS = ["library", "unexpected_component", "source_identity", "replaced_component", "preserved_partner", "n_cells_nominated", "candidate_origin"]
 
@@ -453,7 +478,7 @@ TECHNICAL_MULTIPLET_FIELDS = [
     "donor_composition", "current_donor_genotype", "additional_donor",
     "candidate_origin", "global_biological_status", "demux_type",
     "audit_delta_ll_best_vs_expected", "current_droplet_flag", "quad_pattern_score",
-    "identification_status", "schema_version",
+    "identification_status", "native_audit_evidence", "schema_version",
 ]
 
 CANDIDATE_AUDIT_REQUIRED_FIELDS = [
@@ -479,6 +504,56 @@ DOUBLET_PAIR_FIELDS = [
 ]
 
 
+from identity_assay_evidence import choose_alternative, nn_pass, upstream_donor_anchor
+from identity_reconciliation_common import published_nn_confidence
+from identity_reconciliation_common import derive_assay_adjudication
+
+
+def _assay_barcode_key(barcode, library=None):
+    """Group 1 admits the native bare form. Preserve other explicit GEM groups."""
+    return capture_barcode_key(barcode, library)
+
+
+def _assay_barcode_index(canonical_barcodes, library=None):
+    targets = {}
+    for barcode in canonical_barcodes:
+        key = _assay_barcode_key(barcode, library)
+        if key in targets and targets[key] != barcode:
+            raise ValueError(f"Ambiguous within-capture barcode alias: {barcode}")
+        targets[key] = barcode
+    return targets
+
+
+def _align_assay_barcode_keys(records, canonical_barcodes, library=None):
+    targets = _assay_barcode_index(canonical_barcodes, library)
+    aligned = {}
+    for barcode, value in records.items():
+        target = targets.get(_assay_barcode_key(barcode, library))
+        if target is None:
+            continue
+        if target in aligned:
+            raise ValueError(f"Duplicate assay barcode after alignment: {target}")
+        aligned[target] = value
+    return aligned
+
+
+def _atac_nomination_prefix(root, n):
+    if not root:
+        return ""
+    root = Path(root); lib = f"lib{n}"
+    candidates = [root / lib / "demux" / f"{lib}_atac_demuxed",
+                  root / "libraries" / lib / "demux" / f"{lib}_atac_demuxed",
+                  root / lib / f"{lib}_atac_demuxed",
+                  root / "demux" / f"{lib}_atac_demuxed",
+                  root / f"{lib}_atac_demuxed",
+                  root / lib / "demux_nomito" / f"{lib}_demuxed",
+                  root / f"Tet_2025_Multiome-ATAC_{n}" / "demux_nomito" / f"{lib}_demuxed"]
+    found = [str(x) for x in candidates if Path(str(x)+".assignments").is_file()]
+    if len(found) > 1:
+        raise ValueError(f"{lib}: ambiguous ATAC nomination prefixes under {root}: {found}")
+    return found[0] if found else ""
+
+
 def args_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--libraries", nargs="+", required=True)
@@ -486,8 +561,13 @@ def args_parser():
     p.add_argument("--audit-root", required=True)
     p.add_argument("--refined-root", default="")
     p.add_argument("--nn-root", required=True)
+    p.add_argument("--measured-candidate-root",
+                   help="Reuse native assay row order and hypothesis IDs for an unchanged genotype set during a ploidy refresh")
     p.add_argument("--metadata-root", required=True)
     p.add_argument("--output-root", required=True)
+    p.add_argument("--atac-nominations-root", "--atac-root", default="", help="Current independent ATAC demux products; no RNA-derived nomination substitute")
+    p.add_argument("--require-atac-audits", action="store_true",
+                   help="Require complete native RNA and ATAC constrained and unconstrained audits")
     p.add_argument("--top-k", type=int, default=5)
     p.add_argument("--max-candidates", type=int, default=12)
     p.add_argument("--nn-homotypic-threshold", type=float, default=0.90)
@@ -509,13 +589,220 @@ def read_optional_tsv(path: str) -> List[dict]:
         return []
 
 
-def read_runnerups(path: str) -> Dict[str, List[str]]:
-    out = defaultdict(list)
-    for row in read_optional_tsv(path):
-        bc = clean(row.get("barcode")); ident = canonical_genotype(row.get("identity", ""))
-        if bc and ident and ident not in out[bc]:
-            out[bc].append(ident)
+def read_runnerups(path: str, limit: int) -> dict:
+    """Read only each barcode's first K distinct native runners, in native file order."""
+    if not path or not os.path.isfile(path) or not limit:
+        return {}
+    out = defaultdict(dict)
+    # A broad audit can contain hundreds of runners per cell. Stream the full
+    # gzip, retaining only the native rankings that nomination will consume.
+    from identity_reconciliation_common import open_text
+    with open_text(path) as fh:
+        reader = csv.reader(fh, delimiter="\t")
+        fields = next(reader, [])
+        barcode_col = fields.index("barcode")
+        identity_col = fields.index("identity")
+        details = {k: fields.index(k) for k in
+                   ("rank", "llr_vs_winner", "comparison_state", "selection_resolved",
+                    "winner_candidate", "min_margin") if k in fields}
+        for row in reader:
+            if not row:
+                continue
+            bc = row[barcode_col].strip()
+            if not bc or len(out[bc]) >= limit:
+                continue
+            ident = canonical_genotype(row[identity_col])
+            if ident and ident not in out[bc]:
+                out[bc][ident] = {k: row[i] for k, i in details.items()}
     return out
+
+
+def _unresolved_audit_candidates(path):
+    """Native diagnostics keep the leading uncalled alternative outside the runner table."""
+    if not path or not os.path.isfile(path):
+        return {}
+    from identity_reconciliation_common import open_text
+    unresolved = {}
+    with open_text(path) as fh:
+        records = csv.DictReader(fh, delimiter="\t")
+        if "selection_resolved" not in (records.fieldnames or ()):
+            return {}  # Older RNA diagnostics do not identify unresolved selections.
+        for record in records:
+            if record["selection_resolved"] == "0":
+                barcode = clean(record.get("barcode"))
+                if not barcode or barcode in unresolved:
+                    raise ValueError(f"{path}: missing or duplicate unresolved barcode {barcode!r}")
+                unresolved[barcode] = {
+                    k: record[k] for k in ("selection_resolved", "candidate_identity", "min_margin",
+                                           "runnerup_comparison_state", "worst_comparison_state",
+                                           "missing_comparison_alternatives", "worst_competitor") if k in record}
+    return unresolved
+
+
+def _audit_product_stamps(directory, lib):
+    names = ("identity_candidates.tsv.gz", "technical_multiplet_candidates.tsv.gz",
+             "identity_candidate_audit.tsv.gz", "target_identity_universe.txt")
+    stamps = {}
+    for suffix in names:
+        name = f"{lib}.{suffix}"
+        stat = (Path(directory)/name).stat()
+        stamps[name] = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+    return stamps
+
+
+def _candidate_binding_path(directory, n):
+    return Path(directory)/f"lib{n}.atac_audit_inputs.json"
+
+
+def _rna_audit_stamps(root, lib_num, check_headers=False, modes=("unconstrained", "constrained"), pending_ok=False):
+    lib = f"lib{lib_num}"
+    directory = Path(root) / lib
+    if not pending_ok and (directory / ".rna_audit_publication.json").exists():
+        raise ValueError(f"{lib}: RNA audit publication incomplete under {directory}")
+    required_columns = {
+        "assignments": (),
+        "diagnostics.gz": ("barcode", "assignment", "min_margin", "selection_resolved", "candidate_identity"),
+        "runner_ups.gz": ("barcode", "rank", "identity", "comparison_state", "selection_resolved"),
+    }
+    stamps = {}
+    for mode in modes:
+        for suffix, columns in required_columns.items():
+            path = directory / f"{lib}_audit_{mode}.{suffix}"
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing native RNA posthoc audit: {path}")
+            if check_headers and columns:
+                with gzip.open(path, "rt") as fh:
+                    header = fh.readline().rstrip("\r\n").split("\t")
+                missing = set(columns).difference(header)
+                if missing:
+                    raise ValueError(f"{path}: missing native RNA audit columns {sorted(missing)}")
+            info = path.stat()
+            stamps[path.name] = [str(path.resolve()), info.st_ino, info.st_size, info.st_mtime_ns]
+    return stamps
+
+
+def rna_native_audits_ready(audit_root, lib_num):
+    try:
+        _rna_audit_stamps(audit_root, lib_num, check_headers=True)
+        return True
+    except (OSError, ValueError, EOFError):
+        return False
+
+
+def rna_cached_audit_main():
+    """Restore only missing native audit menus using existing RNA counts and production rosters."""
+    import fcntl
+    import subprocess
+    import tempfile
+    from swap_audit_prepare import prepare_audit_rosters, audit_demux_commands
+    parser = argparse.ArgumentParser(description=rna_cached_audit_main.__doc__)
+    parser.add_argument("--library", type=int, required=True)
+    parser.add_argument("--audit-root", required=True)
+    parser.add_argument("--counts-prefix", required=True)
+    parser.add_argument("--expected-pool-metadata", required=True)
+    parser.add_argument("--allowed-identities")
+    parser.add_argument("--binary", default="demux_parallel")
+    parser.add_argument("--threads", type=int, default=8)
+    args = parser.parse_args()
+    lib = f"lib{args.library}"
+    directory = Path(args.audit_root) / lib
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / ".rna_audit_publication.json"
+    with (directory / ".rna_audit_repair.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if rna_native_audits_ready(args.audit_root, args.library):
+            print(f"Reusing both native RNA audit menus for {lib}")
+            return 0
+        modes = ("unconstrained", "constrained")
+        missing = []
+        if marker.exists():
+            # Interrupted publication can leave a mixture of generations. Replay the affected menus.
+            missing = json.loads(marker.read_text())
+            if not missing or not set(missing) <= set(modes):
+                raise ValueError(f"Invalid pending RNA audit publication: {marker}")
+        for mode in modes:
+            try:
+                _rna_audit_stamps(args.audit_root, args.library, True, (mode,), pending_ok=True)
+            except (OSError, ValueError, EOFError):
+                if mode not in missing:
+                    missing.append(mode)
+        with tempfile.TemporaryDirectory(prefix=".rna-audit-", dir=directory) as work:
+            stage = Path(work) / lib
+            stage.mkdir()
+            _, expected, broad, constrained, _ = prepare_audit_rosters(
+                stage, args.counts_prefix + ".samples", args.expected_pool_metadata, args.allowed_identities)
+            if not expected.get(lib):
+                raise ValueError(f"Missing {lib} in expected pool metadata")
+            commands = audit_demux_commands(stage, lib, broad, constrained, args.binary, args.threads)
+            for mode, command in zip(modes, commands):
+                if mode not in missing:
+                    continue
+                prefix = stage / f"{lib}_audit_{mode}"
+                for suffix in (".counts", ".samples", ".condf"):
+                    source = Path(args.counts_prefix + suffix)
+                    if suffix != ".condf" or source.is_file():
+                        Path(str(prefix) + suffix).symlink_to(source.resolve(strict=True))
+                print(f"Rebuilding native RNA {mode} audit for {lib} from {args.counts_prefix}", flush=True)
+                subprocess.run(command, check=True)
+            _rna_audit_stamps(work, args.library, True, missing)
+            for mode in missing:
+                if not (stage / f"{lib}_audit_{mode}.summary").is_file():
+                    raise ValueError(f"{lib}: missing native {mode} audit summary")
+            json_dump_atomic(str(marker), missing)
+            for mode in missing:
+                for suffix in (".assignments", ".diagnostics.gz", ".runner_ups.gz", ".summary"):
+                    name = f"{lib}_audit_{mode}{suffix}"
+                    os.replace(stage / name, directory / name)
+            marker.unlink()
+        _rna_audit_stamps(args.audit_root, args.library, True)
+    return 0
+
+
+def candidate_atac_audits_current(candidate_dir, atac_root, lib_num, rna_audit_root=None):
+    """Whether the published candidate products used the current native audits from both assays."""
+    try:
+        from atac_posthoc import verified_generation
+        audit = verified_generation(Path(atac_root)/f"lib{lib_num}"/"posthoc", lib_num)
+        with _candidate_binding_path(candidate_dir, lib_num).open() as fh:
+            binding = json.load(fh)
+        return (binding["schema"] == 3 and binding["audit_generation"] == str(audit)
+                and binding["audit_receipt_sha256"] == sha256_file(str(audit/"complete.json"))
+                and binding["rna_native_audits"] == _rna_audit_stamps(
+                    rna_audit_root or binding["rna_audit_root"], lib_num)
+                and binding["candidate_products"] == _audit_product_stamps(candidate_dir, f"lib{lib_num}"))
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError, IndexError):
+        return False
+
+
+def publish_candidate_audit_binding(source_dir, dest_dir, lib_num):
+    """Called after the candidate publisher moves or reuses all four equivalent tables."""
+    with _candidate_binding_path(source_dir, lib_num).open() as fh:
+        binding = json.load(fh)
+    binding["candidate_products"] = _audit_product_stamps(dest_dir, f"lib{lib_num}")
+    json_dump_atomic(str(_candidate_binding_path(dest_dir, lib_num)), binding)
+
+
+def _atac_audit_nominations(root, n, current, top_k, required):
+    if not root:
+        if required:
+            raise ValueError("--require-atac-audits requires --atac-nominations-root")
+        return {}, None
+    lib = f"lib{n}"
+    source = Path(root)/lib/"posthoc"
+    if not required and not (source.exists() or source.is_symlink()):
+        return {}, None
+    from atac_posthoc import verified_generation
+    directory = verified_generation(source, n)
+    marker = directory/"complete.json"
+    digest = sha256_file(str(marker))
+    audits = {}
+    for mode in ("unconstrained", "constrained"):
+        prefix = str(directory/f"{lib}_audit_{mode}")
+        winners = _align_assay_barcode_keys(read_assignments(prefix + ".assignments"), current)
+        runners = _align_assay_barcode_keys(read_runnerups(prefix + ".runner_ups.gz", top_k), current)
+        unresolved = _align_assay_barcode_keys(_unresolved_audit_candidates(prefix + ".diagnostics.gz"), current)
+        audits[mode] = (winners, runners, unresolved)
+    return audits, {"schema": 3, "audit_generation": str(directory), "audit_receipt_sha256": digest}
 
 
 def discover_audit_assignment(libdir: str, lib: str, mode: str) -> str:
@@ -531,11 +818,11 @@ def discover_audit_assignment(libdir: str, lib: str, mode: str) -> str:
     return ""
 
 
-def discover_audit_runnerups(libdir: str, lib: str, mode: str) -> str:
+def discover_audit_detail(libdir: str, lib: str, mode: str, suffix: str) -> str:
     patterns = [
-        os.path.join(libdir, f"{lib}_audit_{mode}.runner_ups.gz"),
-        os.path.join(libdir, f"{lib}.audit_{mode}.runner_ups.gz"),
-        os.path.join(libdir, f"*audit_{mode}*.runner_ups.gz"),
+        os.path.join(libdir, f"{lib}_audit_{mode}.{suffix}"),
+        os.path.join(libdir, f"{lib}.audit_{mode}.{suffix}"),
+        os.path.join(libdir, f"*audit_{mode}*.{suffix}"),
     ]
     for pat in patterns:
         hits = sorted(glob.glob(pat))
@@ -600,14 +887,6 @@ def candidate_biological_status(
     return "NOT_REAL_GLOBAL_BIOLOGICAL_LINE", "TECHNICAL_MULTIPLET_ONLY"
 
 
-def nn_rows(path: str) -> Dict[str, dict]:
-    out = {}
-    for row in read_optional_tsv(path):
-        bc = clean(row.get("barcode") or row.get("cell") or row.get("Barcode"))
-        if bc: out[bc] = row
-    return out
-
-
 def swap_rows(path: str) -> Dict[str, dict]:
     out = {}
     for row in read_optional_tsv(path):
@@ -658,6 +937,34 @@ def state_for(genotype: str, homotypic_requested: bool = False) -> str:
     return biological_state(genotype, "TETRAPLOID" if len(comps) == 2 else "DIPLOID")
 
 
+def _measured_candidate_slots(path, lib):
+    slots = defaultdict(dict)
+    for row in iter_tsv(path):
+        barcode, genotype, hypothesis = row["barcode"], row["donor_genotype"], row["hypothesis_id"]
+        if row["library"] != lib or not (barcode and genotype and hypothesis):
+            raise ValueError(f"{path}: invalid measured hypothesis for {lib}/{barcode}")
+        menu = slots[barcode]
+        if genotype in menu:
+            raise ValueError(f"{path}: duplicate measured genotype for {lib}/{barcode}")
+        menu[genotype] = hypothesis
+    for barcode, menu in slots.items():
+        if len(set(menu.values())) != len(menu):
+            raise ValueError(f"{path}: duplicate measured hypothesis ID for {lib}/{barcode}")
+    return slots
+
+
+def _candidate_slots(lib, barcode, kept, reference):
+    # Selection and biological priority come from the new nominations. Native
+    # likelihood tie-breaking uses table order and hypothesis IDs independently.
+    if reference and reference.keys() == set(kept):
+        priorities = {g: rank for rank, g in enumerate(kept, 1)}
+        for g, hypothesis in reference.items():
+            yield g, hypothesis, priorities[g]
+    else:
+        for rank, g in enumerate(kept, 1):
+            yield g, f"{lib}:{barcode}:H{rank:02d}", rank
+
+
 def candidates_main():
     args = args_parser(); libs = parse_library_spec(args.libraries)
     meta = expected_metadata(args.metadata_root)
@@ -667,18 +974,36 @@ def candidates_main():
 
     for n in libs:
         lib = f"lib{n}"; prefix = demux_prefix(args.demux_root, n); libdir = os.path.join(args.audit_root, lib)
+        measured_slots = (_measured_candidate_slots(
+            Path(args.measured_candidate_root) / f"{lib}.identity_candidates.tsv.gz", lib)
+            if args.measured_candidate_root else {})
+        rna_stamps = _rna_audit_stamps(args.audit_root, n, check_headers=True) if args.require_atac_audits else None
         current = read_assignments(prefix + ".assignments")
         refined_path = os.path.join(args.refined_root, lib, f"{lib}.refined_assignments") if args.refined_root else ""
         refined = read_refined_assignments(refined_path)
         swaps = swap_rows(audit_path(args.audit_root, n, "swap_scores.tsv"))
         report = swap_report(audit_path(args.audit_root, n, "swap_report.tsv"))
-        nn = nn_rows(os.path.join(args.nn_root, f"{lib}.ploidy_calls_nn.tsv"))
+        nn = nn_map(os.path.join(args.nn_root, f"{lib}.ploidy_calls_nn.tsv"), lib, current)
         uncon_path = discover_audit_assignment(libdir, lib, "unconstrained")
         con_path = discover_audit_assignment(libdir, lib, "constrained")
         uncon = read_assignments(uncon_path) if uncon_path else {}
         constrained = read_assignments(con_path) if con_path else {}
-        uncon_ru = read_runnerups(discover_audit_runnerups(libdir, lib, "unconstrained"))
-        con_ru = read_runnerups(discover_audit_runnerups(libdir, lib, "constrained"))
+        if args.top_k < 0:
+            raise ValueError("--top-k must be nonnegative")
+        initial_rna_runners = read_runnerups(prefix + ".runner_ups.gz", args.top_k)
+        uncon_ru = read_runnerups(discover_audit_detail(libdir, lib, "unconstrained", "runner_ups.gz"), args.top_k)
+        con_ru = read_runnerups(discover_audit_detail(libdir, lib, "constrained", "runner_ups.gz"), args.top_k)
+        uncon_unresolved = _unresolved_audit_candidates(discover_audit_detail(libdir, lib, "unconstrained", "diagnostics.gz"))
+        con_unresolved = _unresolved_audit_candidates(discover_audit_detail(libdir, lib, "constrained", "diagnostics.gz"))
+        atac_audits, audit_binding = _atac_audit_nominations(
+            args.atac_nominations_root, n, current, args.top_k, args.require_atac_audits)
+        atac_prefix = _atac_nomination_prefix(args.atac_nominations_root, n)
+        atac_calls = _align_assay_barcode_keys(read_assignments(atac_prefix + ".assignments"), current) if atac_prefix else {}
+        atac_runners = _align_assay_barcode_keys(read_runnerups(atac_prefix + ".runner_ups.gz", args.top_k), current) if atac_prefix else {}
+        if args.require_atac_audits and not atac_prefix:
+            raise ValueError(f"{lib}: missing expected-roster ATAC assignments under {args.atac_nominations_root}")
+        if args.atac_nominations_root and not atac_prefix:
+            print(f"WARNING: {lib}: independent ATAC nomination data unavailable under {args.atac_nominations_root}", file=sys.stderr)
         expected = meta.get(lib, {})
         event_donor = canonical_genotype(clean(report.get("top_unexpected_component_supported")))
         if "+" in event_donor:
@@ -697,8 +1022,12 @@ def candidates_main():
             # Original demux remains a candidate/audit field, not the state we silently revert to.
             cur_g = refined_g or demux_g
             sw = swaps.get(bc, {})
-            u_g = canonical_genotype(uncon.get(bc, {}).get("assignment", "") or sw.get("audit_unconstrained_best", ""))
-            c_g = canonical_genotype(constrained.get(bc, {}).get("assignment", "") or sw.get("audit_constrained_best", ""))
+            u_g = canonical_genotype(uncon.get(bc, {}).get("assignment", "") or
+                                     (sw.get("audit_unconstrained_best", "")
+                                      if not args.require_atac_audits and bc not in uncon_unresolved else ""))
+            c_g = canonical_genotype(constrained.get(bc, {}).get("assignment", "") or
+                                     (sw.get("audit_constrained_best", "")
+                                      if not args.require_atac_audits and bc not in con_unresolved else ""))
             origins: Dict[str, Set[str]] = defaultdict(set)
             raw_labels: Dict[str, Set[str]] = defaultdict(set)
             notes: Dict[str, List[str]] = defaultdict(list)
@@ -772,17 +1101,46 @@ def candidates_main():
                 return True
 
             add(demux_g, "CURRENT_DEMUX")
+            for g in initial_rna_runners.get(bc, {}):
+                add(g, "RNA_EXPECTED_ROSTER_RUNNER")
             if refined_g: add(refined_g, "CURRENT_REFINED")
             if cur_g not in origins: add(cur_g, "CURRENT_REFINED" if refined_g else "CURRENT_DEMUX")
-            if u_g: add(u_g, "AUDIT_UNCONSTRAINED_WINNER")
-            if c_g: add(c_g, "AUDIT_CONSTRAINED_WINNER")
-            for g in uncon_ru.get(bc, [])[:args.top_k]: add(g, "AUDIT_UNCONSTRAINED_TOP_RUNNER")
-            for g in con_ru.get(bc, [])[:args.top_k]: add(g, "AUDIT_CONSTRAINED_TOP_RUNNER")
+            native_audit = defaultdict(dict)
+            def nominate_audit(source, winner, assignment, runners, unresolved):
+                if winner and unresolved:
+                    raise ValueError(f"{lib} {bc}: {source} has both a published call and an unresolved diagnostic")
+                lead = canonical_genotype(unresolved.get("candidate_identity"))
+                if lead:
+                    add(lead, source + "_UNRESOLVED_CANDIDATE")
+                    native_audit[lead][source] = dict(unresolved, role="unresolved_candidate")
+                if winner:
+                    add(winner, source + "_WINNER")
+                    score = assignment.get("score", "")
+                    if score:
+                        native_audit[winner][source] = {"assignment_score": score, "role": "winner"}
+                for g, evidence in runners.items():
+                    add(g, source + "_TOP_RUNNER")
+                    native_audit[g][source] = dict(evidence, role="runner")
+            nominate_audit("AUDIT_UNCONSTRAINED", u_g, uncon.get(bc, {}), uncon_ru.get(bc, {}), uncon_unresolved.get(bc, {}))
+            nominate_audit("AUDIT_CONSTRAINED", c_g, constrained.get(bc, {}), con_ru.get(bc, {}), con_unresolved.get(bc, {}))
+            atac_winner = canonical_genotype(atac_calls.get(bc, {}).get("assignment", ""))
+            if atac_winner:
+                add(atac_winner, "ATAC_INDEPENDENT_WINNER")
+            for g in atac_runners.get(bc, {}):
+                add(g, "ATAC_INDEPENDENT_RUNNER")
+            atac_audit_winners = []
+            for mode, (winners, runners, unresolved) in atac_audits.items():
+                assignment = winners.get(bc, {})
+                winner = assignment.get("assignment", "")
+                nominate_audit("ATAC_AUDIT_" + mode.upper(), winner, assignment, runners.get(bc, {}), unresolved.get(bc, {}))
+                if winner:
+                    atac_audit_winners.append(winner)
 
-            # Expected library identities are kept as a bounded context set. Prefer those sharing a current component.
+            # All expected identities remain in the screen. Both assays' credible
+            # nominations are protected equally; caps may only trim other context.
             expected_sorted = sorted(expected)
             shared_expected = [g for g in expected_sorted if set(donor_components(g)) & set(donor_components(cur_g))]
-            for g in (shared_expected + expected_sorted)[:args.top_k]: add(g, "EXPECTED_LIBRARY_IDENTITY")
+            for g in dict.fromkeys(shared_expected + expected_sorted): add(g, "EXPECTED_LIBRARY_IDENTITY")
 
             unexpected = clean(sw.get("unexpected_components"))
             unexpected_tokens = [canonical_genotype(x) for x in unexpected.replace(";", ",").split(",") if clean(x)]
@@ -807,10 +1165,17 @@ def candidates_main():
                     record_technical(composition, "KNOWN_TETRAPLOID_PLUS_EXTRA_DONOR",
                                      "KNOWN_TETRAPLOID_PLUS_EXTRA_DONOR", donor)
 
+            for g, evidence in native_audit.items():
+                key = (bc, g, "UNMADE_DONOR_PAIR")
+                if key in technical_by_key:
+                    technical_by_key[key]["native_audit_evidence"] = json.dumps(
+                        evidence, sort_keys=True, separators=(",", ":"))
+
             nnrow = nn.get(bc, {})
             ptet = ffloat(nnrow.get("prob_tetraploid"))
             qc = clean(nnrow.get("qc_pass") or nnrow.get("QC_pass") or nnrow.get("status"))
-            nn_good = math.isfinite(ptet) and ptet >= args.nn_homotypic_threshold and qc.lower() not in {"0", "false", "fail", "failed"}
+            nn_good = (nn_pass(qc) and nn_call_agrees(nnrow.get("ploidy_call") or nnrow.get("predicted_ploidy"), ptet)
+                       and ptet >= args.nn_homotypic_threshold)
             if nn_good and len(donor_components(cur_g)) == 1:
                 homotypic_g = canonical_genotype(f"{cur_g}+{cur_g}")
                 # NN can nominate A+A only when that exact homotet line exists in
@@ -825,7 +1190,7 @@ def candidates_main():
             trigger = droplet_flag.lower() not in {"", "none", "single", "single_cell", "0", "no"} or (math.isfinite(quad) and quad > 0)
             if trigger:
                 component_pool = []
-                for g in [cur_g, demux_g, refined_g, u_g, c_g] + nominated:
+                for g in [cur_g, demux_g, refined_g, u_g, c_g] + atac_audit_winners + nominated:
                     for d in donor_components(g):
                         if d not in component_pool: component_pool.append(d)
                 if 3 <= len(component_pool) <= 4:
@@ -834,7 +1199,14 @@ def candidates_main():
             # Determine candidate priority and cap while never dropping current/refined.
             priority_order = {
                 "CURRENT_DEMUX": 0, "CURRENT_REFINED": 1, "PARTNER_PRESERVING_REPLACEMENT": 2,
-                "AUDIT_UNCONSTRAINED_WINNER": 3, "AUDIT_CONSTRAINED_WINNER": 4,
+                "AUDIT_UNCONSTRAINED_WINNER": 3, "AUDIT_CONSTRAINED_WINNER": 3,
+                "ATAC_AUDIT_UNCONSTRAINED_WINNER": 3, "ATAC_AUDIT_CONSTRAINED_WINNER": 3,
+                "AUDIT_UNCONSTRAINED_UNRESOLVED_CANDIDATE": 7, "AUDIT_CONSTRAINED_UNRESOLVED_CANDIDATE": 7,
+                "ATAC_AUDIT_UNCONSTRAINED_UNRESOLVED_CANDIDATE": 7, "ATAC_AUDIT_CONSTRAINED_UNRESOLVED_CANDIDATE": 7,
+                "ATAC_AUDIT_UNCONSTRAINED_TOP_RUNNER": 7, "ATAC_AUDIT_CONSTRAINED_TOP_RUNNER": 7,
+                "AUDIT_CONSTRAINED_TOP_RUNNER": 7,
+                "ATAC_INDEPENDENT_WINNER": 3, "ATAC_INDEPENDENT_RUNNER": 7,
+                "RNA_EXPECTED_ROSTER_RUNNER": 7,
                 "EVENT_NOMINATED_DONOR": 5, "HOMOTYPIC_FROM_NN": 6,
                 "AUDIT_UNCONSTRAINED_TOP_RUNNER": 7, "EXPECTED_LIBRARY_IDENTITY": 8,
                 "MULTIPLET_RESIDUAL_CANDIDATE": 9,
@@ -842,17 +1214,27 @@ def candidates_main():
             ordered = sorted(origins, key=lambda g: (min(priority_order.get(o, 99) for o in origins[g]), g))
             # Invalid global hypotheses were already removed by add().  Cap only
             # the biologically admissible set, and never drop the frozen H0.
-            kept = [cur_g] if cur_g in origins else []
+            protected_sources = {"CURRENT_DEMUX", "CURRENT_REFINED",
+                                 "AUDIT_UNCONSTRAINED_WINNER", "AUDIT_CONSTRAINED_WINNER",
+                                 "AUDIT_UNCONSTRAINED_TOP_RUNNER", "AUDIT_CONSTRAINED_TOP_RUNNER",
+                                 "AUDIT_UNCONSTRAINED_UNRESOLVED_CANDIDATE", "AUDIT_CONSTRAINED_UNRESOLVED_CANDIDATE",
+                                 "ATAC_AUDIT_UNCONSTRAINED_UNRESOLVED_CANDIDATE", "ATAC_AUDIT_CONSTRAINED_UNRESOLVED_CANDIDATE",
+                                 "RNA_EXPECTED_ROSTER_RUNNER", "ATAC_INDEPENDENT_WINNER", "ATAC_INDEPENDENT_RUNNER",
+                                 "ATAC_AUDIT_UNCONSTRAINED_WINNER", "ATAC_AUDIT_CONSTRAINED_WINNER",
+                                 "ATAC_AUDIT_UNCONSTRAINED_TOP_RUNNER", "ATAC_AUDIT_CONSTRAINED_TOP_RUNNER",
+                                 "EXPECTED_LIBRARY_IDENTITY", "HOMOTYPIC_FROM_NN"}
+            kept = [g for g in ordered if origins[g] & protected_sources]
+            if cur_g in origins and cur_g not in kept:
+                kept.insert(0, cur_g)
+            limit = max(args.max_candidates, len(kept))
             for g in ordered:
-                if g == cur_g:
-                    continue
-                if len(kept) >= args.max_candidates:
-                    break
-                kept.append(g)
+                if g not in kept and len(kept) < limit:
+                    kept.append(g)
+            scope_complete = len(kept) == len(origins)
 
             current_state = state_for(cur_g)
             output_by_candidate = {}
-            for rank, g in enumerate(kept, 1):
+            for g, hypothesis, rank in _candidate_slots(lib, bc, kept, measured_slots.pop(bc, None)):
                 state = state_for(g, False)
                 comps = donor_components(g)
                 meta_row = expected.get(g, {})
@@ -872,11 +1254,11 @@ def candidates_main():
                     droplet_constituents = "|".join(f"D[{x}]" for x in comps) if len(comps) >= 3 else ""
                     biological_ploidy = ploidy_for(g, False)
                 candidate_output = {
-                    "library": lib, "barcode": bc, "hypothesis_id": f"{lib}:{bc}:H{rank:02d}",
+                    "library": lib, "barcode": bc, "hypothesis_id": hypothesis,
                     "state_notation": state, "donor_genotype": g, "donor_components": ",".join(comps),
                     "biological_ploidy": biological_ploidy, "droplet_state": droplet_state,
                     "droplet_constituents": droplet_constituents,
-                    "candidate_origin": ",".join(sorted(origins[g], key=lambda x: priority_order.get(x, 99))),
+                    "candidate_origin": ",".join(sorted(origins[g], key=lambda x: (priority_order.get(x, 99), x))),
                     "current_state_notation": current_state, "current_donor_genotype": cur_g,
                     "expected_genotype_status": expected_status,
                     "project_genotype_status": project_status,
@@ -888,6 +1270,7 @@ def candidates_main():
                     "candidate_generation_notes": ";".join(sorted(set(notes[g])))
                     + (";CANDIDATE_CAP_APPLIED" if len(origins) > len(kept) else "")
                     + (f";GLOBAL_UNIVERSE_FILTERED={filtered_global}" if filtered_global else ""),
+                    "candidate_scope_complete": scope_complete,
                     "schema_version": SCHEMA_VERSION,
                 }
                 rows.append(candidate_output)
@@ -951,6 +1334,8 @@ def candidates_main():
                     "candidate_tier": str(min(
                         priority_order.get(source, 99) for source in origins[g])),
                     "candidate_rank_within_source": ";".join(ranks_by_candidate[g]),
+                    "native_audit_evidence": (json.dumps(native_audit[g], sort_keys=True, separators=(",", ":"))
+                                              if g in native_audit else ""),
                     "candidate_eligibility": (
                         "SCOREABLE" if g in output_by_candidate else "SET_ASIDE"),
                     "candidate_set_aside_reason": (
@@ -963,6 +1348,8 @@ def candidates_main():
                 candidate_audit_rows.append(evidence)
                 candidate_audit_by_key[(bc, g)] = evidence
 
+        binding_path = _candidate_binding_path(out_root, n)
+        binding_path.unlink(missing_ok=True)
         out_path = out_root / f"{lib}.identity_candidates.tsv.gz"
         write_tsv(str(out_path), rows, FIELDS)
         technical_rows = list(technical_by_key.values())
@@ -1038,12 +1425,31 @@ def candidates_main():
             candidate_audit_rows, CANDIDATE_AUDIT_FIELDS,
         )
         (out_root / f"{lib}.target_identity_universe.txt").write_text("".join(g + "\n" for g in sorted(universe)))
+        if audit_binding is not None and rna_stamps is not None:
+            if _rna_audit_stamps(args.audit_root, n) != rna_stamps:
+                raise ValueError(f"{lib}: native RNA audit products changed during nomination")
+            audit_binding["rna_audit_root"] = os.path.abspath(args.audit_root)
+            audit_binding["rna_native_audits"] = rna_stamps
+            audit_binding["candidate_products"] = _audit_product_stamps(out_root, lib)
+            json_dump_atomic(str(binding_path), audit_binding)
         print(f"{lib}: {len(rows)} biological candidate rows, {len(technical_rows)} technical-multiplet candidates, {len(universe)} scoreable identities")
 
     event_rows = []
     for (lib, donor, source, replaced, preserved, origin), count in sorted(event_counts.items()):
         event_rows.append({"library": lib, "unexpected_component": donor, "source_identity": source, "replaced_component": replaced, "preserved_partner": preserved, "n_cells_nominated": count, "candidate_origin": origin})
-    write_tsv(str(out_root / "all_libraries.identity_events_candidates.tsv"), event_rows, CANDIDATE_EVENT_FIELDS)
+    import fcntl
+    selected_libraries = {f"lib{number}" for number in libs}
+    for library in sorted(selected_libraries, key=natural_key):
+        write_tsv(str(out_root / f"{library}.identity_events_candidates.tsv"),
+                  [row for row in event_rows if row["library"] == library], CANDIDATE_EVENT_FIELDS)
+    with open(out_root / ".candidate_event_summary.lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        gathered = []
+        for source in sorted(out_root.glob("lib*.identity_events_candidates.tsv")):
+            gathered.extend(read_tsv(str(source)))
+        write_tsv(str(out_root / "all_libraries.identity_events_candidates.tsv"),
+                  gathered, CANDIDATE_EVENT_FIELDS)
+
     return 0
 
 
@@ -1192,10 +1598,18 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from identity_reconciliation_common import (
     DEFAULT_IDENTITY_POLICY, DEFAULT_IDENTITY_POLICY_SHA256, POLICY_VERSION, SCHEMA_VERSION, biological_state, canonical_genotype, clean,
     classify_singlet_library_relationship, donor_components, expected_library_context, ffloat, fint, json_dump_atomic,
-    natural_key, pairwise_library_roster,
-    parse_library_spec, read_assignments, read_refined_assignments, read_tsv,
+    has_explicit_multiplet_evidence, natural_key, pairwise_library_roster,
+    nn_supported_ploidy, parse_library_spec, read_assignments, read_refined_assignments, read_tsv,
     sha256_file, write_headerless_tsv, write_tsv,
 )
+
+from occupancy_culture_composition import COMPOSITION_FIELDS
+from occupancy_culture_source import resolve_culture_workbook
+from occupancy_cultures import load_culture_context
+from occupancy_reconcile_io import _merge_reconciled_ledgers, _write_reconciled_cells
+from occupancy_cassette_support import ORIGIN_DECISION_FIELDS, require_origin_decision_manifest
+from occupancy_diploid_origin import SOURCE_FIELDS, align_final_origin, annotate_decisions, origin_lookup
+from occupancy_reconcile_io import protect_ledger_scope as _protect_broader_ledger
 
 CELL_FIELDS = [
     "library", "barcode", "original_demux_assignment", "original_demux_type",
@@ -1206,16 +1620,19 @@ CELL_FIELDS = [
     "proposed_global_biological_status", "proposed_library_expected_status",
     "proposed_biological_admissibility", "singlet_library_relationship",
     "expected_composite_context", "library_exchange_evidence_eligible",
-    "occupancy_resolution_status",
-    "competing_technical_state",
+    "capture_ploidy_context", "capture_expected_genotypes", "occupancy_resolution_status", *OCCUPANCY_FIELDS, *CONTROL_SOURCE_FIELDS, "empirical_mt", "empirical_mt_pair_evidence", "empirical_parent_species",
+    "callable_diploid_donors", "current_occupancy_status", *("current_" + field for field in OCCUPANCY_FIELDS),
+    "current_physical_state", "proposed_physical_state", "competing_technical_state",
     "proposed_uid", "proposed_uid_candidate_count", "proposed_uid_candidates",
     "proposed_uid_resolution_status", "proposed_uid_resolution_basis", "proposed_uid_resolution_scope",
     "reconciled_state", "reconciled_donor_genotype", "reconciled_biological_ploidy",
     "reconciled_droplet_state", "original_uid", "reconciled_uid",
+    "current_uid", "current_uid_candidates", "current_uid_candidate_count", "current_uid_resolution_status",
     "uid_candidate_count", "uid_candidates", "uid_resolution_status",
     "uid_resolution_basis", "uid_resolution_scope", "uid_member_details",
     "fz_batch_candidates", "corrected_fzgrp_candidates",
     "nuclear_current_ll", "nuclear_alternative_ll", "nuclear_delta_ll", "nuclear_rank",
+    "rna_score_model", "rna_candidate_fit_status", "rna_raw_alternative_ll",
     "nuclear_informative_depth", "nuclear_dosage_concordance_current",
     "nuclear_dosage_concordance_alternative", "nuclear_residual_current",
     "nuclear_residual_alternative", "nuclear_fold_support_fraction", "nuclear_status",
@@ -1269,12 +1686,18 @@ META_AMEND_FIELDS = [
 
 def reconcile_parse_args():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--workers", type=int, default=1, help="Concurrent libraries in each reconciliation pass")
+    p.add_argument("--rebuild", action="store_true", help="Recompute all selected captures without using published decisions")
+    p.add_argument("--nn-homotypic-threshold", type=float, help="Tetraploid cutoff from the selected NN model")
+    p.add_argument("--mapping-input-root", default="")
+    p.add_argument("--culture-workbook", default="", help="Fallback path to the capture-design workbook used to build metadata")
     p.add_argument("--libraries", nargs="+", required=True)
     p.add_argument("--metadata-root", required=True)
     p.add_argument("--candidate-root", required=True)
     p.add_argument("--doublet-context-root", default="")
     p.add_argument("--nuclear-root", required=True)
     p.add_argument("--mt-root", required=True)
+    p.add_argument("--require-mt", action="store_true", help="Require complete native mitochondrial donor scores for the candidate menu")
     p.add_argument("--atac-root", default="")
     p.add_argument("--nn-root", required=True)
     p.add_argument("--refined-root", default="")
@@ -1287,16 +1710,33 @@ def reconcile_parse_args():
     p.add_argument("--reports-root", required=True)
     p.add_argument("--evidence-mode", choices=("rna", "rna-atac"), default="rna")
     p.add_argument("--write-reconciled-assignments", action="store_true")
-    p.add_argument("--auto-apply", action="store_true", default=None)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--auto-apply", dest="auto_apply", action="store_true")
+    mode.add_argument("--review-only", dest="auto_apply", action="store_false")
+    p.set_defaults(auto_apply=None)
+    p.add_argument("--identity-policy", default="", help="JSON overrides for explicit decision predicates; never calibration probabilities")
     return p.parse_args()
 
 
-def score_map(path: str) -> Dict[str, Dict[str, dict]]:
+def score_map(path: str, expected_library=None) -> Dict[str, Dict[str, dict]]:
+    rows = iter_tsv(path) if path and os.path.isfile(path) else ()
+    return _score_rows(rows, path, expected_library)
+
+
+def _score_rows(rows, path, expected_library=None):
     out = defaultdict(dict)
-    if not path or not os.path.isfile(path): return out
-    for row in read_tsv(path):
+    for row in rows:
+        if expected_library is not None:
+            library = clean(row.get("library"))
+            if library.isdigit():
+                library = "lib" + library
+            if library != expected_library:
+                raise ValueError(f"Score library mismatch in {path}: {library} != {expected_library}")
         bc = clean(row.get("barcode")); hid = clean(row.get("hypothesis_id"))
-        if bc and hid: out[bc][hid] = row
+        if bc and hid:
+            if hid in out[bc]:
+                raise ValueError(f"Duplicate score key in {path}: {bc}/{hid}")
+            out[bc][hid] = row
     return out
 
 
@@ -1309,10 +1749,13 @@ def mt_donor_score_map(path: str) -> Dict[str, Dict[str, dict]]:
     its constituent-donor level.  Compound mitochondrial genotypes are never
     created or scored here.
     """
+    rows = iter_tsv(path) if path and os.path.isfile(path) else ()
+    return _mt_donor_score_rows(rows)
+
+
+def _mt_donor_score_rows(rows):
     out = defaultdict(dict)
-    if not path or not os.path.isfile(path):
-        return out
-    for row in read_tsv(path):
+    for row in rows:
         bc = clean(row.get("barcode")); donor = canonical_genotype(row.get("donor_genotype", ""))
         if not bc or len(donor_components(donor)) != 1:
             continue
@@ -1343,8 +1786,16 @@ MT_LEGACY_SCORE_SCHEMA = "mt_identity_scores_v3_donor_probe"
 MT_PAIRWISE_SCORE_SCHEMA = "mt_identity_scores_v4_pairwise_uncertainty"
 
 
+def _validated_mt_contrasts(rows):
+    from mt_pairwise_contract import validated_pairs
+    try:
+        return validated_pairs(rows), ""
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        return {}, str(exc)
+
+
 def mt_pairwise_verification(donor_rows, proposed_components, current_components,
-                             mode, support_delta=4.0):
+                             mode, support_delta=4.0, *, parsed=None):
     """Verify MT evidence using v4 pair margins, never per-donor raw likelihoods.
 
     A singlet must beat every declared donor. A disjoint real line needs one
@@ -1384,67 +1835,9 @@ def mt_pairwise_verification(donor_rows, proposed_components, current_components
     if not math.isfinite(support_delta) or support_delta < 0:
         return reject("INVALID_MT_SUPPORT_THRESHOLD")
 
-    pairs = {}
-    numeric_fields = ("delta", "nominal_delta", "lower_delta", "upper_delta")
-    count_fields = ("shared_sites", "distinguishing_sites", "shared_molecules",
-                    "model_sites", "model_molecules", "uncertain_sites", "missing_sites", "excluded_sites")
-    try:
-        for donor, source in donor_rows.items():
-            if source.get("_mt_consumer_error"):
-                raise ValueError(source["_mt_consumer_error"])
-            if canonical_genotype(source.get("donor_genotype", "")) != donor:
-                raise ValueError("DONOR_ROW_KEY_MISMATCH")
-            entries = json.loads(source.get("mt_pairwise_evidence", ""))
-            if not isinstance(entries, list):
-                raise ValueError("PAIRWISE_EVIDENCE_NOT_ARRAY")
-            by_other = {}
-            for pair in entries:
-                if not isinstance(pair, dict):
-                    raise ValueError("INVALID_PAIRWISE_ENTRY")
-                other = pair.get("other")
-                if other not in donors - {donor} or other in by_other:
-                    raise ValueError("INVALID_OR_DUPLICATE_COMPETITOR")
-                if pair.get("tier") not in {"DIRECT", "REFERENCE_UNCERTAINTY", "UNRESOLVED"}:
-                    raise ValueError("UNKNOWN_PAIRWISE_TIER")
-                if type(pair.get("eligible")) is not bool:
-                    raise ValueError("INVALID_PAIRWISE_ELIGIBILITY")
-                for key in numeric_fields:
-                    value = pair[key]
-                    if value is not None and (type(value) not in {int, float} or not math.isfinite(value)):
-                        raise ValueError("INVALID_PAIRWISE_NUMERIC_VALUE")
-                if any(type(pair.get(key)) is not int or pair[key] < 0 for key in count_fields):
-                    raise ValueError("INVALID_PAIRWISE_COUNTS")
-                minimum = pair.get("min_log_bf")
-                if type(minimum) not in {int, float} or not math.isfinite(minimum) or minimum < 0:
-                    raise ValueError("INVALID_PAIRWISE_THRESHOLD")
-                delta, lower, upper = (pair[key] for key in ("delta", "lower_delta", "upper_delta"))
-                if lower is not None and upper is not None and lower > upper + 1e-6:
-                    raise ValueError("REVERSED_PAIRWISE_INTERVAL")
-                if pair["eligible"]:
-                    if pair["tier"] == "UNRESOLVED" or delta is None:
-                        raise ValueError("INELIGIBLE_PAIRWISE_MARGIN")
-                    if (delta > 0 and (lower is None or delta > lower + 1e-6)) or (
-                        delta < 0 and (upper is None or delta < upper - 1e-6)
-                    ):
-                        raise ValueError("NONCONSERVATIVE_PAIRWISE_MARGIN")
-                by_other[other] = pair
-            if set(by_other) != donors - {donor}:
-                raise ValueError("MISSING_PAIRWISE_COMPARISON")
-            pairs[donor] = by_other
-        for donor, competitors in pairs.items():
-            for other, pair in competitors.items():
-                reverse = pairs[other][donor]
-                if pair["eligible"] != reverse["eligible"] or pair["tier"] != reverse["tier"]:
-                    raise ValueError("INCONSISTENT_RECIPROCAL_COMPARISON")
-                if pair["min_log_bf"] != reverse["min_log_bf"]:
-                    raise ValueError("INCONSISTENT_RECIPROCAL_THRESHOLD")
-                for forward_key, reverse_key in (("delta", "delta"), ("lower_delta", "upper_delta"),
-                                                  ("upper_delta", "lower_delta")):
-                    a, b = pair[forward_key], reverse[reverse_key]
-                    if (a is None) != (b is None) or (a is not None and not math.isclose(a, -b, rel_tol=1e-6, abs_tol=1e-6)):
-                        raise ValueError("INCONSISTENT_RECIPROCAL_MARGIN")
-    except (ValueError, TypeError, KeyError, OverflowError) as exc:
-        return reject("INVALID_PAIRWISE_EVIDENCE:" + str(exc))
+    pairs, parsing_error = parsed if parsed is not None else _validated_mt_contrasts(donor_rows)
+    if parsing_error:
+        return reject("INVALID_PAIRWISE_EVIDENCE:" + parsing_error)
 
     def winners(group):
         supported = []
@@ -1497,28 +1890,114 @@ def mt_pairwise_verification(donor_rows, proposed_components, current_components
 
 
 def fold_map(path: str) -> Dict[Tuple[str, str], dict]:
-    by = defaultdict(list)
     if not path or not os.path.isfile(path): return {}
-    for row in read_tsv(path):
-        bc = clean(row.get("barcode")); hid = clean(row.get("hypothesis_id"))
-        if bc and hid: by[(bc, hid)].append(row)
+    summary_fields = (
+        "pair_comparison_status",
+        "nearest_rival_hypothesis_id", "nearest_rival_donor_genotype",
+        "nearest_pair_comparison_status", "nearest_pair_discriminating_sites",
+        "nearest_pair_discriminating_depth", "nearest_pair_common_sites",
+        "nearest_pair_common_depth", "nearest_fold_candidate_support_fraction",
+        "nearest_fold_rival_support_fraction", "nearest_fold_tie_count",
+        "nearest_fold_evaluable_count", "competition_scope", "competition_status",
+        "competition_winner_hypothesis_id", "competition_winner_genotype",
+        "competition_candidate_count", "competition_rival_count", "competition_evaluated_rival_count",
+        "competition_min_discriminating_sites", "competition_min_discriminating_depth",
+        "competition_min_fold_evaluable_count", "competition_min_fold_support_fraction",
+        "competition_min_depth_normalized_delta", "competition_min_delta_ll",
+        "winner_pair_discriminating_depth", "winner_pair_discriminating_sites",
+        "winner_fold_evaluable_count", "winner_fold_support_fraction", "winner_pair_comparison_status")
+    from operator import itemgetter
+    from identity_reconciliation_common import open_text
+
     out = {}
-    for key, rows in by.items():
-        vals = [ffloat(r.get("fold_delta_ll")) for r in rows]
-        vals = [x for x in vals if math.isfinite(x)]
-        supporting = sum(x > 0 for x in vals)
-        current = sum(x < 0 for x in vals)
-        out[key] = {
-            "folds_evaluable": len(vals), "folds_supporting_alternative": supporting,
-            "folds_supporting_current": current,
-            "fold_support_fraction": supporting / len(vals) if vals else math.nan,
-        }
+    summaries = {}
+    legacy_counts = {}
+    with open_text(path) as handle:
+        reader = csv.reader(handle, delimiter="\t")
+        header = next(reader, ())
+        columns = {field: i for i, field in enumerate(header)}
+        if "barcode" not in columns or "hypothesis_id" not in columns:
+            return out
+        bc_col, hid_col = columns["barcode"], columns["hypothesis_id"]
+        delta_col = columns.get("fold_delta_ll")
+        status_col = columns.get("fold_status")
+        near_delta_col = columns.get("nearest_fold_delta_ll")
+        near_sites_col = columns.get("nearest_fold_discriminating_sites")
+        present = [field for field in summary_fields if field in columns]
+        indices = [columns[field] for field in present]
+        # itemgetter extracts a wide native summary in C. Legacy schemas can
+        # have just one summary column or none.
+        read_summary = itemgetter(*indices) if len(indices) > 1 else None
+        for row in reader:
+            if not row:
+                continue
+            if len(row) < len(header):
+                row.extend([None] * (len(header) - len(row)))
+            key = (clean(row[bc_col]), clean(row[hid_col]))
+            if not all(key):
+                continue
+            summary = read_summary(row) if read_summary else tuple(row[i] for i in indices)
+            prior = summaries.get(key)
+            if prior is None:
+                summaries[key] = summary
+                first = dict(zip(header, row))
+                result = dict(zip(present, summary))
+                result["pair_discriminating_sites"] = ffloat(first.get("pair_discriminating_sites"))
+                result["pair_discriminating_depth"] = ffloat(first.get("pair_discriminating_depth"))
+                out[key] = result
+                if first.get("schema_version") in {"identity_site_fold_scores_v2", "identity_site_fold_scores_v3_nearest_rival"}:
+                    evaluable = fint(first.get("fold_evaluable_count"), 0)
+                    proposal_fraction = ffloat(first.get("fold_candidate_support_fraction"))
+                    current_fraction = ffloat(first.get("fold_current_support_fraction"))
+                    result.update(folds_evaluable=evaluable,
+                                  folds_supporting_alternative=round(proposal_fraction * evaluable) if math.isfinite(proposal_fraction) else 0,
+                                  folds_supporting_current=round(current_fraction * evaluable) if math.isfinite(current_fraction) else 0,
+                                  fold_support_fraction=proposal_fraction, fold_current_support_fraction=current_fraction,
+                                  folds_tied=fint(first.get("fold_tie_count"), 0))
+                else:
+                    legacy_counts[key] = [0, 0, 0, 0]
+            elif prior != summary:
+                # Whitespace and equivalent missing tokens compare equal under
+                # the original schema. Normalize only differing values.
+                for field, left, right in zip(present, prior, summary):
+                    if left != right and clean(left) != clean(right):
+                        raise ValueError(f"Inconsistent nearest-rival summary for {key}: {field}")
+            # Native deltas compare both hypotheses on the same observations.
+            # Aggregate only measured, discriminating folds; missing evidence
+            # must stay missing instead of becoming a zero likelihood contrast.
+            result = out[key]
+            if status_col is not None and delta_col is not None and row[status_col] == "PASS":
+                delta = ffloat(row[delta_col])
+                if math.isfinite(delta):
+                    result["pair_common_delta_ll"] = result.get("pair_common_delta_ll", 0.0) + delta
+            if (near_sites_col is not None and near_delta_col is not None
+                    and fint(row[near_sites_col], 0) > 0):
+                delta = ffloat(row[near_delta_col])
+                if math.isfinite(delta):
+                    result["nearest_common_delta_ll"] = result.get("nearest_common_delta_ll", 0.0) + delta
+            counts = legacy_counts.get(key)
+            if counts is not None:
+                legacy_row = dict(zip(header, row))
+                status = clean(legacy_row.get("fold_status")).upper()
+                depth = legacy_row.get("fold_informative_depth")
+                if status not in {"NO_INFORMATIVE_SITES", "FAILED"} and (not clean(depth) or ffloat(depth, 0) > 0):
+                    delta = ffloat(legacy_row.get("fold_delta_ll"))
+                    if math.isfinite(delta):
+                        counts[0] += 1
+                        counts[1] += delta > 0
+                        counts[2] += delta < 0
+                        counts[3] += delta == 0
+    for key, (evaluable, supporting, current, ties) in legacy_counts.items():
+        out[key].update(folds_evaluable=evaluable, folds_supporting_alternative=supporting,
+                        folds_supporting_current=current, folds_tied=ties,
+                        fold_support_fraction=supporting / evaluable if evaluable else math.nan,
+                        fold_current_support_fraction=current / evaluable if evaluable else math.nan)
     return out
 
 
 def candidate_map(path: str):
     by = defaultdict(list)
-    for row in read_tsv(path):
+    for row in iter_tsv(path):
         bc = clean(row.get("barcode"))
         if bc: by[bc].append(row)
     return by
@@ -1530,6 +2009,38 @@ def metadata_map(root: str):
         lib = clean(row.get("library")); g = canonical_genotype(row.get("canonical_genotype", ""))
         if lib and g: by[lib][g] = row
     return by
+
+
+CAPTURE_RELEASE_FIELDS = ("capture_ploidy_context", "capture_expected_genotypes")
+NN_RELEASE_FIELDS = ("nn_prob_tetraploid", "nn_qc_pass", "nn_ploidy_call", "release_nn_tetraploid_min")
+
+
+def capture_roster(library, barcodes, local_meta):
+    """The library roster identifies a physical capture only for a single known GEM group."""
+    groups = {capture_barcode_key(b, library)[1] for b in barcodes}
+    if len(groups) != 1 or None in groups or not local_meta:
+        return "UNKNOWN", frozenset()
+    genotypes = frozenset(local_meta)
+    classes = {row.get("expected_ploidy_class") for row in local_meta.values()}
+    if any(len(donor_components(g)) == 2 for g in genotypes):
+        return "TETRAPLOID_POSSIBLE", genotypes
+    if (classes == {"DIPLOID"} and all(len(donor_components(g)) == 1
+            and row.get("source_sheets") == "LibUID" and fint(row.get("n_metadata_rows")) > 0
+            and clean(row.get("uid_resolution_scope")) == f"library:{library.removeprefix('lib')}"
+            for g, row in local_meta.items())):
+        return "DIPLOID_ONLY", genotypes
+    return "UNKNOWN", genotypes
+
+
+def _validated_nn_threshold(value):
+    if not 0.5 < value <= 1:
+        raise ValueError("NN tetraploid cutoff must be in (0.5, 1]")
+    return value
+
+
+def capture_release_fields(roster):
+    context, genotypes = roster
+    return {"capture_ploidy_context": context, "capture_expected_genotypes": "|".join(sorted(genotypes))}
 
 
 def global_metadata_map(root: str):
@@ -1589,19 +2100,55 @@ def proposed_uid_metadata(lib: str, genotype: str, library_meta: Mapping[str, Ma
     }
 
 
-def nn_map(path: str):
-    out = {}
-    if not os.path.isfile(path): return out
-    for row in read_tsv(path):
-        bc = clean(row.get("barcode") or row.get("cell"))
-        if bc: out[bc] = row
-    return out
+def nn_map(path: str, library=None, canonical_barcodes=None):
+    """Align measured NN rows without guessing which GEM supplied an old stripped stem."""
+    if not os.path.isfile(path):
+        return {}
+    targets = _assay_barcode_index(canonical_barcodes, library) if canonical_barcodes is not None else None
+    by_stem = defaultdict(list)
+    for (stem, group), target in (targets or {}).items():
+        if group is not None:
+            by_stem[stem].append(target)
+    measured, bare, ambiguous = {}, {}, set()
+    for row in iter_tsv(path):
+        bc = clean(row.get("barcode") or row.get("cell") or row.get("Barcode"))
+        if not bc:
+            continue
+        stated = clean(row.get("library"))
+        if library and stated and stated.removeprefix("lib") != str(library).removeprefix("lib"):
+            raise ValueError(f"{path}: cross-library NN observation {stated}/{bc}")
+        stem, group = capture_barcode_key(bc, library)
+        physical = clean(row.get("capture_barcode"))
+        if physical and capture_barcode_key(physical, library) != (stem, group):
+            raise ValueError(f"{path}: incompatible NN capture key {physical} for {bc}")
+        if not physical and bc == stem and group == 1:
+            # The previous writer stripped GEM suffixes. Repeated bare rows or
+            # a shared target stem cannot be assigned to a physical capture.
+            if stem in bare or len(by_stem[stem]) > 1:
+                ambiguous.add(stem)
+            bare[stem] = row
+            continue
+        target = targets.get((stem, group)) if targets is not None else bc
+        if target is not None:
+            if target in measured:
+                raise ValueError(f"{path}: duplicate NN observation {target}")
+            measured[target] = row
+    for stem, row in bare.items():
+        target = targets.get((stem, 1)) if targets is not None else stem
+        if target in measured:
+            ambiguous.add(stem)
+        if stem in ambiguous:
+            for key in by_stem[stem] or ([stem] if targets is None else []):
+                measured.setdefault(key, {"nn_capture_limitation": "NN_CAPTURE_KEY_AMBIGUOUS"})
+        elif target is not None:
+            measured[target] = row
+    return measured
 
 
 def call_qc_map(path: str):
     out = {}
     if not os.path.isfile(path): return out
-    for row in read_tsv(path):
+    for row in iter_tsv(path):
         bc = clean(row.get("barcode"))
         if bc: out[bc] = row
     return out
@@ -1698,6 +2245,11 @@ def frac(items: Sequence[object], pred) -> float:
 def med(vals: Iterable[float]) -> float:
     xs = [x for x in vals if math.isfinite(x)]
     return median(xs) if xs else math.nan
+
+
+CELL_FIELDS += ["donor_challenger_status", "rna_identity_evidence_state", "atac_identity_evidence_state",
+                "rna_best_identity", "atac_best_identity", "assay_nominated_identities",
+                "candidate_selection_policy", "assay_nomination_conflict", "assay_candidate_ambiguity", "application_mode", *SOURCE_FIELDS]
 
 
 def robust_nuclear_support(delta: float, norm_delta: float, depth: float, fold_fraction: float, folds_evaluable: int, policy: Mapping[str, object]) -> bool:
@@ -1816,9 +2368,16 @@ def decision_for_cell(cell: dict, policy: Mapping[str, object], auto_apply: bool
     DECISIVE.  Auto-application is separately controlled and defaults off.
     """
     reasons = []
+    evidence = derive_assay_adjudication(cell, cell.get("evidence_mode", "rna"))
+    if evidence["reason"] in {"ASSAYS_PREFER_DIFFERENT_CANDIDATES", "ASSAY_CANDIDATES_TIED"}:
+        return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, [evidence["reason"]]
     current = cell["current_donor"]
     alternative = cell["best_alt"]
     if not alternative or alternative == current:
+        if evidence["supported_assignment"] == "CURRENT":
+            return "KEEP", "DECISIVE", False, [evidence["reason"]]
+        if cell.get("donor_challenger_status") in {"CONFLICT", "INSUFFICIENT"}:
+            return "UNRESOLVED_INSUFFICIENT_EVIDENCE", "INSUFFICIENT", False, [evidence["reason"]]
         return "KEEP", "INSUFFICIENT", False, ["NO_SUPPORTED_ALTERNATIVE"]
 
     alt_comps = donor_components(alternative)
@@ -1826,6 +2385,13 @@ def decision_for_cell(cell: dict, policy: Mapping[str, object], auto_apply: bool
     cand = cell.get("candidate", {})
     admissibility = clean(cand.get("biological_admissibility"))
     project_status = clean(cand.get("project_genotype_status"))
+
+    diploid_only = cell.get("capture_ploidy_context") == "DIPLOID_ONLY"
+    # A measured co-capture is an exclusion from single-cell products even
+    # when that donor pair does not exist as a fused biological line.
+    if diploid_only and measured_doublet_proposal(current, alternative, cell.get("occupancy_resolution_status"),
+                                 cell.get("proposed_physical_state"), evidence):
+        return EMPIRICAL_DOUBLET_ACTION, "DECISIVE", False, [evidence["reason"], "EMPIRICAL_PAIR_IS_TECHNICAL_COCAPTURE"]
 
     # A two-donor combination that was never made anywhere in the project is not
     # a biological tetraploid line.  It may be evidence for a technical D+D
@@ -1839,890 +2405,1088 @@ def decision_for_cell(cell: dict, policy: Mapping[str, object], auto_apply: bool
     if len(alt_comps) >= 3:
         return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, ["MULTI_DONOR_SIGNAL_REQUIRES_TECHNICAL_MULTIPLET_MODEL"]
 
-    # Homotypic A -> A+A is a ploidy decision, not a nuclear donor substitution.
-    # A high NN P(tet) remains decisive only when the local occupancy context does
-    # not leave an unresolved same-donor technical-doublet explanation.
-    if len(cur_comps) == 1 and len(alt_comps) == 2 and len(set(alt_comps)) == 1 and alt_comps[0] == cur_comps[0]:
-        ptet = cell["nn_prob"]
-        eligible = (
-            admissibility == "BIOLOGICAL_SINGLE_CELL_ALLOWED"
-            and project_status in {"GLOBAL_REAL_LINE_LIBRARY_EXPECTED", "GLOBAL_REAL_LINE_LIBRARY_UNEXPECTED"}
+    if admissibility not in {"SINGLET_IDENTITY_CANDIDATE", "BIOLOGICAL_SINGLE_CELL_ALLOWED"}:
+        return (
+            "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False,
+            ["CANDIDATE_BIOLOGICAL_ADMISSIBILITY_UNAVAILABLE_OR_INVALID"],
         )
-        high_nn = (
-            eligible
-            and math.isfinite(ptet)
-            and ptet >= float(policy.get("nn_homotypic_prob_tet", 0.90))
-            and cell["nn_qc"]
-        )
-        if high_nn:
-            reasons = ["NN_HIGH_TETRAPLOID_SUPPORT", "GLOBAL_REAL_HOMOTYPIC_LINE"]
-            if cell.get("explicit_multiplet_evidence"):
-                return (
-                    "REVIEW_HOMOTET_OCCUPANCY", "CONFLICTED", False,
-                    reasons + ["EXPLICIT_MULTIPLET_EVIDENCE_PRESENT", "HOMOTET_CELLULAR_ORIGIN_UNRESOLVED"],
-                )
-            if (
-                bool(policy.get("unexpected_homotet_occupancy_guard", True))
-                and cell.get("occupancy_resolution_status") == "HOMOTET_VS_SAME_DONOR_DOUBLET_UNRESOLVED"
-            ):
-                return (
-                    "REVIEW_HOMOTET_OCCUPANCY", "CONFLICTED", False,
-                    reasons + [
-                        "HOMOTET_LIBRARY_UNEXPECTED",
-                        "SAME_DONOR_DIPLOID_POPULATION_PRESENT",
-                        "HOMOTET_VS_SAME_DONOR_DOUBLET_UNRESOLVED",
-                    ],
-                )
-            return "RECLASSIFY_PLOIDY", "DECISIVE", auto_apply, reasons
+
+    # A and A+A have the same nuclear donor composition. A low tetraploid
+    # score supplies no evidence for demoting an existing homotet assignment.
+    reverse_homotypic = (len(cur_comps) == 2 and len(set(cur_comps)) == 1
+                        and len(alt_comps) == 1 and alt_comps[0] == cur_comps[0])
+    if reverse_homotypic:
         return "KEEP", "STRONG_NOT_AUTOAPPLIED", False, ["HOMOTYPIC_PLOIDY_NOT_SUFFICIENTLY_SUPPORTED"]
 
-    nuclear_delta = cell["nuclear_delta"]
-    nuclear_norm = cell.get("nuclear_norm_delta", math.nan)
-    nuclear_depth = cell["nuclear_depth"]
-    folds = cell["fold_fraction"]
-    strong = robust_nuclear_support(
-        nuclear_delta, nuclear_norm, nuclear_depth, folds, cell["folds_evaluable"], policy
-    )
-    suggestive = math.isfinite(nuclear_delta) and nuclear_delta >= float(policy.get("nuclear_suggestive_delta_ll", 20.0))
-    fold_ok = (
-        math.isfinite(folds)
-        and folds >= float(policy.get("site_fold_support_fraction", 0.80))
-        and cell["folds_evaluable"] >= int(policy.get("site_fold_min_evaluable", 4))
-    )
-    species_ok = cell["species_alt"] != "CONTRADICTS"
-    atac_alt = cell["atac_status"] == "ATAC_SUPPORTS_ALTERNATIVE"
-    atac_current = cell["atac_status"] == "ATAC_SUPPORTS_CURRENT"
-    event_ok = cell["event_confidence"] in {"DECISIVE", "STRONG"}
+    # Nuclear assays identify A equally in A and A+A. The local roster and a
+    # qualified high NN score discriminate ploidy for that specific donor.
+    if len(cur_comps) == 1 and alt_comps == cur_comps * 2:
+        documented = (cell.get("capture_ploidy_context") == "TETRAPLOID_POSSIBLE" and
+                      alternative in clean(cell.get("capture_expected_genotypes")).split("|"))
+        high_nn = nn_supported_ploidy({
+            "nn_qc_pass": cell.get("nn_qc"), "nn_prob_tetraploid": cell.get("nn_prob"),
+            "nn_ploidy_call": cell.get("nnrow", {}).get("ploidy_call") or cell.get("nnrow", {}).get("predicted_ploidy"),
+        }, float(policy["nn_homotypic_prob_tet"])) == "TETRAPLOID"
+        if (documented and high_nn and admissibility == "BIOLOGICAL_SINGLE_CELL_ALLOWED"
+                and evidence["supported_assignment"] in {"CURRENT", "PROPOSAL"}):
+            return "RECLASSIFY_PLOIDY", "DECISIVE", auto_apply, ["EXPECTED_CAPTURE_HOMOTET", "NN_HIGH_TETRAPLOID_SUPPORT"]
+        return "KEEP", "STRONG_NOT_AUTOAPPLIED", False, ["HOMOTYPIC_PLOIDY_NOT_SUFFICIENTLY_SUPPORTED"]
 
-    if strong:
-        reasons += ["NUCLEAR_ALTERNATIVE_STRONGLY_SUPPORTED", "NUCLEAR_EFFECT_SIZE_SUFFICIENT"]
-    if fold_ok:
-        reasons.append("NUCLEAR_SUPPORT_REPLICATED_ACROSS_SITE_FOLDS")
-    if cell.get("preserved_partner"):
-        reasons.append("PARTNER_PRESERVED_IN_REPLACEMENT")
-    if not species_ok:
-        reasons.append("SPECIES_CONTRADICTS_ALTERNATIVE")
-    if atac_alt:
-        reasons.append("ATAC_SUPPORTS_ALTERNATIVE")
-    if atac_current:
-        reasons.append("ATAC_SUPPORTS_CURRENT")
-
-    # MT may decisively verify a proposed singlet.  For an exact real two-donor
-    # line with zero donor overlap versus the current call, donor-level MT is
-    # strictly corroborative: it can confirm that a proposed-unique component is
-    # present, but it cannot nominate, construct, promote, or veto the fusion.
-    alt_is_singlet = len(alt_comps) == 1
-    mt_line_mode = cell.get("mt_verification_mode") == "DISJOINT_REAL_LINE_COMPONENT"
-    mt_alt = (alt_is_singlet or mt_line_mode) and cell["mt_alt"] == "SUPPORTS_ALTERNATIVE"
-    mt_current = (alt_is_singlet or mt_line_mode) and cell["mt_alt"] == "SUPPORTS_CURRENT"
-    mt_contra = alt_is_singlet and cell["mt_alt"] == "CONTRADICTS_ALTERNATIVE"
-    if alt_is_singlet and mt_alt:
-        reasons.append("MITOCHONDRIA_VERIFY_PROPOSED_SINGLET")
-    if alt_is_singlet and mt_current:
-        reasons.append("MITOCHONDRIA_SUPPORT_CURRENT_SINGLET")
-    if alt_is_singlet and mt_contra:
-        reasons.append("MITOCHONDRIA_CONTRADICT_PROPOSED_SINGLET")
-    # Do not label donor-level MT as corroborating a multi-donor line until the
-    # proposed line has independently cleared the robust nuclear + site-fold gate.
-    # Raw MT fields remain available on weak proposals, but MT cannot make a weak
-    # fusion proposal look supported simply because one discriminating haplotype
-    # happens to be observed.
-
-    if not species_ok or atac_current or (alt_is_singlet and (mt_current or mt_contra)):
-        return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, reasons or ["ORTHOGONAL_EVIDENCE_CONFLICT"]
-
-    if not strong or not fold_ok:
-        if suggestive:
-            return "KEEP", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["NUCLEAR_SUPPORT_NOT_STRONG_AND_REPLICATED_ENOUGH"]
-        if nuclear_depth < float(policy.get("nuclear_low_information_depth", 500)):
-            return "UNRESOLVED_INSUFFICIENT_EVIDENCE", "INSUFFICIENT", False, reasons + ["LOW_INFORMATION_NUCLEAR_DEPTH"]
-        return "KEEP", "SUGGESTIVE", False, reasons + ["UNRESOLVED_WEAK_OR_DIFFUSE_NUCLEAR_SIGNAL"]
-
-    # Disjoint-line MT is corroboration only. Attach its interpretation after
-    # strong nuclear support and replicated site-fold support already exist.
-    if mt_line_mode and mt_alt:
-        reasons.append("MITOCHONDRIA_SUPPORT_DISJOINT_PROPOSED_LINE_COMPONENT")
-    if mt_line_mode and mt_current:
-        reasons.append("MITOCHONDRIA_SUPPORT_DISJOINT_CURRENT_LINE_COMPONENT_NONDECISIONAL")
-
-    if alt_is_singlet:
-        # A library-unexpected donor can be a very strong cell-level observation,
-        # but production reassignment requires substantially more exact-line mass
-        # than is needed merely to report a coherent event.  Independent MT/ATAC
-        # verification does not bypass either population-level gate.
-        singlet_relationship = clean(cell.get("singlet_library_relationship"))
-        unexpected_here = singlet_relationship == "UNEXPECTED_SINGLET"
-        line_mass = int(cell.get("alternative_line_event_mass", 0))
-        min_event_cells = int(policy.get("event_min_cells", 10))
-        min_autoapply_cells = int(policy.get("unexpected_line_autoapply_min_cells", 100))
-        if unexpected_here and line_mass < min_event_cells:
-            return "REVIEW_UNEXPECTED_IDENTITY", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["ALTERNATIVE_LINE_BELOW_EVENT_MASS_THRESHOLD"]
-        if unexpected_here and line_mass < min_autoapply_cells:
-            return "REVIEW_UNEXPECTED_IDENTITY", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD", "ALTERNATIVE_LINE_BELOW_AUTOAPPLY_MASS_THRESHOLD"]
-        if mt_alt:
-            return "REASSIGN_GENOTYPE", "DECISIVE", auto_apply, reasons + (["ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD", "ALTERNATIVE_LINE_CLEARS_AUTOAPPLY_MASS_THRESHOLD"] if unexpected_here else [])
-        if atac_alt:
-            return "REASSIGN_GENOTYPE", "DECISIVE", auto_apply, reasons + ["SINGLET_VERIFIED_BY_INDEPENDENT_ATAC"] + (["ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD", "ALTERNATIVE_LINE_CLEARS_AUTOAPPLY_MASS_THRESHOLD"] if unexpected_here else [])
-        return "KEEP", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["PROPOSED_SINGLET_NOT_INDEPENDENTLY_VERIFIED"]
-
-    # A heterotypic single-cell reassignment is only admissible if the genotype
-    # exists as a physical biological line somewhere in the project.  For a
-    # library-unexpected line, >=event_min_cells is sufficient to report a
-    # coherent event, but >=unexpected_line_autoapply_min_cells exact-line robust
-    # cells are required before production assignments are rewritten.  Homotets
-    # are handled above by the independent NN ploidy route and are exempt.
-    if len(alt_comps) == 2:
-        if admissibility != "BIOLOGICAL_SINGLE_CELL_ALLOWED":
-            return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, reasons + ["ALTERNATIVE_NOT_BIOLOGICALLY_ADMISSIBLE"]
-        unexpected_here = clean(cand.get("expected_genotype_status")) != "EXPECTED"
-        line_mass = int(cell.get("alternative_line_event_mass", 0))
-        min_event_cells = int(policy.get("event_min_cells", 10))
-        min_autoapply_cells = int(policy.get("unexpected_line_autoapply_min_cells", 100))
-
-        # Strong A+B nuclear evidence establishes donor composition, not whether
-        # those donors occupied one intact biological cell.  Explicit existing
-        # multiplet structure is therefore a veto, and when both A and B are
-        # independently present as diploid populations the competing
-        # M{D[A]|D[B]} technical-doublet state remains observationally plausible.
-        explicit_multiplet = bool(cell.get("explicit_multiplet_evidence"))
-        local_pair_ambiguity = (
-            bool(policy.get("heterotypic_pair_occupancy_guard", True))
-            and len(set(alt_comps)) == 2
-            and cell.get("occupancy_resolution_status") == "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED"
-        )
-        if explicit_multiplet or local_pair_ambiguity:
-            occ_reasons = reasons + ["NUCLEAR_DONOR_COMPOSITION_AB_SUPPORTED"]
-            if explicit_multiplet:
-                occ_reasons += ["EXPLICIT_MULTIPLET_EVIDENCE_PRESENT", "TECHNICAL_MULTIPLET_OCCUPANCY_SUPPORTED"]
-            if local_pair_ambiguity:
-                occ_reasons += [
-                    "BOTH_DONORS_PRESENT_AS_DIPLOID_POPULATIONS",
-                    "TECHNICAL_DOUBLET_PLAUSIBLE",
-                    "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED",
-                ]
-            if unexpected_here:
-                occ_reasons.append(
-                    "ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD"
-                    if line_mass >= min_event_cells
-                    else "ALTERNATIVE_LINE_BELOW_EVENT_MASS_THRESHOLD"
-                )
-                if line_mass >= min_autoapply_cells:
-                    occ_reasons.append("ALTERNATIVE_LINE_CLEARS_AUTOAPPLY_MASS_THRESHOLD")
-                else:
-                    occ_reasons.append("ALTERNATIVE_LINE_BELOW_AUTOAPPLY_MASS_THRESHOLD")
-            return "REVIEW_CELLULAR_ORIGIN", "CONFLICTED", False, occ_reasons
-
-        if unexpected_here and line_mass < min_event_cells:
-            return "REVIEW_UNEXPECTED_IDENTITY", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["ALTERNATIVE_LINE_BELOW_EVENT_MASS_THRESHOLD"]
-        if unexpected_here and line_mass < min_autoapply_cells:
-            return "REVIEW_UNEXPECTED_IDENTITY", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD", "ALTERNATIVE_LINE_BELOW_AUTOAPPLY_MASS_THRESHOLD"]
-        if event_ok:
-            return "REASSIGN_GENOTYPE", "DECISIVE", auto_apply, reasons + ["COHERENT_REPEATED_NUCLEAR_EVENT"] + (["ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD", "ALTERNATIVE_LINE_CLEARS_AUTOAPPLY_MASS_THRESHOLD"] if unexpected_here else [])
-        if atac_alt:
-            return "REASSIGN_GENOTYPE", "DECISIVE", auto_apply, reasons + ["INDEPENDENT_ATAC_SUPPORT_FOR_KNOWN_BIOLOGICAL_LINE"] + (["ALTERNATIVE_LINE_CLEARS_EVENT_MASS_THRESHOLD", "ALTERNATIVE_LINE_CLEARS_AUTOAPPLY_MASS_THRESHOLD"] if unexpected_here else [])
-        return "KEEP", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["KNOWN_BIOLOGICAL_PAIR_BUT_EVENT_SUPPORT_NOT_DECISIVE"]
-
-    return "KEEP", "INSUFFICIENT", False, reasons + ["NO_DECISIVE_ROUTE"]
+    reasons.append(evidence["reason"])
+    if evidence["status"] != "SUPPORTED":
+        return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, reasons
+    if evidence["supported_assignment"] == "CURRENT":
+        return "KEEP", "DECISIVE", False, reasons
+    if evidence["supported_assignment"] != "PROPOSAL":
+        return "UNRESOLVED_INSUFFICIENT_EVIDENCE", "INSUFFICIENT", False, reasons
+    # Missing or low-information RNA cannot impose a species veto on strong
+    # ATAC evidence. An informative species contradiction remains visible.
+    if cell.get("species_alt") == "CONTRADICTS" and cell.get("rna_identity_evidence_state") not in {"INSUFFICIENT", "MISSING", "NOT_REQUESTED"}:
+        return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, reasons + ["SPECIES_CONTRADICTS_ALTERNATIVE"]
+    if len(alt_comps) == 1 and clean(cell.get("mt_alt")).upper() in {
+            "SUPPORTS_CURRENT", "CONTRADICTS", "CONTRADICTS_ALTERNATIVE",
+            "MITO_SUPPORTS_CURRENT", "MITO_CONTRADICTS"}:
+        return "KEEP_CURRENT_CONFLICTED", "CONFLICTED", False, reasons + ["MITOCHONDRIAL_SINGLET_CONFLICT"]
+    # Preserve the documented population policy, counting support from either
+    # assay through the same adjudicator, never RNA-only robust counts.
+    unexpected = (clean(cell.get("singlet_library_relationship")) == "UNEXPECTED_SINGLET"
+                  if len(alt_comps) == 1 else clean(cand.get("expected_genotype_status")) != "EXPECTED")
+    mass = int(cell.get("alternative_line_event_mass", 0))
+    if unexpected and mass < int(policy.get("event_min_cells", 10)):
+        return "REVIEW_UNEXPECTED_IDENTITY", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["ALTERNATIVE_LINE_BELOW_EVENT_MASS_THRESHOLD"]
+    if unexpected and mass < int(policy.get("unexpected_line_autoapply_min_cells", 100)):
+        return "REVIEW_UNEXPECTED_IDENTITY", "STRONG_NOT_AUTOAPPLIED", False, reasons + ["ALTERNATIVE_LINE_BELOW_AUTOAPPLY_MASS_THRESHOLD"]
+    # Donor composition is distinct from physical occupancy. Existing explicit
+    # multiplet restrictions are carried to release eligibility, not erased or
+    # reinterpreted as a negative donor-identity result.
+    explicit_multiplet = nn_pass(cell.get("explicit_multiplet_evidence"))
+    if explicit_multiplet:
+        reasons.append("DONOR_IDENTITY_SUPPORTED_TECHNICAL_EXCLUSION_PRESERVED")
+    occupancy = cell.get("occupancy_resolution_status")
+    if occupancy in HELD_STATUSES:
+        reasons.append("CELLULAR_OCCUPANCY_REMAINS_UNRESOLVED")
+    # A supported donor substitution is separable from the physical state.
+    # The decision writer carries the proposed endpoint's occupancy and ploidy.
+    # Historical rows without exact donor adjudication keep their former gate.
+    if not diploid_only:
+        return "REASSIGN_GENOTYPE", "DECISIVE", auto_apply, reasons
+    physical = cell.get("proposed_physical_state")
+    if explicit_multiplet or physical == "TECHNICAL_MULTIPLET":
+        return "REVIEW_CELLULAR_ORIGIN", "CONFLICTED", False, reasons + ["TECHNICAL_EXCLUSION_PRESERVED"]
+    if (len(alt_comps) == 2 and alt_comps[0] != alt_comps[1]
+            and cell.get("donor_challenger_status") != "PROPOSAL_SUPPORTED"
+            and (occupancy in HELD_STATUSES or physical == "CELLULAR_ORIGIN_UNRESOLVED")):
+        if occupancy not in HELD_STATUSES and not explicit_multiplet:
+            reasons.append("HETEROTYPIC_QUERY_PLOIDY_UNRESOLVED")
+        return "REVIEW_CELLULAR_ORIGIN", "CONFLICTED", False, reasons
+    if len(alt_comps) == 2 and alt_comps[0] == alt_comps[1] and (
+            explicit_multiplet or occupancy in HELD_STATUSES
+            or cell.get("proposed_physical_state") in {"CELLULAR_ORIGIN_UNRESOLVED", "TECHNICAL_MULTIPLET"}):
+        return "REVIEW_HOMOTET_OCCUPANCY", "CONFLICTED", False, reasons
+    return "REASSIGN_GENOTYPE", "DECISIVE", auto_apply, reasons
 
 
 def reconcile_main():
-    args = reconcile_parse_args(); libs = parse_library_spec(args.libraries)
-    if args.evidence_mode == "rna-atac" and not args.atac_root:
-        raise SystemExit("--atac-root is required only for rna-atac evidence mode")
-    policy = dict(DEFAULT_IDENTITY_POLICY); policy_hash = DEFAULT_IDENTITY_POLICY_SHA256
-    auto_apply = bool(policy.get("auto_apply_decisive", True)) if args.auto_apply is None else args.auto_apply
-    meta = metadata_map(args.metadata_root); panel = panel_species(args.panel_metadata)
-    explicit_expected_singlets, expected_donor_components, expected_composites_by_component = expected_library_context(meta)
-    global_meta = global_metadata_map(args.metadata_root)
-    global_lines, global_donors = project_biological_universe(args.metadata_root)
-    panel_confusability = panel_distinguishability(args.panel_distinguishability)
-    out_root = Path(args.output_root); rep_root = Path(args.reports_root)
-    out_root.mkdir(parents=True, exist_ok=True); rep_root.mkdir(parents=True, exist_ok=True)
+    args = reconcile_parse_args()
+    from final_identity_assessment import owned_lock
+    with owned_lock(args.output_root, "reconcile"):
+        return _reconcile_main(args)
 
-    # Frozen per-cell evidence assembled first; event context is derived without iteration.
-    frozen_by_lib: Dict[str, List[dict]] = {}
-    for n in libs:
-        lib = f"lib{n}"; demux = os.path.join(args.demux_root, f"Tet_2025_Multiome-RNA_{n}", "demux_nomito", f"{lib}_demuxed")
-        original = read_assignments(demux + ".assignments")
-        refined = read_refined_assignments(os.path.join(args.refined_root, lib, f"{lib}.refined_assignments")) if args.refined_root else {}
-        candidates = candidate_map(os.path.join(args.candidate_root, f"{lib}.identity_candidates.tsv.gz"))
-        nuclear = score_map(os.path.join(args.nuclear_root, f"{lib}.identity_hypothesis_scores.tsv.gz"))
-        folds = fold_map(os.path.join(args.nuclear_root, f"{lib}.identity_site_fold_scores.tsv.gz"))
-        mt_path = os.path.join(args.mt_root, f"{lib}.mt_identity_scores.tsv.gz")
-        mt = score_map(mt_path)
-        mt_donors = mt_donor_score_map(mt_path)
-        atac = (
-            score_map(os.path.join(
-                args.atac_root, f"{lib}.atac_identity_scores.tsv.gz"))
-            if args.evidence_mode == "rna-atac" else defaultdict(dict)
+
+def _demux_donor_anchors(prefix, assignments):
+    path = prefix + ".diagnostics.gz"
+    if not os.path.isfile(path):
+        return {}
+    result = {}
+    seen = set()
+    for row in iter_tsv(path):
+        barcode = clean(row.get("barcode"))
+        original = assignments.get(barcode)
+        if original is None:
+            continue
+        if barcode in seen:
+            raise ValueError(f"Duplicate demux diagnostic for {barcode} in {path}")
+        seen.add(barcode)
+        anchor = upstream_donor_anchor(original["assignment"], original, row)
+        if anchor:
+            result[barcode] = anchor
+    return result
+
+
+def _capture_assay_tables(lib, original, candidate_root, nuclear_root, atac_root, evidence_mode):
+    candidates = candidate_map(os.path.join(candidate_root, f"{lib}.identity_candidates.tsv.gz"))
+    nuclear = score_map(os.path.join(nuclear_root, f"{lib}.identity_hypothesis_scores.tsv.gz"), expected_library=lib)
+    fit_path = os.path.join(nuclear_root, f"{lib}.ambient_candidate_fits.tsv")
+    if os.path.isfile(fit_path):
+        fits = score_map(fit_path, expected_library=lib)
+        for barcode, scores in nuclear.items():
+            for hypothesis, score in scores.items():
+                fitted = fits.get(barcode, {}).get(hypothesis, {})
+                if fitted and canonical_genotype(fitted.get("donor_genotype")) != canonical_genotype(score.get("donor_genotype")):
+                    raise ValueError(f"Native RNA fit identity differs from scored hypothesis: {lib}/{barcode}/{hypothesis}")
+                score["raw_nuclear_log_likelihood"] = score.get("log_likelihood", score.get("nuclear_log_likelihood", "NA"))
+                score["rna_score_model"] = fitted.get("model_version", "NATIVE_CANDIDATE_FIT_MISSING")
+                score["rna_candidate_fit_status"] = fitted.get("fit_status", "MODEL_FAILED")
+                score["fit_status"] = fitted.get("fit_status", "MODEL_FAILED")
+                score["log_likelihood"] = fitted.get("log_likelihood", "NA")
+                score["rna_log_likelihood"] = score["log_likelihood"]
+                score["delta_ll_vs_current"] = "NA"
+                score["contamination_fraction"] = fitted.get("contamination_fraction", "NA")
+                score["selected_ambient_profile"] = fitted.get("profile_id", "NA")
+        del fits
+    folds = fold_map(os.path.join(nuclear_root, f"{lib}.identity_site_fold_scores.tsv.gz"))
+    folds_by_barcode = defaultdict(dict)
+    for (fold_barcode, fold_hid), fold_value in folds.items():
+        folds_by_barcode[fold_barcode][fold_hid] = fold_value
+    atac = (
+        score_map(os.path.join(
+            atac_root, f"{lib}.atac_identity_scores.tsv.gz"), expected_library=lib)
+        if evidence_mode == "rna-atac" else defaultdict(dict)
+    )
+    atac = _align_assay_barcode_keys(atac, candidates if original is None else original, lib)
+    return candidates, nuclear, folds_by_barcode, atac
+
+
+def _replay_decision_sources(args):
+    """Use the locations and numeric policy of the actual published decisions."""
+    from identity_release_receipts import assay_evidence_roots
+    from reconcile_run_reuse import require_decision_sources
+    from identity_assay_evidence import release_vote_policy
+
+    root = Path(args.decisions_root)
+    manifest = json.loads((root / "reconciliation_manifest.json").read_text())
+    measurements = (manifest["input_generations"]["measurements"] if _saved_replay()
+                    else require_decision_sources(root)["measurements"])
+    paths = [Path(name) for name in measurements]
+
+    def source(name):
+        matches = [path for path in paths if path.name == name]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one measured {name} for donor replay, found {matches}")
+        return matches[0]
+
+    policy = release_vote_policy(manifest, measurements)
+    roots = assay_evidence_roots(root)
+    roots["metadata"] = source("library_expected_genotypes.tsv").parent
+    first = f"lib{int(manifest['libraries'][0])}"
+    roots["audit"] = source(first + ".call_qc.tsv.gz").parent.parent
+    metadata_index = roots["metadata"] / "metadata_manifest.json"
+    metadata_manifest = ({} if _saved_replay() and not metadata_index.is_file()
+                         else json.loads(metadata_index.read_text()))
+    panel = manifest.get("panel_metadata")
+    if panel is None:
+        recorded_panel = metadata_manifest.get("panel_metadata")
+        panel = recorded_panel if recorded_panel and Path(recorded_panel).absolute() in paths else ""
+    if panel and Path(panel).absolute() not in paths and not _saved_replay():
+        raise ValueError(f"Panel is not part of the authenticated decision inputs: {panel}")
+    roots["panel"] = panel
+    confidence = getattr(args, "nn_homotypic_threshold", None)
+    roots["nn_confidence"] = (float(_replay_policy()["nn_homotypic_prob_tet"])
+                              if confidence is None and _saved_replay() else
+                              published_nn_confidence(manifest) if confidence is None else _validated_nn_threshold(confidence))
+    policy["nn_homotypic_prob_tet"] = roots["nn_confidence"]
+    return roots, policy, measurements
+
+
+def _capture_callable_controls(candidates, current, original, original_type, sources, folds, policy):
+    # Callability measures the native assays' ability to distinguish donors.
+    # CapturePopulations determines which observations qualify as controls.
+    if clean(original_type).upper() == "S" and current == original:
+        return callable_diploid_donors(candidates, current, sources, folds, policy)
+    return ""
+
+
+def _capture_atac_status(row, policy, evidence_mode):
+    if evidence_mode == "rna":
+        return "ATAC_NOT_REQUESTED"
+    if clean(row.get("atac_status")):
+        return clean(row["atac_status"])
+    delta = ffloat(row.get("atac_delta_ll_vs_current") or row.get("delta_ll_vs_current"))
+    threshold = float(policy.get("atac_support_delta_ll", 8.0))
+    if math.isfinite(delta) and abs(delta) >= threshold:
+        return "ATAC_SUPPORTS_ALTERNATIVE" if delta >= 0 else "ATAC_SUPPORTS_CURRENT"
+    return "ATAC_NONDISCRIMINATING" if row else "ATAC_UNAVAILABLE"
+
+
+def _replay_capture_evidence(lib, args, sources, *, pinned=None):
+    """Reapply the scientific decision to the recorded assay tables; never re-fit them."""
+    from identity_replay_proposals import prepare_replay_proposals
+    roots, policy, measurements = sources
+    decision_path = Path(args.decisions_root) / f"{lib}.reconciled_cells.tsv.gz"
+    decisions = {}
+    for row in iter_tsv(str(decision_path)):
+        barcode = clean(row["barcode"])
+        if clean(row["library"]) != lib or not barcode or barcode in decisions:
+            raise ValueError(f"Invalid decision key for {lib}: {barcode}")
+        decisions[barcode] = row
+    paths = [Path(args.candidate_root) / f"{lib}.identity_candidates.tsv.gz",
+             roots["nuclear"] / f"{lib}.identity_hypothesis_scores.tsv.gz",
+             roots["nuclear"] / f"{lib}.identity_site_fold_scores.tsv.gz",
+             roots["nuclear"] / f"{lib}.ambient_candidate_fits.tsv"]
+    if args.evidence_mode == "rna-atac":
+        paths.append(roots["atac"] / f"{lib}.atac_identity_scores.tsv.gz")
+    if not _saved_replay() and any(str(p.absolute()) not in measurements for p in paths):
+        raise ValueError(f"{lib}: cached score paths differ from the published decision inputs")
+    candidates, rna, folds, atac = _capture_assay_tables(
+        lib, decisions, args.candidate_root, roots["nuclear"], roots["atac"], args.evidence_mode)
+    demux = demux_prefix(args.demux_root, int(lib[3:]))
+    anchors = _demux_donor_anchors(demux, read_assignments(demux + ".assignments"))
+    selections = {}
+    for barcode, row in decisions.items():
+        original = canonical_genotype(row["original_demux_assignment"])
+        current = canonical_genotype(row.get("current_refined_assignment")) or original
+        menu = candidates.get(barcode, ())
+        rna_scores, atac_scores, fold_scores = rna.get(barcode, {}), atac.get(barcode, {}), folds.get(barcode, {})
+        reviewed = (pinned or {}).get(barcode)
+        selected = choose_alternative(menu, current, rna_scores, atac_scores, fold_scores, policy,
+            args.evidence_mode, baseline_anchor=anchors.get(barcode), prior_proposal=reviewed)
+        if reviewed and (canonical_genotype(selected.get("genotype")) or current) != reviewed:
+            raise ValueError(f"{lib}/{barcode}: reviewed endpoint {reviewed} is absent from the source candidates")
+        selected["atac_score"] = atac_scores.get(clean(selected["candidate"].get("hypothesis_id")), {})
+        assay_scores = {"rna":rna_scores, **({"atac":atac_scores} if args.evidence_mode == "rna-atac" else {})}
+        selected["callable_diploid_donors"] = _capture_callable_controls(menu, current, original,
+            row.get("original_demux_type"), assay_scores, fold_scores, policy)
+        selections[barcode] = selected
+    del candidates, rna, folds, atac
+    corrections = prepare_replay_proposals(lib, decisions, selections,
+        candidate_root=args.candidate_root, mt_root=roots["mt"], metadata_root=roots["metadata"],
+        audit_root=roots["audit"], panel_metadata=roots["panel"], policy=policy, evidence_mode=args.evidence_mode)
+    results = {}
+    for bc, row in decisions.items():
+        current = canonical_genotype(row.get("current_refined_assignment")) or canonical_genotype(row["original_demux_assignment"])
+        previous = canonical_genotype(row["proposed_donor_genotype"]) or current
+        patch = corrections[bc]
+        if _saved_replay():
+            # These are decision outputs, and therefore must be refreshed even
+            # when the archived decision table already has nomination columns.
+            patch["assay_nominated_identities"] = selections[bc].get("assay_nominated_identities", "")
+            patch["candidate_selection_policy"] = selections[bc].get("candidate_selection_policy", "")
+        patch["nn_supported_ploidy"] = nn_supported_ploidy(row, roots["nn_confidence"])
+        results[bc] = current, previous, patch
+    return results
+
+
+def _release_replay_challengers(args, prepared=None, *, prior_nominations=None, ledger=None):
+    """Bind every overlay to the original decisions and its published predecessor."""
+    from identity_reconciliation_common import _review_dispositions
+    library = None
+    results = {}
+    sources = None
+    signed = None
+
+    def read(row):
+        nonlocal library, results, sources, signed
+        lib, barcode = _final_library(row["library"]), clean(row["barcode"])
+        if lib != library:
+            results.clear()
+            if prepared is not None:
+                with (prepared / f"{lib}.pkl").open("rb") as f:
+                    results = pickle.load(f)
+            else:
+                if sources is None:
+                    sources = _replay_decision_sources(args)
+                print(f"Checking saved donor and occupancy evidence for {lib}", flush=True)
+                results = _replay_capture_evidence(lib, args, sources)
+            library = lib
+        current, previous, evidence = results[barcode]
+        old = canonical_genotype(row["nominated_proposal"]) or current
+        prior = prior_nominations.pop((lib,barcode),None) if prior_nominations is not None else None
+        if not _saved_replay() and prior and canonical_genotype(prior["previous_proposal"]) != previous:
+            raise ValueError(f"{lib}/{barcode}: published endpoint attestation differs from the original nomination")
+        if not _saved_replay() and (current != canonical_genotype(row["comparison_current_assignment"]) or old != (
+                canonical_genotype(prior["nominated_proposal"]) if prior else previous)):
+            raise ValueError(f"{lib}/{barcode}: saved donor endpoints differ from their validated source")
+        if (_review_dispositions(row)[0] in FINAL_REVIEW_DISPOSITIONS and
+                canonical_genotype(evidence["nominated_proposal"]) != old):
+            # An explicit cell decision signs one named comparison. During a policy
+            # migration only, index those sparse pins if an actual re-nomination
+            # would otherwise move one. The usual unsigned run needs no extra scan.
+            if signed is None:
+                signed = defaultdict(dict)
+                if ledger is not None:
+                    for record in iter_tsv(str(ledger)):
+                        if _review_dispositions(record)[0] in FINAL_REVIEW_DISPOSITIONS:
+                            signed[_final_library(record["library"])][clean(record["barcode"])] = (
+                                canonical_genotype(record["nominated_proposal"]) or canonical_genotype(record["comparison_current_assignment"]))
+                else:
+                    for (capture, target), record in _final_review_input(getattr(args, "review_input", "")).items():
+                        signed[capture][target] = record["proposal"] or record["current"]
+            if signed[lib].get(barcode) != old:
+                raise ValueError(f"{lib}/{barcode}: signed endpoint does not match its source")
+            if sources is None:
+                sources = _replay_decision_sources(args)
+            pinned = _replay_capture_evidence(lib,args,sources,pinned=signed[lib])
+            for target in signed[lib].keys() & results.keys():
+                results[target] = pinned[target]
+            evidence = results[barcode][2]
+        return evidence
+    return read
+
+
+def _prepare_replay_capture(number, *, args, sources, directory):
+    lib = f"lib{number}"
+    result = _replay_capture_evidence(lib, args, sources)
+    with (directory / f"{lib}.pkl").open("wb") as f:
+        pickle.dump(result, f, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"Re-evaluated donor and occupancy evidence for {len(result):,} barcodes in {lib}", flush=True)
+
+
+def _capture_mt_for_endpoint(cur_g, best_alt, hid, hypothesis_rows, donor_rows, global_lines, policy, *, pair_evidence=None):
+    """Evaluate the saved mitochondrial measurements on the exact selected nuclear endpoint."""
+    alt_comps = donor_components(best_alt or "")
+    cur_comps_mt = donor_components(cur_g)
+    mt_verification_mode = "NOT_APPLICABLE"
+    mt_proposed_component = ""
+    mt_current_component = ""
+
+    # MT has two deliberately narrow roles:
+    #   1) verify a nuclear-proposed singlet donor; or
+    #   2) after nuclear evidence independently proposes an exact real
+    #      two-donor biological line that shares ZERO donors with the
+    #      current call, ask whether the best resolved mitochondrial
+    #      donor belongs uniquely to the proposed or current identity.
+    # MT never constructs, nominates, or scores a compound genotype.
+    mt_versions = {
+        clean(row.get("schema_version"))
+        for row in chain(hypothesis_rows.values(), donor_rows.values())
+    }
+    if any(row.get("_mt_consumer_error") for row in donor_rows.values()):
+        mt_versions.add("MT_INCONSISTENT_DUPLICATE_ROWS")
+    mt_singlet_scope = len(alt_comps) == 1 and bool(hid)
+    mt_disjoint_scope = (
+        len(alt_comps) == 2
+        and canonical_genotype(best_alt or "") in global_lines
+        and cur_comps_mt
+        and set(alt_comps).isdisjoint(set(cur_comps_mt))
+    )
+    # Identity verification and both occupancy endpoints share one validated
+    # donor-by-donor comparison matrix. Its lifetime ends with this barcode.
+    native_mt = None
+    if mt_versions == {MT_PAIRWISE_SCORE_SCHEMA} and (mt_singlet_scope or mt_disjoint_scope
+            or len(set(cur_comps_mt)) == 2 or len(set(alt_comps)) == 2):
+        native_mt = _validated_mt_contrasts(donor_rows)
+    if mt_versions and mt_versions != {MT_LEGACY_SCORE_SCHEMA} and (mt_singlet_scope or mt_disjoint_scope):
+        mt_verification_mode = "SINGLET_IDENTITY" if mt_singlet_scope else "DISJOINT_REAL_LINE_COMPONENT"
+        checked = mt_pairwise_verification(
+            donor_rows, alt_comps, cur_comps_mt,
+            mt_verification_mode, float(policy.get("mt_support_delta_ll", 4.0)), parsed=native_mt,
         )
-        nn = nn_map(os.path.join(args.nn_root, f"{lib}.ploidy_calls_nn.tsv"))
-        qc = call_qc_map(os.path.join(args.audit_root, lib, f"{lib}.call_qc.tsv.gz"))
-        dd_summary_rows = read_optional_tsv(os.path.join(args.doublet_context_root, f"{lib}.doublet_dragon_summary.tsv")) if args.doublet_context_root else []
-        dd_summary = dd_summary_rows[0] if dd_summary_rows else {}
-        dd_pairs = {
-            canonical_genotype(r.get("donor_pair", "")): r
-            for r in (read_optional_tsv(os.path.join(args.doublet_context_root, f"{lib}.doublet_dragon_pairs.tsv")) if args.doublet_context_root else [])
-            if canonical_genotype(r.get("donor_pair", ""))
-        }
-        cells = []
-        for bc, orig in original.items():
-            demux_g = canonical_genotype(orig["assignment"])
-            ref = refined.get(bc, {})
-            ref_g = canonical_genotype(ref.get("refined_assignment", ""))
-            cur_g = ref_g or demux_g
-            cand_rows = candidates.get(bc, [])
-            nuc_rows = nuclear.get(bc, {})
-            current_score = None
-            best_alt = None
-            best_alt_score = None
-            best_alt_row = None
-            for cand in cand_rows:
-                hid = clean(cand.get("hypothesis_id")); g = canonical_genotype(cand.get("donor_genotype", ""))
-                sc = nuc_rows.get(hid)
-                if not sc:
-                    continue
-                ll = ffloat(sc.get("log_likelihood") or sc.get("nuclear_log_likelihood"))
-                if g == cur_g and (current_score is None or ll > ffloat(current_score.get("log_likelihood"))):
-                    current_score = sc
-                    continue
-                if g == cur_g:
-                    continue
-                # Defense in depth: the candidate generator already removes globally
-                # impossible biological alternatives, but reconciliation refuses them
-                # again so stale manifests cannot recreate the previous failure mode.
-                admissibility = clean(cand.get("biological_admissibility"))
-                if admissibility not in {"SINGLET_IDENTITY_CANDIDATE", "BIOLOGICAL_SINGLE_CELL_ALLOWED"}:
-                    continue
-                if math.isfinite(ll) and (best_alt_score is None or ll > best_alt_score):
-                    best_alt_score = ll; best_alt = g; best_alt_row = (cand, sc)
-            cur_ll = ffloat(current_score.get("log_likelihood")) if current_score else math.nan
-            alt_ll = best_alt_score if best_alt_score is not None else math.nan
-            delta = alt_ll - cur_ll if math.isfinite(alt_ll) and math.isfinite(cur_ll) else (ffloat(best_alt_row[1].get("delta_ll_vs_current")) if best_alt_row else math.nan)
-            cand = best_alt_row[0] if best_alt_row else {}
-            sc = best_alt_row[1] if best_alt_row else {}
-            fold = folds.get((bc, clean(cand.get("hypothesis_id"))), {})
-            nnrow = nn.get(bc, {}); ptet = ffloat(nnrow.get("prob_tetraploid")); qctxt = clean(nnrow.get("qc_pass") or nnrow.get("status"))
-            nn_qc = qctxt.lower() not in {"0", "false", "fail", "failed", "qc_fail"}
+        mtrow, mt_status, mt_delta = checked["row"], checked["status"], checked["delta"]
+        mt_proposed_component = checked["proposed_component"]
+        mt_current_component = checked["current_component"]
+        if mt_versions != {MT_PAIRWISE_SCORE_SCHEMA}:
+            # Never reinterpret future/mixed schemas as legacy scalar
+            # scores, even if an unsupported row was not a donor probe.
+            mtrow.update(schema_version=";".join(sorted(mt_versions)),
+                         mt_fit_status="MT_SCHEMA_UNSUPPORTED",
+                         mt_haplotype_resolution="MT_HAPLOTYPE_UNRESOLVED",
+                         mt_best_identity="", mt_second_identity="",
+                         mt_evidence_tier="UNRESOLVED",
+                         mt_consumer_reason="UNSUPPORTED_OR_MIXED_MT_SCORE_SCHEMA")
+            mt_status, mt_delta = "NONDISCRIMINATING", math.nan
+            mt_proposed_component = mt_current_component = ""
+    elif len(alt_comps) == 1 and hid:
+        mt_verification_mode = "SINGLET_IDENTITY"
+        mt_proposed_component = alt_comps[0]
+        mt_current_component = cur_comps_mt[0] if len(cur_comps_mt) == 1 else ""
+        mtrow = hypothesis_rows.get(hid, {})
+        mt_delta = ffloat(mtrow.get("mt_delta_vs_best_other_singlet") or mtrow.get("mt_delta_hypothesis_vs_current") or mtrow.get("mt_delta_ll_vs_current"))
+        mt_resolution = clean(mtrow.get("mt_haplotype_resolution"))
+        mt_best = canonical_genotype(mtrow.get("mt_best_identity", ""))
+        mt_fit = clean(mtrow.get("mt_fit_status"))
+        if mt_resolution == "MT_HAPLOTYPE_UNRESOLVED":
+            mt_status = "NONDISCRIMINATING"
+        elif mt_fit not in {"PASS", ""}:
+            mt_status = "MISSING" if not mtrow else "NONDISCRIMINATING"
+        elif math.isfinite(mt_delta) and mt_delta >= float(policy.get("mt_support_delta_ll", 4.0)) and mt_best == best_alt:
+            mt_status = "SUPPORTS_ALTERNATIVE"
+        elif math.isfinite(mt_delta) and mt_delta >= float(policy.get("mt_support_delta_ll", 4.0)) and mt_best:
+            mt_status = "SUPPORTS_CURRENT" if len(cur_comps_mt) == 1 and mt_best == cur_g else "CONTRADICTS_ALTERNATIVE"
+        elif mtrow:
+            mt_status = "NONDISCRIMINATING"
+        else:
+            mt_status = "MISSING"
+    elif (
+        len(alt_comps) == 2
+        and canonical_genotype(best_alt or "") in global_lines
+        and cur_comps_mt
+        and set(alt_comps).isdisjoint(set(cur_comps_mt))
+    ):
+        mt_verification_mode = "DISJOINT_REAL_LINE_COMPONENT"
 
-            qcrow = qc.get(bc, {})
-            sp_cur = species_status(cur_g, qcrow, panel); sp_alt = species_status(best_alt or cur_g, qcrow, panel)
+        def mt_usable_component(donor):
+            row = donor_rows.get(donor, {})
+            ll = ffloat(row.get("mt_log_likelihood"))
+            fit = clean(row.get("mt_fit_status"))
+            if row and fit in {"PASS", ""} and math.isfinite(ll):
+                return (donor, row, ll)
+            return None
 
-            hid = clean(cand.get("hypothesis_id"))
-            alt_comps = donor_components(best_alt or "")
-            cur_comps_mt = donor_components(cur_g)
-            mt_verification_mode = "NOT_APPLICABLE"
-            mt_proposed_component = ""
-            mt_current_component = ""
-
-            # MT has two deliberately narrow roles:
-            #   1) verify a nuclear-proposed singlet donor; or
-            #   2) after nuclear evidence independently proposes an exact real
-            #      two-donor biological line that shares ZERO donors with the
-            #      current call, ask whether the best resolved mitochondrial
-            #      donor belongs uniquely to the proposed or current identity.
-            # MT never constructs, nominates, or scores a compound genotype.
-            mt_versions = {
-                clean(row.get("schema_version"))
-                for row in chain(mt.get(bc, {}).values(), mt_donors.get(bc, {}).values())
-            }
-            if any(row.get("_mt_consumer_error") for row in mt_donors.get(bc, {}).values()):
-                mt_versions.add("MT_INCONSISTENT_DUPLICATE_ROWS")
-            mt_singlet_scope = len(alt_comps) == 1 and bool(hid)
-            mt_disjoint_scope = (
-                len(alt_comps) == 2
-                and canonical_genotype(best_alt or "") in global_lines
-                and cur_comps_mt
-                and set(alt_comps).isdisjoint(set(cur_comps_mt))
-            )
-            if mt_versions and mt_versions != {MT_LEGACY_SCORE_SCHEMA} and (mt_singlet_scope or mt_disjoint_scope):
-                mt_verification_mode = "SINGLET_IDENTITY" if mt_singlet_scope else "DISJOINT_REAL_LINE_COMPONENT"
-                checked = mt_pairwise_verification(
-                    mt_donors.get(bc, {}), alt_comps, cur_comps_mt,
-                    mt_verification_mode, float(policy.get("mt_support_delta_ll", 4.0)),
-                )
-                mtrow, mt_status, mt_delta = checked["row"], checked["status"], checked["delta"]
-                mt_proposed_component = checked["proposed_component"]
-                mt_current_component = checked["current_component"]
-                if mt_versions != {MT_PAIRWISE_SCORE_SCHEMA}:
-                    # Never reinterpret future/mixed schemas as legacy scalar
-                    # scores, even if an unsupported row was not a donor probe.
-                    mtrow.update(schema_version=";".join(sorted(mt_versions)),
-                                 mt_fit_status="MT_SCHEMA_UNSUPPORTED",
-                                 mt_haplotype_resolution="MT_HAPLOTYPE_UNRESOLVED",
-                                 mt_best_identity="", mt_second_identity="",
-                                 mt_evidence_tier="UNRESOLVED",
-                                 mt_consumer_reason="UNSUPPORTED_OR_MIXED_MT_SCORE_SCHEMA")
-                    mt_status, mt_delta = "NONDISCRIMINATING", math.nan
-                    mt_proposed_component = mt_current_component = ""
-            elif len(alt_comps) == 1 and hid:
-                mt_verification_mode = "SINGLET_IDENTITY"
-                mt_proposed_component = alt_comps[0]
-                mt_current_component = cur_comps_mt[0] if len(cur_comps_mt) == 1 else ""
-                mtrow = mt.get(bc, {}).get(hid, {})
-                mt_delta = ffloat(mtrow.get("mt_delta_vs_best_other_singlet") or mtrow.get("mt_delta_hypothesis_vs_current") or mtrow.get("mt_delta_ll_vs_current"))
-                mt_resolution = clean(mtrow.get("mt_haplotype_resolution"))
-                mt_best = canonical_genotype(mtrow.get("mt_best_identity", ""))
-                mt_fit = clean(mtrow.get("mt_fit_status"))
-                if mt_resolution == "MT_HAPLOTYPE_UNRESOLVED":
-                    mt_status = "NONDISCRIMINATING"
-                elif mt_fit not in {"PASS", ""}:
-                    mt_status = "MISSING" if not mtrow else "NONDISCRIMINATING"
-                elif math.isfinite(mt_delta) and mt_delta >= float(policy.get("mt_support_delta_ll", 4.0)) and mt_best == best_alt:
-                    mt_status = "SUPPORTS_ALTERNATIVE"
-                elif math.isfinite(mt_delta) and mt_delta >= float(policy.get("mt_support_delta_ll", 4.0)) and mt_best:
-                    mt_status = "SUPPORTS_CURRENT" if len(cur_comps_mt) == 1 and mt_best == cur_g else "CONTRADICTS_ALTERNATIVE"
-                elif mtrow:
-                    mt_status = "NONDISCRIMINATING"
-                else:
-                    mt_status = "MISSING"
-            elif (
-                len(alt_comps) == 2
-                and canonical_genotype(best_alt or "") in global_lines
-                and cur_comps_mt
-                and set(alt_comps).isdisjoint(set(cur_comps_mt))
-            ):
-                mt_verification_mode = "DISJOINT_REAL_LINE_COMPONENT"
-                donor_rows = mt_donors.get(bc, {})
-
-                def mt_usable_component(donor):
-                    row = donor_rows.get(donor, {})
-                    ll = ffloat(row.get("mt_log_likelihood"))
-                    fit = clean(row.get("mt_fit_status"))
-                    if row and fit in {"PASS", ""} and math.isfinite(ll):
-                        return (donor, row, ll)
-                    return None
-
-                proposed_scored = [x for x in (mt_usable_component(d) for d in sorted(set(alt_comps))) if x]
-                current_scored = [x for x in (mt_usable_component(d) for d in sorted(set(cur_comps_mt))) if x]
-                all_scored = [x for x in (mt_usable_component(d) for d in sorted(donor_rows)) if x]
-                if proposed_scored and current_scored and all_scored:
-                    best_proposed = max(proposed_scored, key=lambda x: x[2])
-                    best_current_mt = max(current_scored, key=lambda x: x[2])
-                    best_global_mt = max(all_scored, key=lambda x: x[2])
-                    mt_proposed_component = best_proposed[0]
-                    mt_current_component = best_current_mt[0]
-                    mt_delta = best_proposed[2] - best_current_mt[2]
-                    mtrow = best_global_mt[1]
-                    mt_resolution = clean(mtrow.get("mt_haplotype_resolution"))
-                    threshold = float(policy.get("mt_support_delta_ll", 4.0))
-                    if mt_resolution == "MT_HAPLOTYPE_UNRESOLVED":
-                        mt_status = "NONDISCRIMINATING"
-                    elif best_global_mt[0] in set(alt_comps) and mt_delta >= threshold:
-                        mt_status = "SUPPORTS_ALTERNATIVE"
-                        mt_proposed_component = best_global_mt[0]
-                    elif best_global_mt[0] in set(cur_comps_mt) and mt_delta <= -threshold:
-                        mt_status = "SUPPORTS_CURRENT"
-                        mt_current_component = best_global_mt[0]
-                    else:
-                        # A third donor may be the best MT haplotype, or the
-                        # proposed/current groups may be too close.  Neither is
-                        # allowed to steer a multi-donor identity decision.
-                        mt_status = "NONDISCRIMINATING"
-                else:
-                    mtrow = {}
-                    mt_delta = math.nan
-                    mt_status = "MISSING"
+        proposed_scored = [x for x in (mt_usable_component(d) for d in sorted(set(alt_comps))) if x]
+        current_scored = [x for x in (mt_usable_component(d) for d in sorted(set(cur_comps_mt))) if x]
+        all_scored = [x for x in (mt_usable_component(d) for d in sorted(donor_rows)) if x]
+        if proposed_scored and current_scored and all_scored:
+            best_proposed = max(proposed_scored, key=lambda x: x[2])
+            best_current_mt = max(current_scored, key=lambda x: x[2])
+            best_global_mt = max(all_scored, key=lambda x: x[2])
+            mt_proposed_component = best_proposed[0]
+            mt_current_component = best_current_mt[0]
+            mt_delta = best_proposed[2] - best_current_mt[2]
+            mtrow = best_global_mt[1]
+            mt_resolution = clean(mtrow.get("mt_haplotype_resolution"))
+            threshold = float(policy.get("mt_support_delta_ll", 4.0))
+            if mt_resolution == "MT_HAPLOTYPE_UNRESOLVED":
+                mt_status = "NONDISCRIMINATING"
+            elif best_global_mt[0] in set(alt_comps) and mt_delta >= threshold:
+                mt_status = "SUPPORTS_ALTERNATIVE"
+                mt_proposed_component = best_global_mt[0]
+            elif best_global_mt[0] in set(cur_comps_mt) and mt_delta <= -threshold:
+                mt_status = "SUPPORTS_CURRENT"
+                mt_current_component = best_global_mt[0]
             else:
-                mtrow = {}
-                mt_delta = math.nan
-                mt_status = "NOT_APPLICABLE_NON_SINGLET"
+                # A third donor may be the best MT haplotype, or the
+                # proposed/current groups may be too close.  Neither is
+                # allowed to steer a multi-donor identity decision.
+                mt_status = "NONDISCRIMINATING"
+        else:
+            mtrow = {}
+            mt_delta = math.nan
+            mt_status = "MISSING"
+    else:
+        mtrow = {}
+        mt_delta = math.nan
+        mt_status = "NOT_APPLICABLE_NON_SINGLET"
 
-            if args.evidence_mode == "rna":
-                atacrow = {}; atac_status = "ATAC_NOT_REQUESTED"; atac_delta = math.nan
-            else:
-                atacrow = atac.get(bc, {}).get(hid, {}) if hid else {}
-                atac_delta = ffloat(atacrow.get("atac_delta_ll_vs_current") or atacrow.get("delta_ll_vs_current"))
-                raw_status = clean(atacrow.get("atac_status"))
-                if raw_status: atac_status = raw_status
-                elif math.isfinite(atac_delta) and atac_delta >= float(policy.get("atac_support_delta_ll", 8.0)): atac_status = "ATAC_SUPPORTS_ALTERNATIVE"
-                elif math.isfinite(atac_delta) and atac_delta <= -float(policy.get("atac_support_delta_ll", 8.0)): atac_status = "ATAC_SUPPORTS_CURRENT"
-                elif atacrow: atac_status = "ATAC_NONDISCRIMINATING"
-                else: atac_status = "ATAC_UNAVAILABLE"
-            comps = donor_components(best_alt or cur_g)
-            multiplet_trigger = len(comps) >= 3 or clean(cand.get("candidate_origin")).find("MULTIPLET_RESIDUAL_CANDIDATE") >= 0
-            droplet_flag = clean(ref.get("droplet_flag"))
-            quad = ffloat(ref.get("quad_pattern_score"))
-            # Hard occupancy veto requires explicit droplet-level evidence.
-            # quad_pattern_score remains useful genotype-composition evidence
-            # (and may nominate residual multiplet candidates upstream), but a
-            # positive value alone cannot establish that multiple cells
-            # occupied the droplet.
-            explicit_multiplet_evidence = (
-                droplet_flag.lower() not in {"", "none", "single", "single_cell", "0", "no"}
-            )
-            singlet_relationship, singlet_composite_context = classify_singlet_library_relationship(
-                best_alt or cur_g,
-                explicit_expected_singlets.get(lib, set()),
-                expected_donor_components.get(lib, set()),
-                expected_composites_by_component.get(lib, {}),
-                globally_valid=(len(donor_components(best_alt or cur_g)) != 1 or (donor_components(best_alt or cur_g)[0] in global_donors)),
-            )
-            cells.append({
-                "library": lib, "barcode": bc, "orig": orig, "ref": ref, "original_demux": demux_g, "current_donor": cur_g,
-                "best_alt": best_alt, "candidate": cand, "score": sc, "current_score": current_score or {},
-                "nuclear_current_ll": cur_ll, "nuclear_alt_ll": alt_ll, "nuclear_delta": delta,
-                "nuclear_depth": ffloat(sc.get("nuclear_informative_depth") or sc.get("informative_depth"), 0.0),
-                "nuclear_norm_delta": ffloat(sc.get("nuclear_depth_normalized_delta") or sc.get("depth_normalized_delta")),
-                "fold_fraction": ffloat(fold.get("fold_support_fraction")), "folds_evaluable": fint(fold.get("folds_evaluable")),
-                "nn_prob": ptet, "nn_qc": nn_qc, "nnrow": nnrow, "qc": qcrow,
-                "species_cur": sp_cur, "species_alt": sp_alt, "mtrow": mtrow, "mt_alt": mt_status,
-                "mt_delta": mt_delta, "mt_verification_mode": mt_verification_mode,
-                "mt_proposed_component": mt_proposed_component, "mt_current_component": mt_current_component,
-                "atacrow": atacrow, "atac_status": atac_status, "atac_delta": atac_delta,
-                "multiplet_trigger": multiplet_trigger,
-                "explicit_multiplet_evidence": explicit_multiplet_evidence,
-                "current_identified_technical_multiplet": (
-                    clean(orig.get("type")).upper() == "D" and len(donor_components(cur_g)) == 2 and cur_g not in global_lines
-                ),
-                "dd_summary": dd_summary, "dd_pair": dd_pairs.get(cur_g, {}),
-                "source_identity": clean(cand.get("source_identity")), "replaced_component": clean(cand.get("replaced_component")),
-                "replacement_component": clean(cand.get("replacement_component")), "preserved_partner": clean(cand.get("preserved_partner")),
-                "nuclear_confusability_status": transition_confusability(cur_g, best_alt or cur_g, panel_confusability),
-                "singlet_library_relationship": singlet_relationship,
-                "expected_composite_context": singlet_composite_context,
-            })
-        frozen_by_lib[lib] = cells
+    mt_contrasts = {}
+    for endpoint in dict.fromkeys((cur_g, best_alt)):
+        if native_mt is not None and not native_mt[1] and endpoint and len(set(donor_components(endpoint))) == 2:
+            lookup = empirical_mt_contrast(donor_rows, endpoint, parsed=native_mt[0])
+            if lookup is not None:
+                mt_contrasts[endpoint] = lookup
+            if pair_evidence is not None:
+                from occupancy_empirical import empirical_mt_pair_evidence
+                measured = empirical_mt_pair_evidence(donor_rows, endpoint, parsed=native_mt[0],
+                    minimum_log_bf=float(policy.get("mt_support_delta_ll", 4.0)))
+                if measured is not None:
+                    pair_evidence[endpoint] = measured
+    return (mtrow, mt_status, mt_delta, mt_verification_mode, mt_proposed_component,
+            mt_current_component, mt_contrasts)
 
-    # Pass A: event context from frozen evidence.
-    event_context: Dict[Tuple[str, str], dict] = {}
-    line_event_context: Dict[Tuple[str, str], dict] = {}
-    component_libraries = defaultdict(set)
-    line_libraries = defaultdict(set)
+
+def _freeze_capture(task, *, args, policy, expected, panel, global_donors, global_lines, meta, panel_confusability):
+    """Read and select assay evidence for one capture, returning compact recurrence counts."""
+    n, fd = task
+    started = monotonic()
+    explicit_expected_singlets, expected_donor_components, expected_composites_by_component = expected
+    print(f"RECONCILE lib{n} freeze started", flush=True)
+    lib = f"lib{n}"; demux = os.path.join(args.demux_root, f"Tet_2025_Multiome-RNA_{n}", "demux_nomito", f"{lib}_demuxed")
+    original = read_assignments(demux + ".assignments")
+    anchors = _demux_donor_anchors(demux, original)
+    roster = capture_release_fields(capture_roster(lib, original, meta.get(lib, {})))
+    refined = read_refined_assignments(os.path.join(args.refined_root, lib, f"{lib}.refined_assignments")) if args.refined_root else {}
+    candidates, nuclear, folds_by_barcode, atac = _capture_assay_tables(
+        lib, original, args.candidate_root, args.nuclear_root, args.atac_root, args.evidence_mode)
+    assay_seconds = monotonic() - started
+    mt_path = os.path.join(args.mt_root, f"{lib}.mt_identity_scores.tsv.gz")
+    if getattr(args, "require_mt", False):
+        from mt_pairwise_contract import mt_scores_cover_candidates
+        if not mt_scores_cover_candidates(Path(args.candidate_root) / f"{lib}.identity_candidates.tsv.gz",
+                                          mt_path, require_native=True, record=True, require_capture_keys=True):
+            raise ValueError(f"{lib}: required native MT scores are missing, structurally invalid, incomplete, or from an optional placeholder; refresh MT identity scoring")
+    mt_rows, mt_donor_rows = tee(iter_tsv(mt_path) if os.path.isfile(mt_path) else ())
+    mt = _score_rows(mt_rows, mt_path, expected_library=lib)
+    mt_donors = _mt_donor_score_rows(mt_donor_rows)
+    del mt_rows, mt_donor_rows
+    nn = nn_map(os.path.join(args.nn_root, f"{lib}.ploidy_calls_nn.tsv"), lib, original)
+    qc = call_qc_map(os.path.join(args.audit_root, lib, f"{lib}.call_qc.tsv.gz"))
+    dd_summary_rows = read_optional_tsv(os.path.join(args.doublet_context_root, f"{lib}.doublet_dragon_summary.tsv")) if args.doublet_context_root else []
+    dd_summary = dd_summary_rows[0] if dd_summary_rows else {}
+    dd_pairs = {
+        canonical_genotype(r.get("donor_pair", "")): r
+        for r in (read_optional_tsv(os.path.join(args.doublet_context_root, f"{lib}.doublet_dragon_pairs.tsv")) if args.doublet_context_root else [])
+        if canonical_genotype(r.get("donor_pair", ""))
+    }
+    print(f"RECONCILE {lib} inputs ready: assay tables={assay_seconds:.1f}s "
+          f"MT/QC={monotonic()-started-assay_seconds:.1f}s", flush=True)
+    cells = []
+    for bc, orig in original.items():
+        demux_g = canonical_genotype(orig["assignment"])
+        ref = refined.get(bc, {})
+        ref_g = canonical_genotype(ref.get("refined_assignment", ""))
+        cur_g = ref_g or demux_g
+        cand_rows = candidates.get(bc, [])
+        nuc_rows = nuclear.get(bc, {})
+        selection = choose_alternative(
+            cand_rows, cur_g, nuc_rows, atac.get(bc, {}),
+            folds_by_barcode.get(bc, {}),
+            policy, args.evidence_mode, baseline_anchor=anchors.get(bc))
+        current_score = selection["current_score"]
+        best_alt = selection["genotype"]
+        selected_candidate = selection["candidate"]
+        selected_score = selection["rna_score"]
+        best_alt_score = ffloat(selected_score.get("log_likelihood") or selected_score.get("nuclear_log_likelihood"))
+        best_alt_row = (selected_candidate, selected_score) if best_alt else None
+        cur_ll = ffloat(current_score.get("log_likelihood") or current_score.get("nuclear_log_likelihood")) if current_score else math.nan
+        alt_ll = best_alt_score if best_alt_score is not None else math.nan
+        delta = alt_ll - cur_ll if math.isfinite(alt_ll) and math.isfinite(cur_ll) else (ffloat(best_alt_row[1].get("delta_ll_vs_current")) if best_alt_row else math.nan)
+        cand = best_alt_row[0] if best_alt_row else {}
+        sc = best_alt_row[1] if best_alt_row else {}
+        fold = folds_by_barcode.get(bc, {}).get(clean(cand.get("hypothesis_id")), {})
+        nnrow = nn.get(bc, {})
+        # All reference gates operate at the precision carried by the decision ledger.
+        ptet = ffloat(format_value(ffloat(nnrow.get("prob_tetraploid"))))
+        qctxt = clean(nnrow.get("qc_pass") or nnrow.get("status"))
+        nn_qc = nn_pass(qctxt)
+
+        qcrow = qc.get(bc, {})
+        sp_cur = species_status(cur_g, qcrow, panel); sp_alt = species_status(best_alt or cur_g, qcrow, panel)
+
+        hid = clean(cand.get("hypothesis_id"))
+        mt_pair_evidence = {}
+        (mtrow, mt_status, mt_delta, mt_verification_mode, mt_proposed_component,
+         mt_current_component, mt_contrasts) = _capture_mt_for_endpoint(
+             cur_g, best_alt, hid, mt.get(bc, {}), mt_donors.get(bc, {}), global_lines, policy, pair_evidence=mt_pair_evidence)
+        if args.evidence_mode == "rna":
+            atacrow = {}; atac_status = "ATAC_NOT_REQUESTED"; atac_delta = math.nan
+        else:
+            atacrow = atac.get(bc, {}).get(hid, {}) if hid else {}
+            atac_delta = ffloat(atacrow.get("atac_delta_ll_vs_current") or atacrow.get("delta_ll_vs_current"))
+            atac_status = _capture_atac_status(atacrow, policy, args.evidence_mode)
+        comps = donor_components(best_alt or cur_g)
+        multiplet_trigger = len(comps) >= 3 or clean(cand.get("candidate_origin")).find("MULTIPLET_RESIDUAL_CANDIDATE") >= 0
+        droplet_flag = clean(ref.get("droplet_flag"))
+        quad = ffloat(ref.get("quad_pattern_score"))
+        # tetra_refine's POSSIBLE_DOUBLET / LIKELY_DOUBLET flags and
+        # quad-pattern scores are genotype-pattern warnings. Preserve
+        # them for review and candidate nomination, but neither alone
+        # establishes that multiple cells occupied the droplet.
+        explicit_multiplet_evidence = has_explicit_multiplet_evidence(droplet_flag)
+        singlet_relationship, singlet_composite_context = classify_singlet_library_relationship(
+            best_alt or cur_g,
+            explicit_expected_singlets.get(lib, set()),
+            expected_donor_components.get(lib, set()),
+            expected_composites_by_component.get(lib, {}),
+            globally_valid=(len(donor_components(best_alt or cur_g)) != 1 or (donor_components(best_alt or cur_g)[0] in global_donors)),
+        )
+        reference_assays = {"rna": nuc_rows}
+        if args.evidence_mode == "rna-atac":
+            reference_assays["atac"] = atac.get(bc, {})
+        callable_donors = _capture_callable_controls(cand_rows, cur_g, demux_g, orig.get("type"),
+            reference_assays, folds_by_barcode.get(bc, {}), policy)
+        endpoint_donors = {donor for genotype in (cur_g, best_alt) if genotype for donor in donor_components(genotype)}
+        parent_species = {donor: panel[donor] for donor in endpoint_donors if donor in panel}
+        cells.append({
+            **roster,
+            "empirical_parent_species": json.dumps(parent_species, sort_keys=True, separators=(",", ":")) if parent_species else "",
+            "empirical_mt_pair_evidence": json.dumps(mt_pair_evidence, sort_keys=True, separators=(",", ":")) if mt_pair_evidence else "",
+            "empirical_mt": json.dumps(mt_contrasts, sort_keys=True, separators=(",", ":")) if mt_contrasts else "",
+            "library": lib, "barcode": bc, "orig": orig, "ref": ref, "original_demux": demux_g, "current_donor": cur_g,
+            "callable_diploid_donors": callable_donors,
+            "best_alt": best_alt, "candidate": cand, "score": sc, "current_score": current_score or {},
+            "donor_challenger_status": selection["donor_challenger_status"],
+            "rna_identity_evidence_state": selection["rna_identity_evidence_state"],
+            "atac_identity_evidence_state": selection["atac_identity_evidence_state"],
+            "rna_best_identity": selection["rna_best_identity"],
+            "atac_best_identity": selection["atac_best_identity"],
+            "assay_nominated_identities": selection["assay_nominated_identities"],
+            "candidate_selection_policy": selection["candidate_selection_policy"],
+            "assay_nomination_conflict": selection["assay_nomination_conflict"],
+            "assay_candidate_ambiguity": selection.get("assay_candidate_ambiguity", "FALSE"),
+            "evidence_mode": args.evidence_mode,
+            "nuclear_current_ll": cur_ll, "nuclear_alt_ll": alt_ll, "nuclear_delta": delta,
+            "nuclear_depth": ffloat(sc.get("nuclear_informative_depth") or sc.get("informative_depth"), 0.0),
+            "nuclear_norm_delta": ffloat(sc.get("nuclear_depth_normalized_delta") or sc.get("depth_normalized_delta")),
+            "fold_fraction": ffloat(fold.get("fold_support_fraction")), "folds_evaluable": fint(fold.get("folds_evaluable")),
+            "nn_prob": ptet, "nn_qc": nn_qc, "nnrow": nnrow, "qc": qcrow,
+            "species_cur": sp_cur, "species_alt": sp_alt, "mtrow": mtrow, "mt_alt": mt_status,
+            "mt_delta": mt_delta, "mt_verification_mode": mt_verification_mode,
+            "mt_proposed_component": mt_proposed_component, "mt_current_component": mt_current_component,
+            "atacrow": atacrow, "atac_status": atac_status, "atac_delta": atac_delta,
+            "multiplet_trigger": multiplet_trigger,
+            "explicit_multiplet_evidence": explicit_multiplet_evidence,
+            "current_identified_technical_multiplet": (
+                clean(orig.get("type")).upper() == "D" and len(donor_components(cur_g)) == 2 and cur_g not in global_lines
+            ),
+            "dd_summary": dd_summary, "dd_pair": dd_pairs.get(cur_g, {}),
+            "source_identity": clean(cand.get("source_identity")), "replaced_component": clean(cand.get("replaced_component")),
+            "replacement_component": clean(cand.get("replacement_component")), "preserved_partner": clean(cand.get("preserved_partner")),
+            "nuclear_confusability_status": transition_confusability(cur_g, best_alt or cur_g, panel_confusability),
+            "singlet_library_relationship": singlet_relationship,
+            "expected_composite_context": singlet_composite_context,
+        })
+
+    # Physical co-captures do not establish recurrence of intact unexpected
+    # lines. Resolve capture-local occupancy before freezing event counts.
     min_event_cells = int(policy.get("event_min_cells", 10))
-    # Recurrence is itself event-level evidence: a library only counts toward
-    # cross-library recurrence after it clears the same absolute mass threshold.
-    robust_component_counts = defaultdict(Counter)
-    robust_line_counts = defaultdict(Counter)
-    for lib, cells in frozen_by_lib.items():
-        for c in cells:
-            replacement = c["replacement_component"] or (donor_components(c["best_alt"])[0] if c["best_alt"] else "")
-            robust = (
-                math.isfinite(c["nuclear_delta"]) and c["nuclear_delta"] >= float(policy.get("nuclear_strong_delta_ll", 100.0))
-                and math.isfinite(c["nuclear_norm_delta"]) and c["nuclear_norm_delta"] >= float(policy.get("nuclear_strong_depth_normalized_delta", 0.01))
-                and c["nuclear_depth"] >= float(policy.get("nuclear_min_informative_depth", 5000))
-                and math.isfinite(c["fold_fraction"]) and c["fold_fraction"] >= float(policy.get("site_fold_support_fraction", 0.80))
-                and c["folds_evaluable"] >= int(policy.get("site_fold_min_evaluable", 4))
-            )
-            if robust and c["best_alt"]:
-                robust_line_counts[lib][canonical_genotype(c["best_alt"])] += 1
-            if (
-                replacement
-                and robust
-                and c.get("singlet_library_relationship") != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
-            ):
-                robust_component_counts[lib][replacement] += 1
-    for lib, counts in robust_component_counts.items():
-        for component, count in counts.items():
-            if count >= min_event_cells:
-                component_libraries[component].add(lib)
-    for lib, counts in robust_line_counts.items():
-        for genotype, count in counts.items():
-            if count >= min_event_cells:
-                comps = donor_components(genotype)
-                if len(comps) == 1:
-                    relationship, _ = classify_singlet_library_relationship(
-                        genotype,
-                        explicit_expected_singlets.get(lib, set()),
-                        expected_donor_components.get(lib, set()),
-                        expected_composites_by_component.get(lib, {}),
-                        globally_valid=(comps[0] in global_donors),
-                    )
-                    if relationship != "UNEXPECTED_SINGLET":
-                        continue
-                line_libraries[genotype].add(lib)
+    origin_confidence = float(policy["nn_homotypic_prob_tet"])
+    evidence_rows = [frozen_evidence(cell) for cell in cells]
+    populations = CapturePopulations(evidence_rows, args.evidence_mode, min_event_cells, origin_confidence, meta.get(lib, {}))
+    empirical = EmpiricalOccupancy(evidence_rows, populations, global_lines, meta.get(lib, {}), args.evidence_mode)
+    for c, evidence_row in zip(cells, evidence_rows):
+        current = c["current_donor"]
+        proposed = canonical_genotype(c.get("best_alt") or current)
+        endpoints = adjudicate_endpoints(populations, empirical, evidence_row, global_lines=global_lines,
+                                         tetraploid_min=origin_confidence)
+        current_occ, current_counts, c["current_physical_state"] = endpoints[current]
+        status, counts, c["proposed_physical_state"] = endpoints[proposed]
+        c.update(counts)
+        c.update({"current_" + name: value for name, value in current_counts.items()})
+        c["current_occupancy_status"] = current_occ
+        c["occupancy_resolution_status"] = status
+        c["competing_technical_state"] = (
+            "M{" + "|".join(f"D[{d}]" for d in donor_components(proposed)) + "}"
+            if status in {PAIR_CONFOUND, HOMOTET_CONFOUND, EMPIRICAL_DOUBLET} else "")
 
-    # Library-local diploid populations define the competing technical-doublet
-    # occupancy model.  Expected singlet lines are physical pool members by
-    # metadata; robust unexpected singlet events are added once they clear the
-    # same event_min_cells threshold used for coherent event reporting.
-    local_diploid_donors = defaultdict(set)
-    for lib in frozen_by_lib:
-        for genotype in meta.get(lib, {}):
-            comps = donor_components(genotype)
-            if len(comps) == 1:
-                local_diploid_donors[lib].add(comps[0])
-        current_component_singlet_counts = Counter()
-        for c in frozen_by_lib[lib]:
-            current = canonical_genotype(c.get("current_donor") or "")
-            comps = donor_components(current)
-            if len(comps) != 1:
-                continue
-            current_ploidy = clean(c.get("ref", {}).get("ploidy")).upper()
-            if c.get("explicit_multiplet_evidence") or current_ploidy in {"T", "TET", "TETRAPLOID", "HOMOTYPIC"}:
-                continue
-            relationship, _ = classify_singlet_library_relationship(
-                current,
-                explicit_expected_singlets.get(lib, set()),
-                expected_donor_components.get(lib, set()),
-                expected_composites_by_component.get(lib, {}),
-                globally_valid=(comps[0] in global_donors),
-            )
-            if relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
-                current_component_singlet_counts[comps[0]] += 1
-        for donor, count in current_component_singlet_counts.items():
-            if count >= min_event_cells:
-                local_diploid_donors[lib].add(donor)
-        for genotype, count in robust_line_counts.get(lib, {}).items():
-            comps = donor_components(genotype)
-            if len(comps) == 1 and count >= min_event_cells:
-                local_diploid_donors[lib].add(comps[0])
+    del evidence_rows, populations, empirical
+    component_counts, line_counts = Counter(), Counter()
+    for c in cells:
+        replacement = c["replacement_component"] or (donor_components(c["best_alt"])[0] if c["best_alt"] else "")
+        evidence = derive_assay_adjudication(c, args.evidence_mode)
+        c["measured_technical_proposal"] = c["capture_ploidy_context"] == "DIPLOID_ONLY" and measured_doublet_proposal(c["current_donor"], c["best_alt"],
+            c["occupancy_resolution_status"], c["proposed_physical_state"], evidence)
+        robust = evidence["supported_assignment"] == "PROPOSAL" and not c["measured_technical_proposal"]
+        c["supports_line_event"] = robust
+        if robust and c["best_alt"]:
+            line_counts[canonical_genotype(c["best_alt"])] += 1
+        if (
+            replacement
+            and robust
+            and c.get("singlet_library_relationship") != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
+        ):
+            component_counts[replacement] += 1
 
-    for lib, cells in frozen_by_lib.items():
-        local_diploids = local_diploid_donors[lib]
-        for c in cells:
-            alt = canonical_genotype(c.get("best_alt") or "")
-            comps = donor_components(alt)
-            expected_here = clean(c.get("candidate", {}).get("expected_genotype_status")) == "EXPECTED"
-            if len(comps) == 2 and len(set(comps)) == 2 and all(d in local_diploids for d in comps):
-                c["occupancy_resolution_status"] = "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED"
-                c["competing_technical_state"] = "M{" + "|".join(f"D[{d}]" for d in comps) + "}"
-            elif (
-                len(comps) == 2
-                and len(set(comps)) == 1
-                and not expected_here
-                and comps[0] in local_diploids
-            ):
-                c["occupancy_resolution_status"] = "HOMOTET_VS_SAME_DONOR_DOUBLET_UNRESOLVED"
-                c["competing_technical_state"] = f"M{{D[{comps[0]}]|D[{comps[0]}]}}"
-            elif len(comps) == 2:
-                c["occupancy_resolution_status"] = "NO_LOCAL_DIPLOID_DOUBLET_CONFOUND"
-                c["competing_technical_state"] = ""
-            else:
-                c["occupancy_resolution_status"] = "NOT_APPLICABLE"
-                c["competing_technical_state"] = ""
+    # The parent owns the anonymous file for the lifetime of both passes. The
+    # descriptor goes to this capture alone, never through a shared pathname.
+    with os.fdopen(fd, "wb", closefd=False) as frozen:
+        pickle.dump(cells, frozen, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"RECONCILE {lib} frozen cells={len(cells)} seconds={monotonic()-started:.1f}", flush=True)
+    return lib, component_counts, line_counts
 
-    for lib, cells in frozen_by_lib.items():
-        nlib = len(cells); by_component = defaultdict(list); source_counts = defaultdict(Counter)
-        background_depth = [c["nuclear_depth"] for c in cells]
-        for c in cells:
-            replacement = c["replacement_component"] or (next((d for d in donor_components(c["best_alt"] or "") if d not in donor_components(c["current_donor"])), ""))
-            robust = (
-                math.isfinite(c["nuclear_delta"]) and c["nuclear_delta"] >= float(policy.get("nuclear_strong_delta_ll", 100.0))
-                and math.isfinite(c["nuclear_norm_delta"]) and c["nuclear_norm_delta"] >= float(policy.get("nuclear_strong_depth_normalized_delta", 0.01))
-                and c["nuclear_depth"] >= float(policy.get("nuclear_min_informative_depth", 5000))
-                and math.isfinite(c["fold_fraction"]) and c["fold_fraction"] >= float(policy.get("site_fold_support_fraction", 0.80))
-                and c["folds_evaluable"] >= int(policy.get("site_fold_min_evaluable", 4))
-            )
-            if not replacement or not c["best_alt"] or not robust:
-                continue
-            if c.get("singlet_library_relationship") == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
-                continue
-            by_component[replacement].append(c); source_counts[replacement][c["source_identity"] or c["current_donor"]] += 1
-        for component, implicated in by_component.items():
-            scount = source_counts[component]; primary, pn = scount.most_common(1)[0]; source_frac = pn / len(implicated)
-            source_total = sum(1 for c in cells if c["current_donor"] == primary)
-            source_implicated = sum(1 for c in implicated if (c["source_identity"] or c["current_donor"]) == primary)
-            displaced = source_implicated / source_total if source_total else 0.0
-            preserved = frac(implicated, lambda c: bool(c["preserved_partner"]))
-            recurrence = len(component_libraries[component]) > 1
-            event_class, conf, reason = classify_event(len(implicated), nlib, source_frac, displaced, preserved, recurrence, policy)
-            eid = f"{lib}:{component}"
-            event_context[(lib, component)] = {
-                "event_id": eid, "event_scope": "COMPONENT", "event_class": event_class, "event_confidence": conf, "event_reason": reason,
-                "unexpected_component": component, "n_implicated": len(implicated), "nlib": nlib,
-                "primary_source": primary, "source_frac": source_frac, "source_entropy": entropy(scount),
-                "source_total": source_total, "source_implicated": source_implicated, "displaced": displaced,
-                "preserved": preserved, "recurrence": recurrence, "implicated": implicated, "background_depth": background_depth,
-            }
 
-    # Exact-identity events take precedence over component-level interpretations.
-    # This prevents a coherent real line such as A+B from being reported merely
-    # as an A component replacement when the same intact A+B identity dominates.
-    for lib, cells in frozen_by_lib.items():
-        nlib = len(cells)
-        background_depth = [c["nuclear_depth"] for c in cells]
-        by_line = defaultdict(list)
-        for c in cells:
-            g = canonical_genotype(c.get("best_alt") or "")
-            if not g or clean(c.get("candidate", {}).get("expected_genotype_status")) == "EXPECTED":
-                continue
-            if clean(c.get("candidate", {}).get("biological_admissibility")) not in {"SINGLET_IDENTITY_CANDIDATE", "BIOLOGICAL_SINGLE_CELL_ALLOWED"}:
-                continue
-            if robust_nuclear_support(
-                c["nuclear_delta"], c["nuclear_norm_delta"], c["nuclear_depth"],
-                c["fold_fraction"], c["folds_evaluable"], policy
-            ):
-                by_line[g].append(c)
-        for genotype, implicated in by_line.items():
-            n = len(implicated)
-            comps = donor_components(genotype)
-            singlet_relationship, singlet_composite_context = classify_singlet_library_relationship(
-                genotype,
-                explicit_expected_singlets.get(lib, set()),
-                expected_donor_components.get(lib, set()),
-                expected_composites_by_component.get(lib, {}),
-                globally_valid=(len(comps) != 1 or comps[0] in global_donors),
-            )
-            scount = Counter(c["source_identity"] or c["current_donor"] for c in implicated)
-            primary, pn = scount.most_common(1)[0]
-            source_frac = pn / n if n else 0.0
-            source_total = sum(1 for c in cells if c["current_donor"] == primary)
-            source_implicated = sum(1 for c in implicated if (c["source_identity"] or c["current_donor"]) == primary)
-            displaced = source_implicated / source_total if source_total else 0.0
-            preserved = frac(implicated, lambda c: bool(c["preserved_partner"]))
-            recurrence = len(line_libraries[genotype]) > 1
-            mt_line_support = sum(
-                c.get("mt_verification_mode") == "DISJOINT_REAL_LINE_COMPONENT" and c.get("mt_alt") == "SUPPORTS_ALTERNATIVE"
-                for c in implicated
-            )
-            mt_line_current = sum(
-                c.get("mt_verification_mode") == "DISJOINT_REAL_LINE_COMPONENT" and c.get("mt_alt") == "SUPPORTS_CURRENT"
-                for c in implicated
-            )
-            if n < min_event_cells:
-                event_class = "BELOW_EVENT_MASS_THRESHOLD"
-                conf = "INSUFFICIENT"
-                if singlet_relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
-                    reason = (
-                        f"{n} robust cells support residual component singlet {genotype}, explained by "
-                        f"library-expected composite genotype(s) {singlet_composite_context}; below event_min_cells={min_event_cells}"
-                    )
-                else:
-                    reason = f"{n} robust cells support exact unexpected identity {genotype}; below event_min_cells={min_event_cells}"
-            elif len(comps) == 2:
-                occupancy_unresolved = any(
-                    c.get("occupancy_resolution_status") == "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED"
-                    for c in implicated
-                )
-                if occupancy_unresolved:
-                    event_class = "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED"
-                    conf = "STRONG" if recurrence else "SUGGESTIVE"
-                    reason = (
-                        f"{n} robust cells support donor composition {genotype}, but both donor singlets "
-                        "are independently present in this library; intact T[A+B] and technical "
-                        "M{D[A]|D[B]} occupancy are not distinguished by the available evidence"
-                    )
-                else:
-                    event_class = "LIKELY_UNEXPECTED_INTACT_BIOLOGICAL_LINE"
-                    conf = "DECISIVE" if recurrence else "STRONG"
-                    reason = f"{n} robust cells converge on the same globally real, library-unexpected biological line without a local two-singlet occupancy confound"
-                if mt_line_support or mt_line_current:
-                    reason += f"; donor-level MT supports a proposed-unique component in {mt_line_support}/{n} cells and a current-unique component in {mt_line_current}/{n} cells"
-            elif singlet_relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
-                event_class = "EXPECTED_COMPOSITE_COMPONENT_SINGLET_POPULATION"
-                conf = "STRONG"
-                reason = (
-                    f"{n} robust cells converge on donor {genotype}, which is not explicitly expected as a singlet "
-                    f"but is a component of library-expected composite genotype(s): {singlet_composite_context}"
-                )
-            else:
-                event_class = "LIKELY_UNEXPECTED_SINGLET_POPULATION"
-                conf = "DECISIVE" if recurrence else "STRONG"
-                reason = f"{n} robust cells converge on the same globally real donor identity absent from the library expected donor-component universe"
-            line_event_context[(lib, genotype)] = {
-                "event_id": f"{lib}:identity:{genotype}", "event_scope": "EXACT_IDENTITY",
-                "event_class": event_class, "event_confidence": conf, "event_reason": reason,
-                "unexpected_component": genotype, "n_implicated": n, "nlib": nlib,
-                "primary_source": primary, "source_frac": source_frac, "source_entropy": entropy(scount),
-                "source_total": source_total, "source_implicated": source_implicated, "displaced": displaced,
-                "preserved": preserved, "recurrence": recurrence, "implicated": implicated, "background_depth": background_depth,
-                "singlet_library_relationship": singlet_relationship,
-                "expected_composite_context": singlet_composite_context,
-                "contributes_to_library_exchange_evidence": (
-                    singlet_relationship == "UNEXPECTED_SINGLET" and n >= min_event_cells
-                ),
-            }
+def _decide_capture(task, *, args, policy, expected, global_donors, meta,
+                    global_meta, capture_cultures, out_root, rep_root, auto_apply,
+                    component_libraries, line_libraries):
+    """Apply cohort recurrence and capture-level evidence, then release the capture memory."""
+    n, fd, line_counts = task
+    lib = f"lib{n}"
+    started = monotonic()
+    print(f"RECONCILE {lib} decisions started", flush=True)
+    with os.fdopen(fd, "rb", closefd=False) as frozen:
+        frozen.seek(0)
+        cells = pickle.load(frozen)
+    # After the only reader has loaded this capture, release its scratch space.
+    os.ftruncate(fd, 0)
+    explicit_expected_singlets, expected_donor_components, expected_composites_by_component = expected
+    min_event_cells = int(policy.get("event_min_cells", 10))
+    origin_confidence = float(policy["nn_homotypic_prob_tet"])
+    current_donor_counts = Counter(c["current_donor"] for c in cells)
+    event_context, line_event_context = {}, {}
+    amendments, event_rows = [], []
+    nlib = len(cells); by_component = defaultdict(list); source_counts = defaultdict(Counter)
+    background_depth = [c["nuclear_depth"] for c in cells]
+    for c in cells:
+        replacement = c["replacement_component"] or (next((d for d in donor_components(c["best_alt"] or "") if d not in donor_components(c["current_donor"])), ""))
+        robust = c["supports_line_event"]
+        if not replacement or not c["best_alt"] or not robust:
+            continue
+        if c.get("singlet_library_relationship") == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
+            continue
+        by_component[replacement].append(c); source_counts[replacement][c["source_identity"] or c["current_donor"]] += 1
+    for component, implicated in by_component.items():
+        scount = source_counts[component]; primary, pn = scount.most_common(1)[0]; source_frac = pn / len(implicated)
+        source_total = current_donor_counts[primary]
+        source_implicated = pn
+        displaced = source_implicated / source_total if source_total else 0.0
+        preserved = frac(implicated, lambda c: bool(c["preserved_partner"]))
+        recurrence = len(component_libraries[component]) > 1
+        event_class, conf, reason = classify_event(len(implicated), nlib, source_frac, displaced, preserved, recurrence, policy)
+        eid = f"{lib}:{component}"
+        event_context[(lib, component)] = {
+            "event_id": eid, "event_scope": "COMPONENT", "event_class": event_class, "event_confidence": conf, "event_reason": reason,
+            "unexpected_component": component, "n_implicated": len(implicated), "nlib": nlib,
+            "primary_source": primary, "source_frac": source_frac, "source_entropy": entropy(scount),
+            "source_total": source_total, "source_implicated": source_implicated, "displaced": displaced,
+            "preserved": preserved, "recurrence": recurrence, "implicated": implicated, "background_depth": background_depth,
+        }
 
-    all_rows = []; event_rows = []; amendments = []
-    for lib, cells in frozen_by_lib.items():
-        lib_rows = []
-        for c in cells:
-            replacement = c["replacement_component"] or (next((d for d in donor_components(c["best_alt"] or "") if d not in donor_components(c["current_donor"])), ""))
-            exact_g = canonical_genotype(c.get("best_alt") or "")
-            ev = line_event_context.get((lib, exact_g))
-            if ev is None:
-                ev = event_context.get((lib, replacement), {"event_id": "", "event_scope": "NONE", "event_class": "NO_METADATA_PROBLEM", "event_confidence": "INSUFFICIENT"})
-            c["event_class"] = ev.get("event_class", "NO_METADATA_PROBLEM"); c["event_confidence"] = ev.get("event_confidence", "INSUFFICIENT")
-            c["alternative_line_event_mass"] = robust_line_counts[lib].get(exact_g, 0)
-            action, confidence, applied, reasons = decision_for_cell(c, policy, auto_apply)
-            proposed_g = c["best_alt"] or c["current_donor"]
-            cand_ploidy = clean(c["candidate"].get("biological_ploidy"))
-            cand_state = clean(c["candidate"].get("state_notation"))
-            cand_droplet = clean(c["candidate"].get("droplet_state"))
-            current_ploidy = clean(c["ref"].get("ploidy"))
-            current_identified_multiplet = bool(c.get("current_identified_technical_multiplet"))
-            if current_identified_multiplet:
-                comps_now = donor_components(c["current_donor"])
-                current_ploidy = "UNRESOLVED_MULTIPLET"
-                current_state = "M{" + "|".join(f"D[{x}]" for x in comps_now) + "}"
-            else:
-                if not current_ploidy:
-                    current_ploidy = "TETRAPLOID" if len(donor_components(c["current_donor"])) == 2 else "DIPLOID"
-                current_state = biological_state(c["current_donor"], current_ploidy)
-            reconciled_g = proposed_g if applied and action in {"REASSIGN_GENOTYPE", "RECLASSIFY_PLOIDY"} else c["current_donor"]
-            if applied and action == "REASSIGN_GENOTYPE":
-                reconciled_ploidy = cand_ploidy if cand_ploidy in {"DIPLOID", "TETRAPLOID"} else current_ploidy
-                reconciled_state = cand_state or biological_state(reconciled_g, reconciled_ploidy)
-            elif action == "RECLASSIFY_PLOIDY" and applied:
-                reconciled_state = biological_state(reconciled_g, "TETRAPLOID")
-                reconciled_ploidy = "TETRAPLOID"
-            else:
-                reconciled_state = current_state
-                reconciled_ploidy = current_ploidy
-            droplet_state = "TECHNICAL_MULTIPLET" if current_identified_multiplet and not applied else "SINGLE_CELL"
-            proposed_uid_meta = proposed_uid_metadata(lib, proposed_g, meta, global_meta)
-            reconciled_uid_meta = proposed_uid_metadata(lib, reconciled_g, meta, global_meta)
-            uid_status = clean(reconciled_uid_meta.get("uid_resolution_status")) or "NO_LIBRARY_METADATA_MATCH"
-            uid = clean(reconciled_uid_meta.get("uid"))
-            proposed_uid_status = clean(proposed_uid_meta.get("uid_resolution_status"))
-            if proposed_uid_status == "EXACT_LIBRARY_METADATA_MATCH": reasons.append("UID_EXACT_LIBRARY_METADATA_MATCH")
-            elif proposed_uid_status == "MULTIPLE_EXPECTED_UIDS_SAME_GENOTYPE": reasons.append("UID_SET_FROM_COLOADED_EQUIVALENT_LINES")
-            elif proposed_uid_status == "EXACT_GLOBAL_METADATA_MATCH": reasons.append("UID_EXACT_GLOBAL_METADATA_MATCH")
-            elif proposed_uid_status == "MULTIPLE_GLOBAL_UIDS_SAME_GENOTYPE": reasons.append("UID_GLOBAL_SET_FOR_UNEXPECTED_LINE")
-            else: reasons.append("UID_NOT_FOUND_FOR_PROPOSED_IDENTITY")
-            singlet_relationship, singlet_composite_context = classify_singlet_library_relationship(
-                proposed_g,
-                explicit_expected_singlets.get(lib, set()),
-                expected_donor_components.get(lib, set()),
-                expected_composites_by_component.get(lib, {}),
-                globally_valid=(len(donor_components(proposed_g)) != 1 or donor_components(proposed_g)[0] in global_donors),
-            )
-            if singlet_relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
-                reasons.append("SINGLET_IS_COMPONENT_OF_LIBRARY_EXPECTED_COMPOSITE")
-            exchange_eligible = bool(
-                ev.get("contributes_to_library_exchange_evidence")
-                and exact_g == proposed_g
-                and robust_nuclear_support(
-                    c["nuclear_delta"], c["nuclear_norm_delta"], c["nuclear_depth"],
-                    c["fold_fraction"], c["folds_evaluable"], policy,
-                )
-            )
-            meta_row = meta.get(lib, {}).get(reconciled_g, {})
-            global_row = global_meta.get(reconciled_g, {})
-            score = c["score"]; current_score = c["current_score"]; q = c["qc"]; mtrow = c["mtrow"]; atacrow = c["atacrow"]
-            row = {
-                "library": lib, "barcode": c["barcode"], "original_demux_assignment": c["original_demux"],
-                "original_demux_type": c["orig"].get("type", ""), "current_refined_assignment": canonical_genotype(c["ref"].get("refined_assignment", "")),
-                "current_ploidy": clean(c["ref"].get("ploidy")), "current_droplet_flag": clean(c["ref"].get("droplet_flag")),
-                "current_quad_pattern_score": clean(c["ref"].get("quad_pattern_score")),
-                "explicit_multiplet_evidence": bool(c.get("explicit_multiplet_evidence")),
-                "proposed_state": cand_state or biological_state(proposed_g, cand_ploidy),
-                "proposed_donor_genotype": proposed_g, "proposed_biological_ploidy": cand_ploidy or "UNRESOLVED",
-                "proposed_droplet_state": "TECHNICAL_MULTIPLET_CANDIDATE" if cand_droplet == "TECHNICAL_MULTIPLET_CANDIDATE" else "SINGLE_CELL",
-                "proposed_droplet_constituents": clean(c["candidate"].get("droplet_constituents")),
-                "proposed_global_biological_status": clean(c["candidate"].get("project_genotype_status")) or "CURRENT_STATE",
-                "proposed_library_expected_status": clean(c["candidate"].get("expected_genotype_status")) or "CURRENT_STATE",
-                "proposed_biological_admissibility": clean(c["candidate"].get("biological_admissibility")) or "CURRENT_STATE",
-                "singlet_library_relationship": singlet_relationship,
-                "expected_composite_context": singlet_composite_context,
-                "library_exchange_evidence_eligible": exchange_eligible,
-                "occupancy_resolution_status": c.get("occupancy_resolution_status", "NOT_APPLICABLE"),
-                "competing_technical_state": c.get("competing_technical_state", ""),
-                "proposed_uid": proposed_uid_meta.get("uid", ""),
-                "proposed_uid_candidate_count": proposed_uid_meta.get("uid_candidate_count", 0),
-                "proposed_uid_candidates": proposed_uid_meta.get("uid_candidates", ""),
-                "proposed_uid_resolution_status": proposed_uid_meta.get("uid_resolution_status", ""),
-                "proposed_uid_resolution_basis": proposed_uid_meta.get("uid_resolution_basis", ""),
-                "proposed_uid_resolution_scope": proposed_uid_meta.get("uid_resolution_scope", ""),
-                "reconciled_state": reconciled_state, "reconciled_donor_genotype": reconciled_g,
-                "reconciled_biological_ploidy": reconciled_ploidy, "reconciled_droplet_state": droplet_state,
-                "original_uid": "", "reconciled_uid": uid, "uid_candidate_count": reconciled_uid_meta.get("uid_candidate_count", 0),
-                "uid_candidates": reconciled_uid_meta.get("uid_candidates", ""), "uid_resolution_status": uid_status,
-                "uid_resolution_basis": reconciled_uid_meta.get("uid_resolution_basis", ""), "uid_resolution_scope": reconciled_uid_meta.get("uid_resolution_scope", ""),
-                "uid_member_details": meta_row.get("uid_member_details", ""),
-                "fz_batch_candidates": meta_row.get("fz_batches", global_row.get("fz_batches", "")),
-                "corrected_fzgrp_candidates": meta_row.get("corrected_fzgrps", global_row.get("corrected_fzgrps", "")),
-                "nuclear_current_ll": c["nuclear_current_ll"], "nuclear_alternative_ll": c["nuclear_alt_ll"], "nuclear_delta_ll": c["nuclear_delta"],
-                "nuclear_rank": score.get("rank_within_candidates", ""), "nuclear_informative_depth": c["nuclear_depth"],
-                "nuclear_dosage_concordance_current": current_score.get("dosage_concordance", ""), "nuclear_dosage_concordance_alternative": score.get("dosage_concordance", ""),
-                "nuclear_residual_current": current_score.get("residual_mismatch", ""), "nuclear_residual_alternative": score.get("residual_mismatch", ""),
-                "nuclear_fold_support_fraction": c["fold_fraction"], "nuclear_status": score.get("score_status", "MISSING") if score else "MISSING",
-                "nn_prob_tetraploid": c["nn_prob"], "nn_ploidy_call": c["nnrow"].get("ploidy_call", c["nnrow"].get("predicted_ploidy", "")), "nn_qc_pass": c["nn_qc"],
-                "species_current_status": c["species_cur"], "species_alternative_status": c["species_alt"], "species_relation": q.get("species_relation", ""),
-                "mt_current_status": "SUPPORTS_CURRENT" if c["mt_alt"] == "SUPPORTS_CURRENT" else "", "mt_alternative_status": c["mt_alt"],
-                "mt_verification_mode": c.get("mt_verification_mode", "NOT_APPLICABLE"),
-                "mt_proposed_component": c.get("mt_proposed_component", ""), "mt_current_component": c.get("mt_current_component", ""),
-                "mt_best_identity": mtrow.get("mt_best_identity", ""), "mt_second_identity": mtrow.get("mt_second_identity", ""), "mt_delta_ll": c["mt_delta"],
-                "mt_sites_used": mtrow.get("mt_sites_used", ""), "mt_molecules_used": mtrow.get("mt_molecules_used", ""),
-                "mt_haplotype_resolution": mtrow.get("mt_haplotype_resolution", ""), "mt_fit_status": mtrow.get("mt_fit_status", ""),
-                "mt_score_schema_version": mtrow.get("schema_version", ""),
-                "mt_evidence_tier": mtrow.get("mt_evidence_tier", ""),
-                "mt_comparison_scope": mtrow.get("mt_comparison_scope", ""),
-                "mt_pairwise_evidence": mtrow.get("mt_pairwise_evidence", ""),
-                "mt_unresolved_competitors": mtrow.get("mt_unresolved_competitors", ""),
-                "mt_uncertainty_policy": mtrow.get("mt_uncertainty_policy", ""),
-                "mt_consumer_reason": mtrow.get("mt_consumer_reason", ""),
-                "atac_current_status": "ATAC_SUPPORTS_CURRENT" if c["atac_status"] == "ATAC_SUPPORTS_CURRENT" else "",
-                "atac_alternative_status": c["atac_status"], "atac_delta_ll": c["atac_delta"],
-                "atac_informative_depth": atacrow.get("atac_informative_depth", atacrow.get("informative_depth", "")), "atac_status": c["atac_status"],
-                "source_identity": c["source_identity"], "replaced_component": c["replaced_component"], "replacement_component": replacement,
-                "preserved_partner": c["preserved_partner"], "event_id": ev.get("event_id", ""), "event_class": ev.get("event_class", "NO_METADATA_PROBLEM"),
-                "event_confidence": ev.get("event_confidence", "INSUFFICIENT"), "alternative_line_event_mass": c.get("alternative_line_event_mass", 0), "final_action": action, "decision_confidence": confidence,
-                "reassignment_applied": applied, "decision_reason_codes": ",".join(sorted(set(reasons))),
-                "decision_reason": "; ".join(r.replace("_", " ").lower() for r in reasons), "policy_version": clean(policy.get("policy_version")) or POLICY_VERSION,
-                "schema_version": SCHEMA_VERSION,
-            }
-            lib_rows.append(row); all_rows.append(row)
-            if (
-                applied
-                and reconciled_g != c["current_donor"]
-                and singlet_relationship != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
-                and uid_status in {"NO_LIBRARY_METADATA_MATCH", "METADATA_CONFLICT", "MISSING_UID_MAPPING"}
-            ):
-                amendments.append({
-                    "library": lib, "proposed_donor_genotype": reconciled_g, "uid_resolution_scope": row["uid_resolution_scope"],
-                    "reconciled_uid": uid, "uid_candidate_count": row["uid_candidate_count"], "uid_candidates": row["uid_candidates"],
-                    "uid_resolution_status": uid_status, "proposed_metadata_event": row["event_class"],
-                    "supporting_libraries": lib, "confidence": confidence, "reason": row["decision_reason"],
-                })
 
-        lib_dir = out_root
-        write_tsv(str(lib_dir / f"{lib}.reconciled_cells.tsv.gz"), lib_rows, CELL_FIELDS)
-        write_tsv(str(lib_dir / f"{lib}.changed_cells.tsv.gz"), [r for r in lib_rows if r["reassignment_applied"]], CELL_FIELDS)
-        write_tsv(str(lib_dir / f"{lib}.technical_multiplets.tsv.gz"), [r for r in lib_rows if r["reconciled_droplet_state"] == "TECHNICAL_MULTIPLET"], CELL_FIELDS)
-        write_tsv(str(lib_dir / f"{lib}.review_queue.tsv.gz"), [r for r in lib_rows if (not r["reassignment_applied"]) and r["final_action"] != "KEEP"], CELL_FIELDS)
-        if args.write_reconciled_assignments:
-            simple = []
-            for r in lib_rows:
-                if r["reconciled_droplet_state"] != "SINGLE_CELL" or not clean(r["reconciled_donor_genotype"]): continue
-                comps = donor_components(r["reconciled_donor_genotype"])
-                typ = "D" if clean(r["reconciled_biological_ploidy"]).upper() == "TETRAPLOID" else "S"
-                score = r["nuclear_delta_ll"] if r["reassignment_applied"] else "NA"
-                simple.append((r["barcode"], r["reconciled_donor_genotype"], typ, score))
-            write_headerless_tsv(str(lib_dir / f"{lib}.reconciled_single_cell.assignments"), simple)
-        # concise per-library report
-        changed = sum(bool(r["reassignment_applied"]) for r in lib_rows)
-        decisive_proposed = sum(r["decision_confidence"] == "DECISIVE" and not r["reassignment_applied"] and r["final_action"] != "KEEP" for r in lib_rows)
-        below_event_mass_review = sum(
-            r["final_action"] == "REVIEW_UNEXPECTED_IDENTITY"
-            and r.get("singlet_library_relationship") != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
-            and "ALTERNATIVE_LINE_BELOW_EVENT_MASS_THRESHOLD" in r["decision_reason_codes"]
-            for r in lib_rows
+    # Exact-identity events take precedence over component events.
+    nlib = len(cells)
+    background_depth = [c["nuclear_depth"] for c in cells]
+    by_line = defaultdict(list)
+    for c in cells:
+        g = canonical_genotype(c.get("best_alt") or "")
+        if not g or clean(c.get("candidate", {}).get("expected_genotype_status")) == "EXPECTED":
+            continue
+        if clean(c.get("candidate", {}).get("biological_admissibility")) not in {"SINGLET_IDENTITY_CANDIDATE", "BIOLOGICAL_SINGLE_CELL_ALLOWED"}:
+            continue
+        if c["supports_line_event"]:
+            by_line[g].append(c)
+    for genotype, implicated in by_line.items():
+        n = len(implicated)
+        comps = donor_components(genotype)
+        singlet_relationship, singlet_composite_context = classify_singlet_library_relationship(
+            genotype,
+            explicit_expected_singlets.get(lib, set()),
+            expected_donor_components.get(lib, set()),
+            expected_composites_by_component.get(lib, {}),
+            globally_valid=(len(comps) != 1 or comps[0] in global_donors),
         )
-        below_autoapply_mass_review = sum(
-            r["final_action"] == "REVIEW_UNEXPECTED_IDENTITY"
-            and r.get("singlet_library_relationship") != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
-            and "ALTERNATIVE_LINE_BELOW_AUTOAPPLY_MASS_THRESHOLD" in r["decision_reason_codes"]
-            for r in lib_rows
-        )
-        exact_events_clearing_mass = sum(
-            1 for (elib, _), e in line_event_context.items()
-            if elib == lib and e.get("event_confidence") in {"STRONG", "DECISIVE"}
-        )
-        residual_component_singlet_events = sum(
-            1 for (elib, _), e in line_event_context.items()
-            if elib == lib and e.get("event_class") == "EXPECTED_COMPOSITE_COMPONENT_SINGLET_POPULATION"
-        )
-        unexpected_singlet_events = sum(
-            1 for (elib, _), e in line_event_context.items()
-            if elib == lib and e.get("event_class") == "LIKELY_UNEXPECTED_SINGLET_POPULATION"
-        )
-        multip = sum(r["reconciled_droplet_state"] == "TECHNICAL_MULTIPLET" for r in lib_rows)
-        pair_origin_reviews = sum(r["final_action"] == "REVIEW_CELLULAR_ORIGIN" for r in lib_rows)
-        homotet_origin_reviews = sum(r["final_action"] == "REVIEW_HOMOTET_OCCUPANCY" for r in lib_rows)
-        tech_candidates_path = os.path.join(args.candidate_root, f"{lib}.technical_multiplet_candidates.tsv.gz")
-        tech_candidates_n = len(read_optional_tsv(tech_candidates_path))
-        dd = cells[0].get("dd_summary", {}) if cells else {}
-        dd_status = clean(dd.get("status")) or "NOT_RUN"
-        dd_rate = clean(dd.get("doublet_rate")) or "NA"
-        mt_disjoint_support = sum(
+        scount = Counter(c["source_identity"] or c["current_donor"] for c in implicated)
+        primary, pn = scount.most_common(1)[0]
+        source_frac = pn / n if n else 0.0
+        source_total = current_donor_counts[primary]
+        source_implicated = pn
+        displaced = source_implicated / source_total if source_total else 0.0
+        preserved = frac(implicated, lambda c: bool(c["preserved_partner"]))
+        recurrence = len(line_libraries[genotype]) > 1
+        mt_line_support = sum(
             c.get("mt_verification_mode") == "DISJOINT_REAL_LINE_COMPONENT" and c.get("mt_alt") == "SUPPORTS_ALTERNATIVE"
-            for c in cells
+            for c in implicated
         )
-        (rep_root / f"{lib}.md").write_text(
-            f"# {lib} identity reconciliation\n\nCells: {len(lib_rows)}  \nApplied changes: {changed}  \nDecisive proposals held for review: {decisive_proposed}  \nExpected singlets in library metadata: {len(explicit_expected_singlets.get(lib, set()))}  \nResidual expected-composite component singlet populations: {residual_component_singlet_events}  \nGenuinely unexpected singlet populations: {unexpected_singlet_events}  \nDonor-pair cellular-origin ambiguities held: {pair_origin_reviews}  \nHomotet/same-donor-doublet ambiguities held: {homotet_origin_reviews}  \nUnexpected-identity observations below event mass (<{int(policy.get('event_min_cells', 10))}): {below_event_mass_review}  \nCoherent unexpected identities held below auto-apply mass (<{int(policy.get('unexpected_line_autoapply_min_cells', 100))}): {below_autoapply_mass_review}  \nExact identity events clearing event mass: {exact_events_clearing_mass}  \nDisjoint-line MT corroborations: {mt_disjoint_support}  \nGenotype-identifiable current technical multiplets: {multip}  \nAdditional technical-multiplet candidates: {tech_candidates_n}  \nDoublet Dragon context: {dd_status} (diploid-resolvable rate={dd_rate})  \nEvidence mode: {args.evidence_mode}  \nAuto-apply enabled: {'yes' if auto_apply else 'no'}  \nAmbient RNA evaluated: no\n\nResidual parental/component singlets are donors not explicitly expected as singlets but represented in an expected composite genotype in this library.  \nUnexpected singlets are globally real donors absent from the library expected donor-component universe.\n"
+        mt_line_current = sum(
+            c.get("mt_verification_mode") == "DISJOINT_REAL_LINE_COMPONENT" and c.get("mt_alt") == "SUPPORTS_CURRENT"
+            for c in implicated
         )
+        if n < min_event_cells:
+            event_class = "BELOW_EVENT_MASS_THRESHOLD"
+            conf = "INSUFFICIENT"
+            if singlet_relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
+                reason = (
+                    f"{n} robust cells support residual component singlet {genotype}, explained by "
+                    f"library-expected composite genotype(s) {singlet_composite_context}; below event_min_cells={min_event_cells}"
+                )
+            else:
+                reason = f"{n} robust cells support exact unexpected identity {genotype}; below event_min_cells={min_event_cells}"
+        elif len(comps) == 2:
+            occupancy_unresolved = any(
+                c.get("occupancy_resolution_status") == "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED"
+                for c in implicated
+            )
+            same_donor_unresolved = any(
+                c.get("occupancy_resolution_status") == HOMOTET_CONFOUND for c in implicated)
+            population_unmeasured = any(
+                c.get("occupancy_resolution_status") == UNMEASURED for c in implicated)
+            if population_unmeasured:
+                event_class = UNMEASURED
+                conf = "INSUFFICIENT"
+                reason = (f"{n} cells support donor composition {genotype}; independent "
+                          "barcode-level nuclear and ploidy observations are insufficient "
+                          "to evaluate local diploid populations")
+            elif same_donor_unresolved:
+                event_class = HOMOTET_CONFOUND
+                conf = "SUGGESTIVE"
+                reason = (f"{n} cells support the donor in {genotype}; a same-donor diploid "
+                          "population was independently observed in this capture")
+            elif occupancy_unresolved:
+                event_class = "DONOR_PAIR_CELLULAR_ORIGIN_UNRESOLVED"
+                conf = "STRONG" if recurrence else "SUGGESTIVE"
+                reason = (
+                    f"{n} robust cells support donor composition {genotype}, but both donor singlets "
+                    "are independently present in this library; intact T[A+B] and technical "
+                    "M{D[A]|D[B]} occupancy are not distinguished by the available evidence"
+                )
+            else:
+                event_class = "LIKELY_UNEXPECTED_INTACT_BIOLOGICAL_LINE"
+                conf = "DECISIVE" if recurrence else "STRONG"
+                reason = f"{n} robust cells converge on the same globally real, library-unexpected biological line without a local two-singlet occupancy confound"
+            if mt_line_support or mt_line_current:
+                reason += f"; donor-level MT supports a proposed-unique component in {mt_line_support}/{n} cells and a current-unique component in {mt_line_current}/{n} cells"
+        elif singlet_relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
+            event_class = "EXPECTED_COMPOSITE_COMPONENT_SINGLET_POPULATION"
+            conf = "STRONG"
+            reason = (
+                f"{n} robust cells converge on donor {genotype}, which is not explicitly expected as a singlet "
+                f"but is a component of library-expected composite genotype(s): {singlet_composite_context}"
+            )
+        else:
+            event_class = "LIKELY_UNEXPECTED_SINGLET_POPULATION"
+            conf = "DECISIVE" if recurrence else "STRONG"
+            reason = f"{n} robust cells converge on the same globally real donor identity absent from the library expected donor-component universe"
+        line_event_context[(lib, genotype)] = {
+            "event_id": f"{lib}:identity:{genotype}", "event_scope": "EXACT_IDENTITY",
+            "event_class": event_class, "event_confidence": conf, "event_reason": reason,
+            "unexpected_component": genotype, "n_implicated": n, "nlib": nlib,
+            "primary_source": primary, "source_frac": source_frac, "source_entropy": entropy(scount),
+            "source_total": source_total, "source_implicated": source_implicated, "displaced": displaced,
+            "preserved": preserved, "recurrence": recurrence, "implicated": implicated, "background_depth": background_depth,
+            "singlet_library_relationship": singlet_relationship,
+            "expected_composite_context": singlet_composite_context,
+            "contributes_to_library_exchange_evidence": (
+                singlet_relationship == "UNEXPECTED_SINGLET" and n >= min_event_cells
+            ),
+        }
+
+    lib_rows = []
+    for c in cells:
+        replacement = c["replacement_component"] or (next((d for d in donor_components(c["best_alt"] or "") if d not in donor_components(c["current_donor"])), ""))
+        exact_g = canonical_genotype(c.get("best_alt") or "")
+        ev = line_event_context.get((lib, exact_g))
+        if ev is None:
+            ev = event_context.get((lib, replacement), {"event_id": "", "event_scope": "NONE", "event_class": "NO_METADATA_PROBLEM", "event_confidence": "INSUFFICIENT"})
+        if c["measured_technical_proposal"]:
+            ev = {}
+        c["event_class"] = ev.get("event_class", "NO_METADATA_PROBLEM"); c["event_confidence"] = ev.get("event_confidence", "INSUFFICIENT")
+        c["alternative_line_event_mass"] = line_counts.get(exact_g, 0)
+        action, confidence, applied, reasons = decision_for_cell(c, policy, auto_apply)
+        if c["nnrow"].get("nn_capture_limitation"):
+            reasons.append(c["nnrow"]["nn_capture_limitation"])
+        proposed_g = c["best_alt"] or c["current_donor"]
+        cand_ploidy = clean(c["candidate"].get("biological_ploidy"))
+        cand_state = clean(c["candidate"].get("state_notation"))
+        cand_droplet = clean(c["candidate"].get("droplet_state"))
+        current_ploidy = clean(c["ref"].get("ploidy"))
+        current_identified_multiplet = bool(c.get("current_identified_technical_multiplet"))
+        if current_identified_multiplet:
+            comps_now = donor_components(c["current_donor"])
+            current_ploidy = "UNRESOLVED_MULTIPLET"
+            current_state = "M{" + "|".join(f"D[{x}]" for x in comps_now) + "}"
+        else:
+            if not current_ploidy:
+                current_ploidy = "TETRAPLOID" if len(donor_components(c["current_donor"])) == 2 else "DIPLOID"
+            current_state = biological_state(c["current_donor"], current_ploidy)
+        reconciled_g = proposed_g if applied and action in {"REASSIGN_GENOTYPE", "RECLASSIFY_PLOIDY"} else c["current_donor"]
+        if applied and action == "REASSIGN_GENOTYPE":
+            reconciled_ploidy = cand_ploidy if cand_ploidy in {"DIPLOID", "TETRAPLOID"} else current_ploidy
+            reconciled_state = cand_state or biological_state(reconciled_g, reconciled_ploidy)
+        elif action == "RECLASSIFY_PLOIDY" and applied:
+            reconciled_ploidy = "TETRAPLOID" if len(donor_components(reconciled_g)) == 2 else "DIPLOID"
+            reconciled_state = biological_state(reconciled_g, reconciled_ploidy)
+        else:
+            reconciled_state = current_state
+            reconciled_ploidy = current_ploidy
+        # An applied biological-identity correction must not inherit the
+        # old unmade-pair label. Held proposals still use the retained
+        # current genotype; independent occupancy evidence is preserved.
+        from identity_reconciliation_common import released_physical_state
+        endpoint_row = dict(c, comparison_current_assignment=c["current_donor"], nominated_proposal=proposed_g,
+            final_action=action, nn_supported_ploidy=nn_supported_ploidy({
+                "nn_qc_pass": c["nn_qc"], "nn_prob_tetraploid": c["nn_prob"],
+                "nn_ploidy_call": c["nnrow"].get("ploidy_call") or c["nnrow"].get("predicted_ploidy"),
+            }, origin_confidence))
+        measured_pair = confirmed_doublet_proposal(endpoint_row, args.evidence_mode)
+        droplet_state = released_physical_state(endpoint_row, measured_pair or reconciled_g, args.evidence_mode)
+        if droplet_state == "TECHNICAL_MULTIPLET":
+            reconciled_ploidy = "UNRESOLVED_MULTIPLET"
+            reconciled_state = "M{" + "|".join(f"D[{d}]" for d in donor_components(measured_pair)) + "}"
+        elif droplet_state != "SINGLE_CELL":
+            from identity_reconciliation_common import released_biological_ploidy
+            support = derive_assay_adjudication(endpoint_row, args.evidence_mode)["supported_assignment"]
+            supported = ((support == "CURRENT" and reconciled_g == c["current_donor"]) or
+                         (support == "PROPOSAL" and reconciled_g == proposed_g) or
+                         (action == "RECLASSIFY_PLOIDY" and applied))
+            endpoint_row["donor_release_basis"] = "SUPPORTED_ENDPOINT" if supported else ""
+            reconciled_ploidy = released_biological_ploidy(endpoint_row, reconciled_g, droplet_state, "READY")
+            reconciled_state = (biological_state(reconciled_g, reconciled_ploidy)
+                                if reconciled_ploidy == "TETRAPLOID" else "UNRESOLVED")
+        current_uid_meta = proposed_uid_metadata(lib, c["current_donor"], meta, global_meta)
+        original_uid_meta = proposed_uid_metadata(lib, c["original_demux"], meta, global_meta)
+        proposed_uid_meta = proposed_uid_metadata(lib, proposed_g, meta, global_meta)
+        reconciled_uid_meta = proposed_uid_metadata(lib, reconciled_g, meta, global_meta)
+        if droplet_state in {"TECHNICAL_MULTIPLET", "CELLULAR_ORIGIN_UNRESOLVED", "UNKNOWN"}:
+            reconciled_uid_meta = {
+                "uid_resolution_status": ("TECHNICAL_MULTIPLET_NO_SINGLE_UID" if droplet_state == "TECHNICAL_MULTIPLET"
+                                          else "UNRESOLVED_CELLULAR_ORIGIN"),
+                "uid_resolution_basis": "SINGLE_CELL_SOURCE_UNRESOLVED",
+            }
+        uid_status = clean(reconciled_uid_meta.get("uid_resolution_status")) or "NO_LIBRARY_METADATA_MATCH"
+        uid = clean(reconciled_uid_meta.get("uid"))
+        proposed_uid_status = clean(proposed_uid_meta.get("uid_resolution_status"))
+        if proposed_uid_status == "EXACT_LIBRARY_METADATA_MATCH": reasons.append("UID_EXACT_LIBRARY_METADATA_MATCH")
+        elif proposed_uid_status == "MULTIPLE_EXPECTED_UIDS_SAME_GENOTYPE": reasons.append("UID_SET_FROM_COLOADED_EQUIVALENT_LINES")
+        elif proposed_uid_status == "EXACT_GLOBAL_METADATA_MATCH": reasons.append("UID_EXACT_GLOBAL_METADATA_MATCH")
+        elif proposed_uid_status == "MULTIPLE_GLOBAL_UIDS_SAME_GENOTYPE": reasons.append("UID_GLOBAL_SET_FOR_UNEXPECTED_LINE")
+        else: reasons.append("UID_NOT_FOUND_FOR_PROPOSED_IDENTITY")
+        singlet_relationship, singlet_composite_context = classify_singlet_library_relationship(
+            proposed_g,
+            explicit_expected_singlets.get(lib, set()),
+            expected_donor_components.get(lib, set()),
+            expected_composites_by_component.get(lib, {}),
+            globally_valid=(len(donor_components(proposed_g)) != 1 or donor_components(proposed_g)[0] in global_donors),
+        )
+        if singlet_relationship == "EXPECTED_COMPOSITE_COMPONENT_SINGLET":
+            reasons.append("SINGLET_IS_COMPONENT_OF_LIBRARY_EXPECTED_COMPOSITE")
+        exchange_eligible = bool(
+            ev.get("contributes_to_library_exchange_evidence")
+            and exact_g == proposed_g
+            and c["supports_line_event"]
+        )
+        meta_row = meta.get(lib, {}).get(reconciled_g, {})
+        global_row = global_meta.get(reconciled_g, {})
+        score = c["score"]; current_score = c["current_score"]; q = c["qc"]; mtrow = c["mtrow"]; atacrow = c["atacrow"]
+        row = {
+            "library": lib, "barcode": c["barcode"], "original_demux_assignment": c["original_demux"],
+            "donor_challenger_status": c["donor_challenger_status"],
+            "rna_identity_evidence_state": c["rna_identity_evidence_state"],
+            "atac_identity_evidence_state": c["atac_identity_evidence_state"],
+            "rna_best_identity": c["rna_best_identity"], "atac_best_identity": c["atac_best_identity"],
+            "assay_nominated_identities": c["assay_nominated_identities"],
+            "candidate_selection_policy": c["candidate_selection_policy"],
+            "assay_nomination_conflict": c["assay_nomination_conflict"],
+            "assay_candidate_ambiguity": c.get("assay_candidate_ambiguity", "FALSE"),
+            "application_mode": "AUTO_APPLY" if auto_apply else "REVIEW_ONLY",
+            "original_demux_type": c["orig"].get("type", ""), "current_refined_assignment": canonical_genotype(c["ref"].get("refined_assignment", "")),
+            "current_ploidy": clean(c["ref"].get("ploidy")), "current_droplet_flag": clean(c["ref"].get("droplet_flag")),
+            "current_quad_pattern_score": clean(c["ref"].get("quad_pattern_score")),
+            "explicit_multiplet_evidence": bool(c.get("explicit_multiplet_evidence")),
+            "proposed_state": cand_state or biological_state(proposed_g, cand_ploidy),
+            "proposed_donor_genotype": proposed_g, "proposed_biological_ploidy": cand_ploidy or "UNRESOLVED",
+            "proposed_droplet_state": "TECHNICAL_MULTIPLET_CANDIDATE" if cand_droplet == "TECHNICAL_MULTIPLET_CANDIDATE" else "SINGLE_CELL",
+            "proposed_droplet_constituents": clean(c["candidate"].get("droplet_constituents")),
+            "proposed_global_biological_status": clean(c["candidate"].get("project_genotype_status")) or "CURRENT_STATE",
+            "proposed_library_expected_status": clean(c["candidate"].get("expected_genotype_status")) or "CURRENT_STATE",
+            "proposed_biological_admissibility": clean(c["candidate"].get("biological_admissibility")) or "CURRENT_STATE",
+            "singlet_library_relationship": singlet_relationship,
+            "expected_composite_context": singlet_composite_context,
+            "library_exchange_evidence_eligible": exchange_eligible,
+            **{field: c[field] for field in CAPTURE_RELEASE_FIELDS},
+            "occupancy_resolution_status": c.get("occupancy_resolution_status", "NOT_APPLICABLE"),
+            "callable_diploid_donors": c["callable_diploid_donors"],
+            "current_occupancy_status": c["current_occupancy_status"],
+            **{key: c["nnrow"].get(key, "") for key in CONTROL_SOURCE_FIELDS},
+            "empirical_mt": c.get("empirical_mt", ""),
+            "empirical_mt_pair_evidence": c.get("empirical_mt_pair_evidence", ""),
+            "empirical_parent_species": c.get("empirical_parent_species", ""),
+            "current_physical_state": c["current_physical_state"],
+            "proposed_physical_state": c["proposed_physical_state"],
+            **{"current_" + field: c.get("current_" + field, "") for field in OCCUPANCY_FIELDS},
+            "competing_technical_state": c.get("competing_technical_state", ""),
+            **{field: c.get(field, "") for field in OCCUPANCY_FIELDS},
+            "proposed_uid": proposed_uid_meta.get("uid", ""),
+            "proposed_uid_candidate_count": proposed_uid_meta.get("uid_candidate_count", 0),
+            "proposed_uid_candidates": proposed_uid_meta.get("uid_candidates", ""),
+            "proposed_uid_resolution_status": proposed_uid_meta.get("uid_resolution_status", ""),
+            "proposed_uid_resolution_basis": proposed_uid_meta.get("uid_resolution_basis", ""),
+            "proposed_uid_resolution_scope": proposed_uid_meta.get("uid_resolution_scope", ""),
+            "reconciled_state": reconciled_state, "reconciled_donor_genotype": reconciled_g,
+            "reconciled_biological_ploidy": reconciled_ploidy, "reconciled_droplet_state": droplet_state,
+            "current_uid": current_uid_meta.get("uid", ""),
+            "current_uid_candidates": current_uid_meta.get("uid_candidates", ""),
+            "current_uid_candidate_count": current_uid_meta.get("uid_candidate_count", 0),
+            "current_uid_resolution_status": current_uid_meta.get("uid_resolution_status", "UNAVAILABLE"),
+            "original_uid": original_uid_meta.get("uid", ""), "reconciled_uid": uid, "uid_candidate_count": reconciled_uid_meta.get("uid_candidate_count", 0),
+            "uid_candidates": reconciled_uid_meta.get("uid_candidates", ""), "uid_resolution_status": uid_status,
+            "uid_resolution_basis": reconciled_uid_meta.get("uid_resolution_basis", ""), "uid_resolution_scope": reconciled_uid_meta.get("uid_resolution_scope", ""),
+            "uid_member_details": meta_row.get("uid_member_details", ""),
+            "fz_batch_candidates": meta_row.get("fz_batches", global_row.get("fz_batches", "")),
+            "corrected_fzgrp_candidates": meta_row.get("corrected_fzgrps", global_row.get("corrected_fzgrps", "")),
+            "rna_score_model": c["score"].get("rna_score_model", "RAW_NUCLEAR_LIKELIHOOD"),
+            "rna_candidate_fit_status": c["score"].get("rna_candidate_fit_status", "NOT_REQUESTED"),
+            "rna_raw_alternative_ll": c["score"].get("raw_nuclear_log_likelihood", "NA"),
+            "nuclear_current_ll": c["nuclear_current_ll"], "nuclear_alternative_ll": c["nuclear_alt_ll"], "nuclear_delta_ll": c["nuclear_delta"],
+            "nuclear_rank": score.get("rank_within_candidates", ""), "nuclear_informative_depth": c["nuclear_depth"],
+            "nuclear_dosage_concordance_current": current_score.get("dosage_concordance", ""), "nuclear_dosage_concordance_alternative": score.get("dosage_concordance", ""),
+            "nuclear_residual_current": current_score.get("residual_mismatch", ""), "nuclear_residual_alternative": score.get("residual_mismatch", ""),
+            "nuclear_fold_support_fraction": c["fold_fraction"], "nuclear_status": score.get("score_status", "MISSING") if score else "MISSING",
+            "nn_prob_tetraploid": c["nn_prob"], "nn_ploidy_call": c["nnrow"].get("ploidy_call", c["nnrow"].get("predicted_ploidy", "")), "nn_qc_pass": c["nn_qc"],
+            "species_current_status": c["species_cur"], "species_alternative_status": c["species_alt"], "species_relation": q.get("species_relation", ""),
+            "mt_current_status": "SUPPORTS_CURRENT" if c["mt_alt"] == "SUPPORTS_CURRENT" else "", "mt_alternative_status": c["mt_alt"],
+            "mt_verification_mode": c.get("mt_verification_mode", "NOT_APPLICABLE"),
+            "mt_proposed_component": c.get("mt_proposed_component", ""), "mt_current_component": c.get("mt_current_component", ""),
+            "mt_best_identity": mtrow.get("mt_best_identity", ""), "mt_second_identity": mtrow.get("mt_second_identity", ""), "mt_delta_ll": c["mt_delta"],
+            "mt_sites_used": mtrow.get("mt_sites_used", ""), "mt_molecules_used": mtrow.get("mt_molecules_used", ""),
+            "mt_haplotype_resolution": mtrow.get("mt_haplotype_resolution", ""), "mt_fit_status": mtrow.get("mt_fit_status", ""),
+            "mt_score_schema_version": mtrow.get("schema_version", ""),
+            "mt_evidence_tier": mtrow.get("mt_evidence_tier", ""),
+            "mt_comparison_scope": mtrow.get("mt_comparison_scope", ""),
+            "mt_pairwise_evidence": mtrow.get("mt_pairwise_evidence", ""),
+            "mt_unresolved_competitors": mtrow.get("mt_unresolved_competitors", ""),
+            "mt_uncertainty_policy": mtrow.get("mt_uncertainty_policy", ""),
+            "mt_consumer_reason": mtrow.get("mt_consumer_reason", ""),
+            "atac_current_status": "ATAC_SUPPORTS_CURRENT" if c["atac_status"] == "ATAC_SUPPORTS_CURRENT" else "",
+            "atac_alternative_status": c["atac_status"], "atac_delta_ll": c["atac_delta"],
+            "atac_informative_depth": atacrow.get("atac_informative_depth", atacrow.get("informative_depth", "")), "atac_status": c["atac_status"],
+            "source_identity": c["source_identity"], "replaced_component": c["replaced_component"], "replacement_component": replacement,
+            "preserved_partner": c["preserved_partner"], "event_id": ev.get("event_id", ""), "event_class": ev.get("event_class", "NO_METADATA_PROBLEM"),
+            "event_confidence": ev.get("event_confidence", "INSUFFICIENT"), "alternative_line_event_mass": c.get("alternative_line_event_mass", 0), "final_action": action, "decision_confidence": confidence,
+            "reassignment_applied": applied, "decision_reason_codes": ",".join(sorted(set(reasons))),
+            "decision_reason": "; ".join(r.replace("_", " ").lower() for r in reasons), "policy_version": clean(policy.get("policy_version")) or POLICY_VERSION,
+            "schema_version": SCHEMA_VERSION,
+        }
+        lib_rows.append(row)
+        if (
+            applied
+            and reconciled_g != c["current_donor"]
+            and singlet_relationship != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
+            and uid_status in {"NO_LIBRARY_METADATA_MATCH", "METADATA_CONFLICT", "MISSING_UID_MAPPING"}
+        ):
+            amendments.append({
+                "library": lib, "proposed_donor_genotype": reconciled_g, "uid_resolution_scope": row["uid_resolution_scope"],
+                "reconciled_uid": uid, "uid_candidate_count": row["uid_candidate_count"], "uid_candidates": row["uid_candidates"],
+                "uid_resolution_status": uid_status,
+                "proposed_metadata_event": row["event_class"],
+                "supporting_libraries": lib, "confidence": confidence, "reason": row["decision_reason"],
+            })
+
+    before_origin = monotonic()
+    print(f"RECONCILE {lib} measuring diploid origin and cassette expression", flush=True)
+    markers = None
+    if getattr(args, "saved_marker_decisions", None):
+        from refresh_identity_ploidy import stored_markers
+        markers = stored_markers(args.saved_marker_decisions, lib, lib_rows)
+    origin_rows, culture_rows = annotate_decisions(
+        lib_rows, lib, capture_cultures, getattr(args, "mapping_input_root", ""),
+        origin_confidence, args.evidence_mode, markers=markers, population_min_cells=min_event_cells)
+    print(f"RECONCILE {lib} origin evidence={monotonic()-before_origin:.1f}s; writing decisions", flush=True)
+    lib_dir = out_root
+    _write_reconciled_cells(str(lib_dir / f"{lib}.reconciled_cells.tsv.gz"), lib_rows, CELL_FIELDS)
+    _write_reconciled_cells(str(lib_dir / f"{lib}.changed_cells.tsv.gz"), [r for r in lib_rows if r["reassignment_applied"]], CELL_FIELDS)
+    _write_reconciled_cells(str(lib_dir / f"{lib}.technical_multiplets.tsv.gz"), [r for r in lib_rows if r["reconciled_droplet_state"] == "TECHNICAL_MULTIPLET"], CELL_FIELDS)
+    _write_reconciled_cells(str(lib_dir / f"{lib}.review_queue.tsv.gz"), [r for r in lib_rows if (not r["reassignment_applied"]) and r["final_action"] != "KEEP"], CELL_FIELDS)
+    if args.write_reconciled_assignments:
+        simple = []
+        for r in lib_rows:
+            if r["reconciled_droplet_state"] != "SINGLE_CELL" or not clean(r["reconciled_donor_genotype"]): continue
+            comps = donor_components(r["reconciled_donor_genotype"])
+            typ = "D" if clean(r["reconciled_biological_ploidy"]).upper() == "TETRAPLOID" else "S"
+            score = r["nuclear_delta_ll"] if r["reassignment_applied"] else "NA"
+            simple.append((r["barcode"], r["reconciled_donor_genotype"], typ, score))
+        write_headerless_tsv(str(lib_dir / f"{lib}.reconciled_single_cell.assignments"), simple)
+    # concise per-library report
+    changed = sum(bool(r["reassignment_applied"]) for r in lib_rows)
+    decisive_proposed = sum(r["decision_confidence"] == "DECISIVE" and not r["reassignment_applied"] and r["final_action"] != "KEEP" for r in lib_rows)
+    below_event_mass_review = sum(
+        r["final_action"] == "REVIEW_UNEXPECTED_IDENTITY"
+        and r.get("singlet_library_relationship") != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
+        and "ALTERNATIVE_LINE_BELOW_EVENT_MASS_THRESHOLD" in r["decision_reason_codes"]
+        for r in lib_rows
+    )
+    below_autoapply_mass_review = sum(
+        r["final_action"] == "REVIEW_UNEXPECTED_IDENTITY"
+        and r.get("singlet_library_relationship") != "EXPECTED_COMPOSITE_COMPONENT_SINGLET"
+        and "ALTERNATIVE_LINE_BELOW_AUTOAPPLY_MASS_THRESHOLD" in r["decision_reason_codes"]
+        for r in lib_rows
+    )
+    exact_events_clearing_mass = sum(
+        1 for (elib, _), e in line_event_context.items()
+        if elib == lib and e.get("event_confidence") in {"STRONG", "DECISIVE"}
+    )
+    residual_component_singlet_events = sum(
+        1 for (elib, _), e in line_event_context.items()
+        if elib == lib and e.get("event_class") == "EXPECTED_COMPOSITE_COMPONENT_SINGLET_POPULATION"
+    )
+    unexpected_singlet_events = sum(
+        1 for (elib, _), e in line_event_context.items()
+        if elib == lib and e.get("event_class") == "LIKELY_UNEXPECTED_SINGLET_POPULATION"
+    )
+    multip = sum(r["reconciled_droplet_state"] == "TECHNICAL_MULTIPLET" for r in lib_rows)
+    pair_origin_reviews = sum(r["final_action"] == "REVIEW_CELLULAR_ORIGIN" for r in lib_rows)
+    homotet_origin_reviews = sum(r["final_action"] == "REVIEW_HOMOTET_OCCUPANCY" for r in lib_rows)
+    tech_candidates_path = os.path.join(args.candidate_root, f"{lib}.technical_multiplet_candidates.tsv.gz")
+    tech_candidates_n = len(read_optional_tsv(tech_candidates_path))
+    dd = cells[0].get("dd_summary", {}) if cells else {}
+    dd_status = clean(dd.get("status")) or "NOT_RUN"
+    dd_rate = clean(dd.get("doublet_rate")) or "NA"
+    mt_disjoint_support = sum(
+        c.get("mt_verification_mode") == "DISJOINT_REAL_LINE_COMPONENT" and c.get("mt_alt") == "SUPPORTS_ALTERNATIVE"
+        for c in cells
+    )
+    reference_counts, pair_reasons = Counter(), Counter()
+    for row in lib_rows:
+        count_reference_coverage(reference_counts, row, pair_reasons)
+    (rep_root / f"{lib}.md").write_text(
+        f"# {lib} identity reconciliation\n\nCells: {len(lib_rows)}  \nApplied changes: {changed}  \nDecisive proposals held for review: {decisive_proposed}  \nExpected singlets in library metadata: {len(explicit_expected_singlets.get(lib, set()))}  \nResidual expected-composite component singlet populations: {residual_component_singlet_events}  \nGenuinely unexpected singlet populations: {unexpected_singlet_events}  \nDonor-pair cellular-origin ambiguities held: {pair_origin_reviews}  \nHomotet/same-donor-doublet ambiguities held: {homotet_origin_reviews}  \nUnexpected-identity observations below event mass (<{int(policy.get('event_min_cells', 10))}): {below_event_mass_review}  \nCoherent unexpected identities held below auto-apply mass (<{int(policy.get('unexpected_line_autoapply_min_cells', 100))}): {below_autoapply_mass_review}  \nExact identity events clearing event mass: {exact_events_clearing_mass}  \nDisjoint-line MT corroborations: {mt_disjoint_support}  \nGenotype-identifiable current technical multiplets: {multip}  \nAdditional technical-multiplet candidates: {tech_candidates_n}  \nDoublet Dragon context: {dd_status} (diploid-resolvable rate={dd_rate})  \nEvidence mode: {args.evidence_mode}  \nAuto-apply enabled: {'yes' if auto_apply else 'no'}  \nAmbient RNA evaluated: no\n\n{reference_coverage_text(reference_counts, pair_reasons)}\n\nResidual parental/component singlets are donors not explicitly expected as singlets but represented in an expected composite genotype in this library.  \nUnexpected singlets are globally real donors absent from the library expected donor-component universe.\n\n"
+    )
 
     # Event rows after decisions. Exact-identity events are emitted separately
     # from component events so downstream review can distinguish the two scopes.
@@ -2739,8 +3503,8 @@ def reconcile_main():
             "fraction_primary_source_displaced": ev["displaced"], "n_primary_source_remaining": max(0, ev["source_total"] - ev["source_implicated"]),
             "fraction_event_from_primary_source": ev["source_frac"], "partner_preservation_fraction": ev["preserved"],
             "transition_type_summary": ",".join(f"{k}:{v}" for k,v in Counter((c["source_identity"] or c["current_donor"]) + "->" + (c["best_alt"] or "") for c in imp).most_common()),
-            "fraction_nn_diploid": frac(imp, lambda c: clean(c["nnrow"].get("ploidy_call")).lower().startswith("dip")),
-            "fraction_nn_high_tet": frac(imp, lambda c: math.isfinite(c["nn_prob"]) and c["nn_prob"] >= float(policy.get("nn_homotypic_prob_tet", 0.9))),
+            "fraction_nn_diploid": math.nan,  # The NN supplies no diploid-specific evidence.
+            "fraction_nn_high_tet": frac(imp, lambda c: c["nn_qc"] and nn_call_agrees(c["nnrow"].get("ploidy_call") or c["nnrow"].get("predicted_ploidy"), c["nn_prob"]) and c["nn_prob"] >= origin_confidence),
             "median_nn_prob_tet": med(c["nn_prob"] for c in imp),
             "fraction_mt_supports_alternative": frac(imp, lambda c: c["mt_alt"] == "SUPPORTS_ALTERNATIVE"),
             "fraction_mt_supports_current": frac(imp, lambda c: c["mt_alt"] == "SUPPORTS_CURRENT"),
@@ -2768,22 +3532,199 @@ def reconcile_main():
             "event_class": ev["event_class"], "event_confidence": ev["event_confidence"], "event_reason": ev["event_reason"],
         })
 
-    # Pairwise library-exchange inference.  Only robust exact-identity singlet
-    # events that are genuinely absent from the target library donor-component
-    # universe contribute foreign-signature evidence.  Shared expected donors
-    # are excluded by construction through the pairwise unique-donor sets.
-    component_barcodes = defaultdict(lambda: defaultdict(set))
+
+    # Each barcode has exactly one final genotype and occurs once in its
+    # capture. A genotype histogram suffices for all donor-union coverages.
+    single_cell_genotypes = Counter(
+        tuple(donor_components(canonical_genotype(row["reconciled_donor_genotype"])))
+        for row in lib_rows if row["reconciled_droplet_state"] == "SINGLE_CELL"
+    )
+    print(f"RECONCILE {lib} decisions complete cells={len(lib_rows)} seconds={monotonic()-started:.1f}", flush=True)
+    # Transient MEX/workbook read failures are explicitly recorded as missing
+    # evidence in this run. Give a later invocation an opportunity to recover.
+    reusable = not (capture_cultures.source and capture_cultures.problem) and not any(
+        str(row.get("marker_assay_status", "")).startswith("INVALID_FILTERED_MEX") for row in lib_rows)
+    return (lib, len(lib_rows), changed, single_cell_genotypes,
+            event_rows, amendments, origin_rows, culture_rows, reusable)
+
+
+def _reconcile_main(args):
+    from reconcile_run_reuse import PublishedCaptureReuse
+    out_root, rep_root = Path(args.output_root), Path(args.reports_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+    rep_root.mkdir(parents=True, exist_ok=True)
+    libs = parse_library_spec(args.libraries)
+    if not libs or getattr(args, "workers", 1) < 1:
+        raise ValueError("--workers must be positive and at least one library must be selected")
+    reuse = PublishedCaptureReuse(args, libs, __file__)
+    if reuse.unchanged():
+        print(f"RECONCILE reused completed decisions for all {len(libs)} libraries", flush=True)
+        return 0
+    selected = {f"lib{n}" for n in libs}
+    scope_start = monotonic()
+    print("RECONCILE checking scope of previous decision and final ledgers", flush=True)
+    _protect_broader_ledger(out_root / "all_libraries.reconciled_cells.tsv.gz", selected)
+    _protect_broader_ledger(out_root.parent / "aggregate" / "identity_reconciliation_final_cells.tsv.gz", selected)
+    print(f"RECONCILE previous ledger scope checked in {monotonic()-scope_start:.1f}s", flush=True)
+    with TemporaryDirectory(prefix=".reconcile.", dir=out_root) as decisions, \
+            TemporaryDirectory(prefix=".reconcile.", dir=rep_root) as reports:
+        staged_decisions, staged_reports = Path(decisions), Path(reports)
+        _run_reconcile(args, staged_decisions, staged_reports, reuse)
+        reuse.verify_inputs()
+        # Readers use this manifest as the commit marker. An interruption during
+        # publication must never leave a previous manifest certifying new tables.
+        manifest = "reconciliation_manifest.json"
+        (out_root / manifest).unlink(missing_ok=True)
+        for product in staged_decisions.iterdir():
+            if product.name != manifest:
+                os.replace(product, out_root / product.name)
+        for product in staged_reports.iterdir():
+            os.replace(product, rep_root / product.name)
+        os.replace(staged_decisions / manifest, out_root / manifest)
+        reuse.publish()
+    return 0
+
+
+def _run_capture_tasks(pool, operation, tasks):
+    """Observe errors as soon as a capture finishes, gather successful results in roster order."""
+    if pool is None:
+        return [operation(task) for task in tasks]
+    futures = {pool.submit(operation, task): index for index, task in enumerate(tasks)}
+    results = [None] * len(tasks)
+    try:
+        for future in as_completed(futures):
+            results[futures[future]] = future.result()
+    except BaseException:
+        for future in futures:
+            future.cancel()
+        raise
+    return results
+
+
+def _run_reconcile(args, out_root, rep_root, reuse):
+    from reconcile_run_reuse import recurrence_signature
+    libs = parse_library_spec(args.libraries)
+    if args.evidence_mode == "rna-atac" and not args.atac_root:
+        raise SystemExit("--atac-root is required only for rna-atac evidence mode")
+    policy = dict(DEFAULT_IDENTITY_POLICY); policy_hash = DEFAULT_IDENTITY_POLICY_SHA256
+    if args.identity_policy:
+        with open(args.identity_policy, encoding="utf-8") as handle:
+            overrides = json.load(handle)
+        if not isinstance(overrides, dict):
+            raise ValueError("--identity-policy must contain a JSON object")
+        policy.update(overrides)
+    if getattr(args, "nn_homotypic_threshold", None) is not None:
+        policy["nn_homotypic_prob_tet"] = _validated_nn_threshold(args.nn_homotypic_threshold)
+    # A threshold override cannot relabel the implemented decision algorithm
+    # as an older policy. The full parameter hash still records every override.
+    policy["policy_version"] = POLICY_VERSION
+    import hashlib
+    policy_hash = hashlib.sha256(json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    auto_apply = bool(policy.get("auto_apply_decisive", True)) if args.auto_apply is None else args.auto_apply
+    meta = metadata_map(args.metadata_root); panel = panel_species(args.panel_metadata)
+    explicit_expected_singlets, expected_donor_components, expected_composites_by_component = expected_library_context(meta)
+    global_meta = global_metadata_map(args.metadata_root)
+    global_lines, global_donors = project_biological_universe(args.metadata_root)
+    panel_confusability = panel_distinguishability(args.panel_distinguishability)
+    expected = (explicit_expected_singlets, expected_donor_components, expected_composites_by_component)
+    culture_workbook, culture_source_status = resolve_culture_workbook(
+        args.metadata_root, getattr(args, "culture_workbook", ""))
+    capture_cultures = load_culture_context(culture_workbook, libs)
+    if culture_workbook and capture_cultures.problem:
+        raise ValueError(f"Cannot read verified capture allocation workbook {culture_workbook}: {capture_cultures.problem}")
+    origin_confidence = float(policy["nn_homotypic_prob_tet"])
+    min_event_cells = int(policy.get("event_min_cells", 10))
+    workers = min(len(libs), getattr(args, "workers", 1))
+    if workers < 1:
+        raise ValueError("--workers must be positive and at least one library must be selected")
+    print(f"RECONCILE libraries={len(libs)} workers={workers}", flush=True)
+    with ExitStack() as resources:
+        # Anonymous files have no stale-checkpoint path. The kernel reclaims
+        # their bytes and the job lock on process exit, including Slurm cancellation.
+        scratch = os.environ.get("SLURM_TMPDIR") or out_root
+        tasks = [(n, resources.enter_context(TemporaryFile(dir=scratch)).fileno()) for n in libs]
+        pool = None
+        if workers > 1:
+            # The Linux Slurm workers inherit the already-open scratch descriptors.
+            pool = resources.enter_context(ProcessPoolExecutor(
+                max_workers=workers, mp_context=multiprocessing.get_context("fork")))
+        freeze = partial(_freeze_capture, args=args, policy=policy, expected=expected,
+                         panel=panel, global_donors=global_donors, global_lines=global_lines,
+                         meta=meta, panel_confusability=panel_confusability)
+        robust_component_counts = {f"lib{n}": r["component"] for n, r in reuse.hits.items()}
+        robust_line_counts = {f"lib{n}": r["line"] for n, r in reuse.hits.items()}
+        fresh_tasks = [(n, fd) for n, fd in tasks if n not in reuse.hits]
+        for lib, component_counts, line_counts in _run_capture_tasks(pool, freeze, fresh_tasks):
+            robust_component_counts[lib] = component_counts
+            robust_line_counts[lib] = line_counts
+
+        component_libraries, line_libraries = defaultdict(set), defaultdict(set)
+        for lib, counts in robust_component_counts.items():
+            for component, count in counts.items():
+                if count >= min_event_cells:
+                    component_libraries[component].add(lib)
+        for lib, counts in robust_line_counts.items():
+            for genotype, count in counts.items():
+                if count >= min_event_cells:
+                    comps = donor_components(genotype)
+                    if len(comps) == 1:
+                        relationship, _ = classify_singlet_library_relationship(
+                            genotype,
+                            explicit_expected_singlets.get(lib, set()),
+                            expected_donor_components.get(lib, set()),
+                            expected_composites_by_component.get(lib, {}),
+                            globally_valid=(comps[0] in global_donors),
+                        )
+                        if relationship != "UNEXPECTED_SINGLET":
+                            continue
+                    line_libraries[genotype].add(lib)
+
+        recurrence = recurrence_signature(component_libraries, line_libraries)
+        retained = {n for n, record in reuse.hits.items() if record["recurrence"] == recurrence}
+        # A local score change can alter the decision in an otherwise unchanged
+        # capture. Rebuild its frozen evidence before adjudicating with the new cohort.
+        changed_context = [(n, fd) for n, fd in tasks if n in reuse.hits and n not in retained]
+        for lib, components, lines in _run_capture_tasks(pool, freeze, changed_context):
+            if components != robust_component_counts[lib] or lines != robust_line_counts[lib]:
+                raise RuntimeError(f"{lib}: the recomputed recurrence differs from the published evidence")
+        print(f"RECONCILE reusing {len(retained)} of {len(libs)} published capture decisions", flush=True)
+        decide = partial(_decide_capture, args=args, policy=policy, expected=expected,
+                         global_donors=global_donors, meta=meta,
+                         global_meta=global_meta, capture_cultures=capture_cultures,
+                         out_root=out_root, rep_root=rep_root, auto_apply=auto_apply,
+                         component_libraries=component_libraries, line_libraries=line_libraries)
+        decision_tasks = [(n, fd, robust_line_counts[f"lib{n}"]) for n, fd in tasks if n not in retained]
+        computed = {r[0]: r for r in _run_capture_tasks(pool, decide, decision_tasks)}
+        cell_count, n_changed = 0, 0
+        origin_summaries, culture_compositions, amendments, event_rows = [], [], [], []
+        single_cell_genotypes = {}
+        for n in libs:
+            lib = f"lib{n}"
+            if n in retained:
+                result = reuse.restore(n, rep_root)
+            else:
+                *result, reusable = computed[lib]
+                reuse.record(n, recurrence, robust_component_counts[lib], robust_line_counts[lib], result, rep_root, reusable)
+            _, count, changed, genotypes, events, updates, origins, cultures = result
+            cell_count += count
+            n_changed += changed
+            single_cell_genotypes[lib] = genotypes
+            event_rows.extend(events)
+            amendments.extend(updates)
+            origin_summaries.extend(origins)
+            culture_compositions.extend(cultures)
+    print(f"RECONCILE writing cohort products for {cell_count} cells", flush=True)
+    # Per-capture event order is fixed by scope and component above. The
+    # original cohort output sorted library names lexically, including lib10.
+    event_rows.sort(key=lambda row: row["library"])
+    component_counts_by_lib = defaultdict(Counter)
     singlet_cell_counts = defaultdict(Counter)
-    for row in all_rows:
-        if clean(row.get("reconciled_droplet_state")) != "SINGLE_CELL":
-            continue
-        lib = clean(row.get("library")); bc = clean(row.get("barcode"))
-        genotype = canonical_genotype(row.get("reconciled_donor_genotype", ""))
-        comps = donor_components(genotype)
-        for donor in set(comps):
-            component_barcodes[lib][donor].add(bc)
-        if len(comps) == 1:
-            singlet_cell_counts[lib][comps[0]] += 1
+    for lib, genotypes in single_cell_genotypes.items():
+        for genotype, count in genotypes.items():
+            for donor in set(genotype):
+                component_counts_by_lib[lib][donor] += count
+            if len(genotype) == 1:
+                singlet_cell_counts[lib][genotype[0]] += count
 
     foreign_event_cells = defaultdict(Counter)
     foreign_event_ids = defaultdict(dict)
@@ -2811,11 +3752,9 @@ def reconcile_main():
         return numerator / denominator if denominator else math.nan
 
     def native_support(lib: str, donors: set):
-        detected = {d for d in donors if len(component_barcodes[lib].get(d, set())) >= min_event_cells}
-        cells = set()
-        for donor in donors:
-            cells.update(component_barcodes[lib].get(donor, set()))
-        return detected, len(cells)
+        detected = {d for d in donors if component_counts_by_lib[lib][d] >= min_event_cells}
+        cells = sum(count for genes, count in single_cell_genotypes[lib].items() if donors.intersection(genes))
+        return detected, cells
 
     exchange_rows = []
     exchange_donor_rows = []
@@ -2919,13 +3858,19 @@ def reconcile_main():
         with open(report_path, "a") as fh:
             fh.write(f"\nLibrary-exchange candidate pairs: {exchange_candidates_by_lib.get(lib, 0)}  \n")
 
-    write_tsv(str(out_root / "all_libraries.reconciled_cells.tsv.gz"), all_rows, CELL_FIELDS)
-    write_tsv(str(out_root / "all_libraries.changed_cells.tsv.gz"), [r for r in all_rows if r["reassignment_applied"]], CELL_FIELDS)
+    for product in ("reconciled_cells.tsv.gz", "changed_cells.tsv.gz"):
+        _merge_reconciled_ledgers(out_root / f"all_libraries.{product}",
+                                 [(reuse.decisions if n in retained else out_root) / f"lib{n}.{product}"
+                                  for n in libs], CELL_FIELDS)
     write_tsv(str(out_root / "all_libraries.identity_events.tsv"), event_rows, RECONCILE_EVENT_FIELDS)
     write_tsv(str(out_root / "all_libraries.library_exchange_events.tsv"), exchange_rows, LIBRARY_EXCHANGE_FIELDS)
     write_tsv(str(out_root / "all_libraries.library_exchange_donor_evidence.tsv"), exchange_donor_rows, LIBRARY_EXCHANGE_DONOR_FIELDS)
     write_tsv(str(out_root / "all_libraries.metadata_amendments_proposed.tsv"), amendments, META_AMEND_FIELDS)
+    origin_fields = list(origin_summaries[0]) if origin_summaries else ["library", "donor", "culture_origin_context", "observed_diploid_barcodes"]
+    write_tsv(str(out_root / "diploid_origin_summary.tsv"), origin_summaries, origin_fields)
+    write_tsv(str(out_root / "fusion_culture_composition.tsv"), culture_compositions, COMPOSITION_FIELDS)
     json_dump_atomic(str(out_root / "reconciliation_manifest.json"), {
+        "input_generations": reuse.sources,
         "schema_version": SCHEMA_VERSION, "policy_version": clean(policy.get("policy_version")) or POLICY_VERSION,
         "policy_sha256": policy_hash, "evidence_mode": args.evidence_mode, "libraries": libs,
         "ambient_rna_evaluated": False, "contam_dependency": False, "empty_drops_dependency": False,
@@ -2937,16 +3882,28 @@ def reconcile_main():
         "event_min_cells": int(policy.get("event_min_cells", 10)),
         "unexpected_line_autoapply_min_cells": int(policy.get("unexpected_line_autoapply_min_cells", 100)),
         "occupancy_aware_reconciliation": True,
-        "diploid_population_definition": "expected_singlets_plus_robust_singlet_events_plus_component_derived_singlet_populations",
+        "occupancy_veto_capture_scope": "DIPLOID_ONLY",
+        "final_donor_occupancy_method": FINAL_SCHEMA_VERSION,
+        "required_native_mt": bool(getattr(args, "require_mt", False)),
+        "capture_workbook_status": culture_source_status,
+        "capture_workbook_parse": capture_cultures.problem or "OK",
+        **ORIGIN_DECISION_FIELDS,
+        "decision_thresholds": policy, "panel_metadata": str(Path(args.panel_metadata).absolute()) if args.panel_metadata else "",
+        "assay_evidence_roots": {source: str(Path(value).absolute()) for source, value in (
+            ("nuclear", args.nuclear_root), ("mt", args.mt_root), ("atac", args.atac_root)) if value},
+        "origin_nn_reference_confidence": origin_confidence,
+        "diploid_population_definition": "observed_capture_diploids_leave_one_out",
+        "local_diploid_population_rule": POPULATION_RULE,
+        "occupancy_reference_policy": REFERENCE_POLICY,
+        "local_diploid_population_min_cells": max(2, min_event_cells),
         "heterotypic_pair_occupancy_guard": bool(policy.get("heterotypic_pair_occupancy_guard", True)),
         "unexpected_homotet_occupancy_guard": bool(policy.get("unexpected_homotet_occupancy_guard", True)),
-        "explicit_multiplet_evidence_source": clean(policy.get("explicit_multiplet_evidence_source")) or "droplet_flag_only",
+        "explicit_multiplet_evidence_source": clean(policy.get("explicit_multiplet_evidence_source")) or DEFAULT_IDENTITY_POLICY["explicit_multiplet_evidence_source"],
         "component_singlet_classification": True,
         "library_exchange_inference": True,
         "library_exchange_evidence_source": "robust_unexpected_singlet_populations_unique_to_source_roster",
         "library_exchange_shared_donors_excluded": True,
     })
-    n_changed = sum(bool(r["reassignment_applied"]) for r in all_rows)
     n_residual_component_events = sum(r["event_class"] == "EXPECTED_COMPOSITE_COMPONENT_SINGLET_POPULATION" for r in event_rows)
     n_unexpected_singlet_events = sum(r["event_class"] == "LIKELY_UNEXPECTED_SINGLET_POPULATION" for r in event_rows)
     n_exchange_candidates = sum(
@@ -2955,7 +3912,7 @@ def reconcile_main():
     )
     summary = (
         "# Identity reconciliation summary\n\n"
-        f"Libraries: {len(libs)}  \nCells: {len(all_rows)}  \nApplied changes: {n_changed}  \n"
+        f"Libraries: {len(libs)}  \nCells: {cell_count}  \nApplied changes: {n_changed}  \n"
         f"Events: {len(event_rows)}  \nExpected singlet definitions: {sum(len(v) for v in explicit_expected_singlets.values())}  \n"
         f"Residual expected-composite component singlet populations: {n_residual_component_events}  \n"
         f"Genuinely unexpected singlet populations: {n_unexpected_singlet_events}  \n"
@@ -2965,7 +3922,7 @@ def reconcile_main():
         "Unexpected singlets are globally real donors absent from the library's complete expected donor-component universe.\n"
     )
     (rep_root / "summary.md").write_text(summary)
-    print(f"Wrote {len(all_rows)} reconciled cell rows; {n_changed} applied changes")
+    print(f"Wrote {cell_count} reconciled cell rows; {n_changed} applied changes")
     return 0
 
 
@@ -3745,14 +4702,14 @@ def candidate_axis_pairs_parse_args():
     parser.add_argument("--frozen-v6-3-review-only", default="")
     parser.add_argument(
         "--v6-3-source",
-        default=str(Path(__file__).resolve().with_name(
-            "identity_probability_aggregate.py"
-        )),
+        default="", help="Retired compatibility argument; ignored",
     )
+    parser.add_argument("--error-ref", type=float, default=0.001)
+    parser.add_argument("--error-alt", type=float, default=0.001)
     parser.add_argument("--min-evidence", type=int, default=10)
     parser.add_argument(
         "--min-evidence-source",
-        default="AUDITED_TETRA_SCORE_CALLS_V3_DEFAULT",
+        default="TETRA_SCORE_CALLS_SITE_AXIS_POLICY",
     )
     parser.add_argument("--poor-fit-residual", type=float, default=None)
     return parser.parse_args()
@@ -3803,36 +4760,12 @@ def _candidate_axis_unanimous_finite(rows, field):
 
 
 def _candidate_axis_resolve_inputs(args, library):
-    decisions_root = Path(args.decisions_root).resolve()
-    identity_root = decisions_root.parent
-    nuclear_root = identity_root / "nuclear"
-    v3_probability = Path(args.frozen_v3_probability).resolve() if (
-        args.frozen_v3_probability
-    ) else nuclear_root / f"{library}.identity_pair_probabilities.tsv.gz"
-    v3_provenance = Path(args.frozen_v3_provenance).resolve() if (
-        args.frozen_v3_provenance
-    ) else nuclear_root / f"{library}.identity_pair_probability_provenance.tsv"
-    provenance = {}
-    if v3_provenance.is_file():
-        provenance_rows = read_tsv(str(v3_provenance))
-        if len(provenance_rows) == 1:
-            provenance = provenance_rows[0]
-    samples = args.samples or clean(provenance.get("samples_path"))
-    sites = args.pileup_sites or clean(provenance.get("pileup_sites_path"))
-    observations = args.pileup_observations or clean(
-        provenance.get("pileup_observations_path")
-    )
+    samples, sites, observations = args.samples, args.pileup_sites, args.pileup_observations
     if not samples or not sites or not observations:
-        raise ValueError(
-            "samples, pileup sites, and pileup observations must be supplied "
-            "explicitly or recorded by frozen V3 provenance"
-        )
+        raise ValueError("samples, pileup sites, and pileup observations must be supplied explicitly")
     return {
-        "v3_probability": str(v3_probability),
-        "v3_provenance": str(v3_provenance) if v3_provenance.is_file() else "",
-        "v3_provenance_row": provenance,
-        "samples": str(Path(samples).resolve()),
-        "sites": str(Path(sites).resolve()),
+        "v3_probability": "", "v3_provenance": "", "v3_provenance_row": {},
+        "samples": str(Path(samples).resolve()), "sites": str(Path(sites).resolve()),
         "observations": str(Path(observations).resolve()),
     }
 
@@ -4040,10 +4973,10 @@ def candidate_axis_pairs_main():
         for name, path in metadata_paths.items():
             records[name] = _candidate_axis_file_record(path)
         records["frozen_v6_3_cell"] = _candidate_axis_optional_file_record(
-            args.frozen_v6_3_cell
+            ""
         )
         records["frozen_v6_3_review_only"] = _candidate_axis_optional_file_record(
-            args.frozen_v6_3_review_only
+            ""
         )
         for name, record in records.items():
             audit(
@@ -4157,55 +5090,18 @@ def candidate_axis_pairs_main():
         records["frozen_v3_probability"] = _candidate_axis_optional_file_record(
             input_paths["v3_probability"]
         )
-        records["v6_3_source"] = (
-            _candidate_axis_file_record(args.v6_3_source)
-            if selected_event_keys else
-            _candidate_axis_optional_file_record(args.v6_3_source)
-        )
-        for name in ("frozen_v3_probability", "v6_3_source"):
-            record = records[name]
-            if record["path"] != "NA":
-                input_status = "PRESENT"
-            elif selected_event_keys and name == "frozen_v3_probability":
-                input_status = "OPTIONAL_ABSENT"
-            else:
-                input_status = "NOT_APPLICABLE_ZERO_EVENT"
-            audit(
-                f"INPUT_{name.upper()}",
-                input_status,
-                record=record,
-            )
-
+        records["v6_3_source"] = _candidate_axis_optional_file_record("")
         expected_by_library = expected_metadata(str(metadata_root))
         global_lines, global_donors = project_biological_universe(str(metadata_root))
         expected_here = expected_by_library.get(library, {})
 
-        if (selected_event_keys and
-                records["frozen_v3_probability"]["path"] != "NA"):
-            v3_rows = read_tsv(input_paths["v3_probability"])
-            if not v3_rows:
-                raise ValueError("frozen V3 probability table is empty")
-            error_ref = _candidate_axis_unanimous_finite(v3_rows, "error_ref")
-            error_alt = _candidate_axis_unanimous_finite(v3_rows, "error_alt")
-            if not (0 <= error_ref <= 1 and 0 <= error_alt <= 1 and
-                    error_ref + error_alt < 1):
-                raise ValueError("frozen V3 error pair is outside the valid transform domain")
-            audit("ERROR_REF", repr(error_ref), "unanimous across finite frozen V3 rows")
-            audit("ERROR_ALT", repr(error_alt), "unanimous across finite frozen V3 rows")
-        elif selected_event_keys:
-            error_ref = error_alt = 0.001
-            audit(
-                "ERROR_REF", repr(error_ref),
-                "frozen tetra_score_calls default; optional V3 table absent",
-            )
-            audit(
-                "ERROR_ALT", repr(error_alt),
-                "frozen tetra_score_calls default; optional V3 table absent",
-            )
-        else:
-            error_ref = error_alt = 0.001
-            audit("ERROR_REF", "NOT_APPLICABLE_ZERO_EVENT")
-            audit("ERROR_ALT", "NOT_APPLICABLE_ZERO_EVENT")
+        error_ref, error_alt = args.error_ref, args.error_alt
+        if not (math.isfinite(error_ref) and math.isfinite(error_alt)
+                and 0 <= error_ref <= 1 and 0 <= error_alt <= 1
+                and error_ref + error_alt < 1):
+            raise ValueError("error_ref/error_alt must define a finite valid sequencing-error transform")
+        audit("ERROR_REF", repr(error_ref), "explicit scorer configuration")
+        audit("ERROR_ALT", repr(error_alt), "explicit scorer configuration")
         provenance = input_paths["v3_provenance_row"]
         if "demux_nomito" not in records["pileup_sites"]["path"].lower():
             raise ValueError(
@@ -4630,14 +5526,33 @@ def candidate_axis_pairs_main():
 # finalize
 # -----------------------------------------------------------------------------
 
-FINAL_SCHEMA_VERSION = (
-    "identity_reconciliation_final_v8_production_evidence_split")
+from identity_direct_comparison import DIRECT_FIELDS
+
+PREVIOUS_RELEASE_SCHEMA = "identity_reconciliation_final_v14_capture_donor_release"
+MEASURED_DONOR_RELEASE_SCHEMA = "identity_reconciliation_final_v17_measured_required_donor_comparisons"
+MEASURED_ADJUDICATION_RELEASE_SCHEMA = "identity_reconciliation_final_v18_measured_donor_adjudication"
+EXACT_POPULATION_RELEASE_SCHEMA = "identity_reconciliation_final_v19_exact_population_release"
+DONOR_SPECIFIC_RELEASE_SCHEMA = "identity_reconciliation_final_v20_donor_specific_release"
+TARGETED_EVIDENCE_RELEASE_SCHEMA = "identity_reconciliation_final_v21_targeted_evidence_release"
+FINAL_SCHEMA_VERSION = "identity_reconciliation_final_v22_independent_copy_evidence"
+CAPTURE_DONOR_RELEASE_SCHEMAS = {
+    PREVIOUS_RELEASE_SCHEMA, "identity_reconciliation_final_v15_direct_donor_comparisons",
+    "identity_reconciliation_final_v16_evidence_backed_donor_rivals", MEASURED_DONOR_RELEASE_SCHEMA,
+    MEASURED_ADJUDICATION_RELEASE_SCHEMA, EXACT_POPULATION_RELEASE_SCHEMA, DONOR_SPECIFIC_RELEASE_SCHEMA,
+    TARGETED_EVIDENCE_RELEASE_SCHEMA, FINAL_SCHEMA_VERSION,
+}
+POLICY_REPLAY_SCHEMAS = {"identity_reconciliation_final_v13_tetraploid_support", *CAPTURE_DONOR_RELEASE_SCHEMAS}
 FINAL_RESUMABLE_SCHEMA_VERSIONS = {
     # v7 is the completed all-40 checkpoint being reinterpreted.  Earlier
     # ledgers are intentionally not accepted because they are not guaranteed to
     # contain every evidence field used by the corrected production split.
     "identity_reconciliation_final_v7_production_change_boundary",
-    FINAL_SCHEMA_VERSION,
+    "identity_reconciliation_final_v8_production_evidence_split",
+    "identity_reconciliation_final_v9_symmetric_assessment",
+    "identity_reconciliation_final_v10_donor_release",
+    "identity_reconciliation_final_v11_donor_occupancy",
+    "identity_reconciliation_final_v12_capture_occupancy",
+    *POLICY_REPLAY_SCHEMAS,
 }
 FINAL_REVIEW_DISPOSITIONS = {
     "ACCEPT_PROPOSAL", "KEEP_CURRENT", "LEAVE_UNRESOLVED",
@@ -4679,7 +5594,7 @@ FINAL_ACTIONABLE_REVIEW_FIELDS = [
     "review_level", "library", "event_id", "barcode",
     "identity_evidence_disposition", "mechanism_disposition",
     "review_scope", "review_reasons", "review_disposition",
-    "review_rationale", "comparison_current_assignment",
+    "review_rationale", "comparison_current_assignment", "review_evidence_sha256",
     "nominated_proposal", "production_assignment",
     "production_assignment_effect", "final_schema_version",
 ]
@@ -4693,17 +5608,53 @@ FINAL_AMBIENT_FIELDS = [
     "ambient_frozen_profile_id", "ambient_frozen_evaluation_status",
     "ambient_arm_a_c", "ambient_arm_b_c", "ambient_arm_c_c",
     "ambient_arm_d_c", "ambient_roster_effect_b_minus_a",
-    "ambient_assignment_effect_c_minus_b",
+    "ambient_assignment_effect_c_minus_b", "ambient_matched_refit_proposal_minus_current_c",
     "ambient_replacement_effect_d_minus_c",
     "ambient_combined_augmented_c_minus_a", "ambient_production_arm",
     "ambient_production_c", "ambient_production_minus_original_c",
     "ambient_exact_donor_burden_fields", "ambient_background_shift_fields",
     "ambient_evaluation_status",
 ]
+FINAL_ASSESSMENT_FIELDS = [
+    "identity_disposition", "original_assignment", "recommended_assignment",
+    "change_applied", "application_status", "application_mode",
+    "identity_resolution_status", "identity_evidence_limitations",
+    "donor_identity_recommendation", "donor_identity_resolution_status",
+    "donor_challenger_status", "released_donor_identity", "nn_supported_ploidy", "reconciled_biological_ploidy",
+    "rna_identity_evidence_state", "atac_identity_evidence_state",
+    "rna_best_identity", "atac_best_identity", "assay_nomination_conflict", "assay_candidate_ambiguity",
+    "cell_review_disposition", "event_review_disposition", "review_disposition_conflict",
+    "assessment_final_assignment", "strongest_competitor", "assessment_status",
+    "assessment_reason", "identity_limitations", "downstream_eligibility",
+    "rna_candidate_axis", "atac_candidate_axis", "joint_candidate_axis",
+    "rna_axis_N", "rna_axis_D", "rna_axis_W",
+    "atac_axis_N", "atac_axis_D", "atac_axis_W",
+    "joint_axis_N", "joint_axis_D", "joint_axis_W", "joint_axis_model",
+    "rna_assay_weight", "atac_assay_weight", "rna_assessment_status",
+    "atac_assessment_status", "assessment_direction_conflict",
+    "candidate_scope_complete", "assessment_expectation_model",
+    "assessment_opposes_final", "candidate_ranking_contract",
+    "n_assessment_candidates", "n_ranked_alternatives", "strongest_competitor_near_tie",
+    "rna_ambient_candidate_axis", "atac_ambient_candidate_axis",
+    "rna_ambient_assessment_status", "atac_ambient_assessment_status",
+    "rna_ambient_axis_N", "rna_ambient_axis_D", "rna_ambient_axis_W",
+    "atac_ambient_axis_N", "atac_ambient_axis_D", "atac_ambient_axis_W",
+    "joint_ambient_candidate_axis", "joint_ambient_axis_N", "joint_ambient_axis_D", "joint_ambient_axis_W",
+    "joint_ambient_axis_model", "joint_ambient_assessment_status", "joint_ambient_assessment_reason", "joint_ambient_direction_conflict",
+]
+PREDECESSOR_RELEASE_FIELDS = (
+    "assignment_status", "released_donor_identity", "downstream_release_status",
+    "review_reason", "review_reasons", "final_assignment", "nominated_proposal",
+    "reconciled_biological_ploidy", "reconciled_droplet_state",
+)
+RELEASE_POLICY_FIELDS = (*CAPTURE_RELEASE_FIELDS, *NN_RELEASE_FIELDS, *DIRECT_FIELDS, *RETENTION_FIELDS,
+    *POPULATION_RELEASE_FIELDS, *MEASURED_ENDPOINT_FIELDS, "residual_origin_fusion_genotypes",
+    "explicit_multiplet_evidence", "donor_release_basis", "historical_ruled_out_donor", "biological_ploidy_basis", "capture_line_uid_candidates",
+    *("predecessor_" + name for name in PREDECESSOR_RELEASE_FIELDS))
 FINAL_CELL_FIELDS = [
     "library", "barcode", "demux_original_assignment",
     "demux_original_assignment_raw", "refined_assignment",
-    "comparison_current_assignment", "nominated_proposal", "event_id",
+    "comparison_current_assignment", "nominated_proposal", "event_id", "review_evidence_sha256",
     "preliminary_reconciliation_action", "preliminary_action_applied",
     "preliminary_reconciled_assignment", "preliminary_decision_confidence",
     "preliminary_decision_reason_codes", "interpreted_identity",
@@ -4722,16 +5673,22 @@ FINAL_CELL_FIELDS = [
     "nuclear_warning_reasons", "current_donor_composition",
     "proposal_donor_composition", "current_ploidy_state",
     "proposal_ploidy_state", "ploidy_evidence_status", "occupancy_state",
-    "occupancy_evidence_status", "known_line_relationship", "technical_state",
+    "occupancy_evidence_status", "current_occupancy_status", "final_occupancy_status",
+    *OCCUPANCY_FIELDS, *("current_" + field for field in OCCUPANCY_FIELDS),
+    "current_physical_state",
+    "proposed_physical_state", "known_line_relationship", "technical_state",
     "species_evidence_status", "mitochondrial_evidence_status",
     "mitochondrial_resolution_status", "atac_evidence_status",
-] + FINAL_AMBIENT_FIELDS + [
-    "uid_resolution_status", "uid_or_uid_set", "metadata_event_status",
+] + SOURCE_FIELDS + FINAL_ASSESSMENT_FIELDS + FINAL_AMBIENT_FIELDS + [
+    "uid_resolution_status", "uid_or_uid_set", "uid_candidate_count",
+    "current_uid", "current_uid_candidates", "current_uid_candidate_count", "current_uid_resolution_status",
+    "proposed_uid", "proposed_uid_candidates", "proposed_uid_candidate_count", "proposed_uid_resolution_status",
+    "reconciled_droplet_state", "metadata_event_status",
     "metadata_amendment_proposal", "library_exchange_status",
     "downstream_release_status", "downstream_exclusion_reason",
     "event_identity_evidence_disposition", "event_review_scope",
     "review_scope", "cell_exception_reasons",
-    "policy_version", "run_id", "final_schema_version",
+    "policy_version", "run_id", "final_schema_version", *RELEASE_POLICY_FIELDS,
 ]
 
 FINAL_DOWNSTREAM_SAFE_FIELDS = [
@@ -4740,14 +5697,24 @@ FINAL_DOWNSTREAM_SAFE_FIELDS = [
     "production_assignment", "downstream_release_status",
     "downstream_safe_assignment", "downstream_assignment_status",
     "downstream_safe_change_applied", "downstream_safe_assignment_source",
-    "downstream_exclusion_reason", "review_required", "review_reasons",
+    "downstream_exclusion_reason", "historical_ruled_out_donor", "review_required", "review_reasons",
     "event_id", "metadata_event_status", "library_exchange_status",
 ]
 FINAL_PRIMARY_ASSIGNMENT_FIELDS = [
-    "library", "barcode", "assignment_status", "current_assignment",
-    "proposed_assignment", "final_assignment", "assignment_change",
-    "review_reason", "evidence_summary",
+    "library", "barcode", "identity_disposition", "original_assignment",
+    "current_assignment", "recommended_assignment", "final_assignment",
+    "change_applied", "application_status", "strongest_competitor",
+    "joint_candidate_axis", "rna_candidate_axis", "atac_candidate_axis",
+    "joint_ambient_candidate_axis", "joint_ambient_assessment_status",
+    "assessment_status", "assessment_reason", "identity_limitations",
+    "downstream_eligibility",
+    "donor_challenger_status", "released_donor_identity", "reconciled_droplet_state", "reconciled_biological_ploidy",
+    # Compatibility aliases remain through consumer migration. Numerical model
+    # details and old diagnostic keys live in the full ledger and detail tables.
+    "assignment_status", "proposed_assignment", "assignment_change",
+    "review_reason", "evidence_summary", *RELEASE_POLICY_FIELDS, "nominated_proposal", "review_required",
 ]
+
 FINAL_STATUS_SUMMARY_FIELDS = [
     "library", "assignment_status", "n_cells", "percentage",
 ]
@@ -4760,13 +5727,16 @@ FINAL_REVIEW_TRANSITION_FIELDS = [
 ]
 FINAL_REVIEW_NEEDED_FIELDS = [
     "library", "barcode", "current_assignment", "proposed_assignment",
-    "assignment_change", "review_reason", "evidence_summary",
+    "comparison_current_assignment", "nominated_proposal", "review_evidence_sha256",
+    "assignment_change", "review_reason", "review_reasons", "evidence_summary", "reconciled_droplet_state",
+    "downstream_release_status", "downstream_exclusion_reason",
     "nuclear_reconciliation_status", "candidate_axis_scope_status",
     "candidate_axis_fold_direction_stability_status",
     "atac_evidence_status", "mitochondrial_evidence_status",
     "ploidy_evidence_status", "occupancy_evidence_status",
     "technical_state", "ambient_frozen_proposal_minus_current_c",
-    "ambient_assignment_effect_c_minus_b",
+    "ambient_assignment_effect_c_minus_b", "ambient_matched_refit_proposal_minus_current_c",
+    "donor_release_basis", "historical_ruled_out_donor", "donor_challenger_status", "biological_ploidy_basis", *DIRECT_FIELDS,
 ]
 FINAL_TRANSITION_FIELDS = [
     "comparison_current_assignment", "production_assignment", "n_cells",
@@ -4801,6 +5771,7 @@ def finalize_parse_args():
     p.add_argument("--candidate-root", required=True)
     p.add_argument("--decisions-root", required=True)
     p.add_argument("--candidate-axis-root", default="")
+    p.add_argument("--workers", type=int, default=1, help="Concurrent capture evidence joins during finalization")
     p.add_argument("--frozen-ambient-root", default="")
     p.add_argument("--four-arm-root", default="")
     p.add_argument("--review-input", default="")
@@ -4810,10 +5781,22 @@ def finalize_parse_args():
         "--checkpoint-only", action="store_true",
         help=("reinterpret the completed final-cell checkpoint and rewrite "
               "assignment products without rebuilding evidence joins"))
+    p.add_argument("--expected-release-sha256",
+                   help="Process only this published final release receipt on a checkpoint replay")
+    p.add_argument("--donor-repair-scope", choices=("nominations",),
+                   help="Use targeted donor comparisons measured for this source release and scope")
+    p.add_argument("--copy-controls", help="Optional manifest of saved copy-control comparisons")
+    p.add_argument("--copy-controls-sha256", help=argparse.SUPPRESS)
+    p.add_argument("--release-validation-spec", help="Validate the staged policy replay before publication")
+    p.add_argument("--nn-homotypic-threshold", type=float, help="Tetraploid cutoff from the selected NN model")
     p.add_argument(
         "--figure-root", default="",
         help=("Physical directory for reconciliation figures. When omitted, "
               "retain the historical <final-root>/plots location."))
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--auto-apply", dest="auto_apply", action="store_true")
+    mode.add_argument("--review-only", dest="auto_apply", action="store_false")
+    p.set_defaults(auto_apply=None)
     p.add_argument("--output-root", required=True)
     return p.parse_args()
 
@@ -4831,6 +5814,11 @@ def _final_bool(value):
 def _final_na(value):
     value = clean(value)
     return value if value and value.upper() != "NAN" else "NA"
+
+
+def _final_resolved_droplet_state(preliminary):
+    """Preserve the resolved upstream state, never a proposal or warning flag."""
+    return clean(preliminary.get("reconciled_droplet_state")).upper() or "UNKNOWN"
 
 
 def _final_float(value):
@@ -4967,13 +5955,13 @@ def _final_write_transition_plot(path, transition_rows, subset_size):
         axis.set_axis_off()
     figure.suptitle(
         "Joint-supported held current-to-proposed identity transitions",
-        fontsize=13, fontweight="bold")
+        fontsize=13, fontweight="bold", y=0.99)
     figure.text(
-        0.5, 0.965,
+        0.5, 0.93,
         f"{subset_size:,} cells; displaying {len(displayed)} of "
         f"{len(transition_rows)} exact transitions",
         ha="center", va="top", fontsize=9)
-    figure.tight_layout(rect=(0, 0, 1, 0.94))
+    figure.tight_layout(rect=(0, 0, 1, 0.87))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(str(path) + ".tmp")
@@ -4982,42 +5970,329 @@ def _final_write_transition_plot(path, transition_rows, subset_size):
     os.replace(temporary, path)
 
 
-def _final_apply_three_state(row, evidence_mode, unknown_actions=None):
+FINAL_UID_SOURCE_FIELDS = tuple(
+    prefix + suffix
+    for prefix in ("current", "proposed")
+    for suffix in ("_uid", "_uid_candidates", "_uid_candidate_count", "_uid_resolution_status")
+)
+
+
+def _final_apply_uid_metadata(row, preliminary=None, local_meta=None):
+    """Restore UID metadata for the exported identity without changing its call."""
+    if preliminary:
+        source_identities = {
+            "current": clean(preliminary.get("current_refined_assignment"))
+                       or clean(preliminary.get("original_demux_assignment")),
+            "proposed": clean(preliminary.get("proposed_donor_genotype")),
+        }
+        for prefix, source in source_identities.items():
+            endpoint = canonical_genotype(row.get("comparison_current_assignment" if prefix == "current" else "nominated_proposal"))
+            if (endpoint and endpoint == canonical_genotype(source)
+                    and not clean(row.get(prefix + "_uid_resolution_status"))
+                    and clean(preliminary.get(prefix + "_uid_resolution_status"))):
+                for field in FINAL_UID_SOURCE_FIELDS:
+                    if field.startswith(prefix + "_"):
+                        row[field] = preliminary.get(field, "NA")
+
+    final = canonical_genotype(row.get("final_assignment", ""))
+    metadata_prefix = ("current" if final and final == canonical_genotype(row.get("comparison_current_assignment")) else
+                       "proposed" if final and final == canonical_genotype(row.get("nominated_proposal")) else "")
+    local_line = (local_meta or {}).get(final, {}) if final in clean(row.get("capture_expected_genotypes")).split("|") else {}
+    if local_meta is not None:
+        row["capture_line_uid_candidates"] = clean(local_line.get("uid_candidates")) or "NA"
+    physical = clean(row.get("reconciled_droplet_state"))
+    donor_only = release_masks_single_uid(row)
+    if physical != "SINGLE_CELL" or donor_only:
+        row["uid_or_uid_set"] = "NA"
+        row["uid_candidate_count"] = 0
+        row["uid_resolution_status"] = ("HISTORICAL_DONOR_RULED_OUT" if row.get("downstream_release_status") == RULED_OUT_DONOR_RELEASE
+                                        else "TECHNICAL_MULTIPLET_NO_SINGLE_UID" if physical == "TECHNICAL_MULTIPLET"
+                                        else "UNRESOLVED_BIOLOGICAL_PLOIDY" if donor_only and physical == "SINGLE_CELL"
+                                        else "UNRESOLVED_CELLULAR_ORIGIN")
+        return row
+    if metadata_prefix and clean(row.get(metadata_prefix + "_uid_resolution_status")):
+        row["uid_or_uid_set"] = (clean(row.get(metadata_prefix + "_uid")) or
+                                clean(row.get(metadata_prefix + "_uid_candidates")) or "NA")
+        row["uid_candidate_count"] = row.get(metadata_prefix + "_uid_candidate_count", "NA")
+        row["uid_resolution_status"] = row[metadata_prefix + "_uid_resolution_status"]
+    elif local_line:
+        row["uid_or_uid_set"] = clean(local_line.get("uid_candidates")) or "NA"
+        row["uid_candidate_count"] = local_line.get("uid_candidate_count", 0)
+        row["uid_resolution_status"] = local_line.get("uid_resolution_status", "NO_LIBRARY_METADATA_MATCH")
+    elif (local_meta is None and clean(row.get("capture_line_uid_candidates"))
+          and row.get("capture_line_uid_candidates") == row.get("uid_or_uid_set")):
+        # A subsequent assessment joins the immutable exported endpoint without the roster.
+        pass
+    elif canonical_genotype(row.get("preliminary_reconciled_assignment", "")) != final:
+        row["uid_or_uid_set"] = "NA"
+        row["uid_candidate_count"] = 0
+        row["uid_resolution_status"] = "UNRESOLVED_FINAL_IDENTITY_METADATA"
+    return row
+
+
+def _release_population_context(decisions_root):
+    """Read the exact-identity events and thresholds from the validated decisions."""
+    root = Path(decisions_root)
+    manifest = json.loads((root / "reconciliation_manifest.json").read_text())
+    from identity_reconciliation_common import DEFAULT_IDENTITY_POLICY, DEFAULT_IDENTITY_POLICY_SHA256
+    policy = _replay_policy() if _saved_replay() else manifest.get("decision_thresholds") or {}
+    if not policy and manifest.get("policy_sha256") == DEFAULT_IDENTITY_POLICY_SHA256:
+        policy = DEFAULT_IDENTITY_POLICY
+    thresholds = [(policy.get(name) if _saved_replay() else manifest.get(name, policy.get(name)))
+                  for name in ("event_min_cells", "unexpected_line_autoapply_min_cells")]
+    if any(value is None for value in thresholds):
+        raise ValueError(f"Validated decision manifest lacks the unexpected-identity population thresholds: {root}")
+    minimum, autoapply = map(int, thresholds)
+    if minimum < 1 or autoapply < minimum:
+        raise ValueError(f"Invalid unexpected-identity population thresholds: {minimum}, {autoapply}")
+    counts = {}
+    event_file = root / "all_libraries.identity_events.tsv"
+    if _saved_replay() and not event_file.is_file():
+        return counts, minimum, autoapply
+    with event_file.open(newline="") as stream:
+        records = csv.DictReader(stream, delimiter="\t")
+        required = {"event_scope", "library", "unexpected_component", "n_implicated_cells"}
+        if not required.issubset(records.fieldnames or ()):
+            raise ValueError(f"Exact-identity population columns missing in {event_file}")
+        for record in records:
+            if record["event_scope"] != "EXACT_IDENTITY":
+                continue
+            key = _final_library(record["library"]), canonical_genotype(record["unexpected_component"])
+            count = int(record["n_implicated_cells"])
+            if not all(key) or key in counts or count < 1:
+                raise ValueError(f"Invalid or duplicate exact-identity event {key} in {event_file}")
+            counts[key] = count
+    return counts, minimum, autoapply
+
+
+def _population_preliminary_member(source, evidence_mode):
+    """Reconstruct one robust member under the preliminary exact-event rule."""
+    if "_preliminary_population_member" in source:
+        return source["_preliminary_population_member"]
+    if (source.get("proposed_library_expected_status") == "EXPECTED"
+            or source.get("proposed_biological_admissibility") not in {
+                "SINGLET_IDENTITY_CANDIDATE", "BIOLOGICAL_SINGLE_CELL_ALLOWED"}):
+        return ""
+    current, proposal = _release_comparison(source)
+    evidence = derive_assay_adjudication(source, evidence_mode)
+    if evidence["supported_assignment"] != "PROPOSAL":
+        return ""
+    if (source.get("capture_ploidy_context") == "DIPLOID_ONLY"
+            and measured_doublet_proposal(current, proposal, source.get("occupancy_resolution_status"),
+                                         source.get("proposed_physical_state"), evidence)):
+        return ""
+    return proposal
+
+
+def _population_final_member(row, evidence_mode):
+    """Count the nominated biological endpoint once, using the cell's evidence before the mass gate."""
+    current, proposal = _release_comparison(row)
+    if clean(row.get("measured_endpoint_genotype")):
+        # Only the biological nominee that actually won can add a member to
+        # a new unexpected line. Each barcode is visited once before gating.
+        if _review_dispositions(row)[0] in {"PENDING", "LEAVE_UNRESOLVED", "KEEP_CURRENT", "ACCEPT_PROPOSAL"}:
+            return ""
+        winner = canonical_genotype(row["measured_endpoint_genotype"])
+        if direct_release_endpoint(row) != "MEASURED":
+            return ""
+        expected = {canonical_genotype(g) for g in clean(row.get("capture_expected_genotypes")).split("|")}
+        if winner in expected or (len(donor_components(winner)) == 1
+                                  and any(winner in donor_components(g) for g in expected)):
+            return ""
+        return winner
+    if not proposal or set(donor_components(current)) == set(donor_components(proposal)):
+        return ""
+    # The nomination and its biological admissibility are updated together when
+    # replay changes the endpoint. Technical or unmade mixtures cannot establish a line.
+    relation = clean(row.get("known_line_relationship")).split("|")
+    if not ({"GLOBAL_REAL_DONOR_LIBRARY_UNEXPECTED", "GLOBAL_REAL_LINE_LIBRARY_UNEXPECTED"} & set(relation)):
+        return ""
+    # A technical co-capture is excluded under the same measured rule used
+    # at release. Tentative occupancy in a tetraploid lane is only a warning.
+    occupancy = clean(row.get("occupancy_resolution_status")) or clean(row.get("occupancy_evidence_status"))
+    if (row.get("capture_ploidy_context") == "DIPLOID_ONLY" and
+            measured_doublet_proposal(current, proposal, occupancy, row.get("proposed_physical_state"),
+                                      derive_assay_adjudication(row, evidence_mode))):
+        return ""
+    cell_review, event_review = _review_dispositions(row)
+    if (cell_review in {"KEEP_CURRENT", "LEAVE_UNRESOLVED"}
+            or cell_review == "ACCEPT_PROPOSAL" and event_review in {"KEEP_CURRENT", "LEAVE_UNRESOLVED"}):
+        return ""
+    if DEMUX_BASELINE_RETENTION in clean(row.get("direct_comparison_warning")).split("|"):
+        return ""
+    reasons = _reason_tokens(row.get("preliminary_decision_reason_codes")) | _reason_tokens(row.get("decision_reason_codes"))
+    if reasons & {"SPECIES_CONTRADICTS_ALTERNATIVE", "MITOCHONDRIAL_SINGLET_CONFLICT",
+                  "UNMADE_DONOR_PAIR_NOT_BIOLOGICAL_SINGLE_CELL", "MULTI_DONOR_SIGNAL_REQUIRES_TECHNICAL_MULTIPLET_MODEL",
+                  "CANDIDATE_BIOLOGICAL_ADMISSIBILITY_UNAVAILABLE_OR_INVALID"}:
+        return ""
+    if ("PROPOSAL=CONTRADICTS" in clean(row.get("species_evidence_status")).split(";")
+            and row.get("rna_identity_evidence_state") not in {"INSUFFICIENT", "MISSING", "NOT_REQUESTED"}):
+        return ""
+    reason, _ = _three_state_review_reason(row, evidence_mode)
+    return "" if reason else proposal
+
+
+def _library_population_context(context, library, prior_members, final_rows, evidence_mode):
+    """Recount support once per barcode after replacing the preliminary evidence.
+
+    The historical event counts are not added to the new counts. A barcode
+    supported in both observations is one vote. A superseded or disqualified
+    observation ceases to support its former nominee.
+    """
+    signed, minimum, autoapply = context
+    initial_counts = Counter(g for g in prior_members.values() if g)
+    expected = {g: n for (lib, g), n in signed.items() if lib == library}
+    if initial_counts != expected:
+        differences = sum(initial_counts[g] != expected.get(g, 0) for g in initial_counts.keys() | expected.keys())
+        print(f"WARNING: {library}: {differences} historical exact-event counts differ from the "
+              "reconstructable preliminary evidence. Counting individually supported barcodes from "
+              "the complete library.", file=sys.stderr, flush=True)
+    final_counts = Counter()
+    seen = set()
+    for row in final_rows:
+        bc = clean(row.get("barcode"))
+        if row.get("library") != library or not bc or bc in seen or bc not in prior_members:
+            raise ValueError(f"Invalid final population evidence key: {library}/{bc}")
+        seen.add(bc)
+        # On a second replay the last gate's incumbent may differ from the
+        # authenticated current input. Test this publication's contrast.
+        row["incumbent_population_genotype"] = retention_incumbent(row)[0] or "NA"
+        member = _population_final_member(row, evidence_mode)
+        if member:
+            final_counts[library, member] += 1
+    if len(seen) != len(prior_members):
+        raise ValueError(f"{library}: incomplete cell set for exact population support")
+    return final_counts, minimum, autoapply
+
+
+def _bind_population_evidence(row, context):
+    counts, minimum, autoapply = context
+    library = row["library"]
+    current, proposal = _release_comparison(row)
+    incumbent = retention_incumbent(row)[0]
+    measured = canonical_genotype(row.get("measured_endpoint_genotype"))
+    for label, genotype in (("current", current), ("proposal", proposal), ("incumbent", incumbent),
+                            ("measured", measured)):
+        row[label + "_population_genotype"] = genotype or "NA"
+        row[label + "_population_support_cells"] = counts.get((library, genotype), 0)
+    row["unexpected_line_event_min_cells"] = minimum
+    row["unexpected_line_autoapply_min_cells"] = autoapply
+    return row
+
+
+def _attach_assessment_evidence(row, evidence):
+    """Pin the signed incumbent before replacing the direct evidence."""
+    evidence = evidence or {}
+    if evidence and not clean(row.get("predecessor_final_assignment")) and clean(row.get("final_assignment")):
+        row.update(zip(RETENTION_FIELDS, published_retention_incumbent(row)))
+        for field in PREDECESSOR_RELEASE_FIELDS:
+            row["predecessor_" + field] = row.get(field, "NA")
+    row.update({field: evidence.get(field, "NA") for field in DIRECT_FIELDS})
+    return row
+
+
+def _final_apply_assessed_state(row, evidence_mode, evidence, *, uid_metadata=None, local_meta=None,
+                                unknown_actions=None, culture_lookup=None):
+    _attach_assessment_evidence(row, evidence)
+    return _final_apply_three_state(row, evidence_mode, unknown_actions,
+                                    uid_metadata=uid_metadata, local_meta=local_meta, culture_lookup=culture_lookup)
+
+
+def _final_apply_three_state(row, evidence_mode, unknown_actions=None, uid_metadata=None, local_meta=None,
+                             culture_lookup=None):
     """Apply the primary decision before translating any legacy aliases."""
     action = (
         clean(row.get("preliminary_reconciliation_action"))
         or clean(row.get("reconciliation_final_action"))).upper()
     if reconciliation_action_class(action) == "UNKNOWN" and unknown_actions is not None:
         unknown_actions[action or "MISSING"] += 1
-    row.update(derive_three_state_assignment(row, evidence_mode))
+    previous_assessment_final = canonical_genotype(row.get("assessment_final_assignment"))
+    assessment_limitations = ""
+    has_assessment_provenance = "identity_limitations_before_assessment" in row
+    if has_assessment_provenance:
+        prior = clean(row.get("identity_limitations_before_assessment"))
+        combined = clean(row.get("identity_limitations"))
+        # Assessment appends its reasons to the complete decision text. An
+        # individual reason can itself contain a semicolon.
+        if not prior or prior == "NONE":
+            assessment_limitations = combined
+        elif combined.startswith(prior + "; "):
+            assessment_limitations = combined[len(prior) + 2:]
+    row.update(derive_three_state_assignment(row, evidence_mode, culture_lookup=culture_lookup))
+    if "current_physical_state" in row or "proposed_physical_state" in row:
+        from identity_reconciliation_common import released_physical_state, release_endpoint
+        row["reconciled_droplet_state"] = released_physical_state(row, row["final_assignment"], evidence_mode)
+        endpoint = release_endpoint(row, row["final_assignment"])
+        row["final_occupancy_status"] = (row.get("current_occupancy_status") if endpoint == "CURRENT"
+                else row.get("occupancy_evidence_status") if endpoint == "PROPOSAL" else None) or "UNKNOWN"
+    endpoint_changed = bool(previous_assessment_final and
+                            previous_assessment_final != canonical_genotype(row["final_assignment"]))
+    if endpoint_changed:
+        from identity_release_receipts import unavailable_replayed_assessment
+        row.update(unavailable_replayed_assessment(row["final_assignment"]))
     status = row["assignment_status"]
     row["legacy_review_reasons"] = (
         clean(row.get("legacy_review_reasons"))
         or clean(row.get("review_reasons")) or "NONE")
     row["review_reasons"] = (
-        row["review_reason"]
-        if status == ASSIGNMENT_STATUS_REVIEW else "NONE")
-    row["production_assignment_source"] = "THREE_STATE_FINAL_ASSIGNMENT"
-    row["downstream_exclusion_reason"] = (
-        row["review_reason"] if status == ASSIGNMENT_STATUS_REVIEW else "NONE")
-    row["application_state"] = (
-        "APPLIED" if status == ASSIGNMENT_STATUS_APPLIED else
-        "HELD_FOR_REVIEW" if status == ASSIGNMENT_STATUS_REVIEW else
-        "NOT_APPLIED")
-    row["application_reason"] = (
         row["review_reason"] if status == ASSIGNMENT_STATUS_REVIEW else
-        "THREE_STATE_CHANGE_APPLIED" if status == ASSIGNMENT_STATUS_APPLIED else
-        "FINE_NO_CHANGE")
-    row["interpreted_identity"] = row["final_assignment"]
+        (clean(row.get("review_reason")) or row["downstream_exclusion_reason"])
+        if row["review_required"] == "TRUE" else "NONE")
+    row["production_assignment_source"] = "THREE_STATE_FINAL_ASSIGNMENT"
+    # The shared adjudicator owns application and release states. Translating
+    # the display vocabulary must not erase pending changes or exclusions.
+    row["interpreted_identity"] = row["recommended_assignment"]
     row["scientific_recommendation"] = (
-        "USE_PROPOSAL" if status == ASSIGNMENT_STATUS_APPLIED else
         "UNRESOLVED" if status == ASSIGNMENT_STATUS_REVIEW else
-        "USE_CURRENT")
+        "USE_MEASURED_WINNER" if clean(row.get("measured_endpoint_genotype"))
+        and set(donor_components(row.get("recommended_assignment"))) == set(donor_components(row["measured_endpoint_genotype"])) else
+        "USE_PROPOSAL" if row["recommended_assignment"] != row["current_assignment"]
+        and canonical_genotype(row["recommended_assignment"]) else "USE_CURRENT")
+    if confirmed_doublet_proposal(row, evidence_mode):
+        row["interpreted_identity"] = row.get("technical_state")
+        row["scientific_recommendation"] = "EXCLUDE_TECHNICAL_MULTIPLET"
+    row["identity_disposition"] = (
+        "unresolved" if status == ASSIGNMENT_STATUS_REVIEW else
+        "corrected" if status == ASSIGNMENT_STATUS_APPLIED else "retained")
+    row["original_assignment"] = row.get("demux_original_assignment") or row["current_assignment"]
+    row["change_applied"] = "TRUE" if status == ASSIGNMENT_STATUS_APPLIED else "FALSE"
+    row["downstream_eligibility"] = row["downstream_release_status"]
+    # UID metadata follows the actually exported identity, never a held
+    # preliminary proposal. Old checkpoints without a matching join remain
+    # explicitly unresolved rather than borrowing another identity's UID.
+    _final_apply_uid_metadata(row, uid_metadata, local_meta)
+    limitations = [row.get("identity_evidence_limitations", "NONE")]
+    if status == ASSIGNMENT_STATUS_REVIEW:
+        limitations.append(row["review_reason"])
+    if row["downstream_release_status"].startswith("EXCLUDED"):
+        limitations.append("Excluded from downstream analysis: " + row["downstream_exclusion_reason"])
+    if row.get("reconciled_droplet_state") == "CELLULAR_ORIGIN_UNRESOLVED":
+        limitations.append("Cellular occupancy remains unresolved")
+    uid = clean(row.get("uid_resolution_status")).upper()
+    if any(token in uid for token in ("AMBIG", "MULTIPLE", "UNRESOLVED", "MISSING")):
+        limitations.append("Sample UID remains ambiguous or unavailable")
+    decision_limitations = "; ".join(dict.fromkeys(
+        value for value in limitations if value and value != "NONE")) or "NONE"
+    if has_assessment_provenance:
+        row["identity_limitations_before_assessment"] = decision_limitations
+    # Replay can update decision reasons without rescoring a still-identical
+    # final endpoint. Preserve only independently recorded assessment additions;
+    # obsolete decision reasons and assessments of a changed endpoint do not survive.
+    if endpoint_changed:
+        assessment_limitations = row["assessment_reason"]
+    row["identity_limitations"] = "; ".join(dict.fromkeys(
+        value for value in (decision_limitations, assessment_limitations) if value and value != "NONE")) or "NONE"
     row["recommendation_basis"] = "THREE_STATE_ASSIGNMENT_CONTRACT"
     review_scope = clean(row.get("review_record_scope")).upper()
     if review_scope not in {"CELL", "EVENT"}:
         row["review_disposition"] = (
             "PENDING" if status == ASSIGNMENT_STATUS_REVIEW else "NONE")
+    legacy_diploid_nn = row.get("diploid_support_basis") == "QC_PASS_HIGH_DIPLOID_NN"
+    align_final_origin(row)
+    if legacy_diploid_nn:
+        from identity_reconciliation_common import DIRECT_DIPLOID_ORIGIN_BASES, direct_diploid_origin
+        if row["biological_ploidy_basis"] in DIRECT_DIPLOID_ORIGIN_BASES:
+            row.update(direct_diploid_origin(row))
     row["final_schema_version"] = FINAL_SCHEMA_VERSION
     return row
 
@@ -5093,43 +6368,48 @@ def _final_write_line_changes_plot(path, applied_rows, review_rows):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    combined = []
-    for status, rows, target in (
-            (ASSIGNMENT_STATUS_APPLIED, applied_rows, "final_assignment"),
-            (ASSIGNMENT_STATUS_REVIEW, review_rows, "proposed_assignment")):
-        for row in rows:
-            if row["library"] != "ALL":
-                continue
-            combined.append({
-                "status": status,
-                "label": f"{row['current_assignment']} -> {row[target]}",
-                "n_cells": int(row["n_cells"]),
-            })
-    combined.sort(key=lambda row: (-row["n_cells"], row["status"], row["label"]))
-    displayed = combined[:30]
-    height = max(5.0, 0.38 * max(1, len(displayed)) + 2.0)
-    figure, axis = plt.subplots(figsize=(14, height))
-    if displayed:
-        positions = list(range(len(displayed)))
-        axis.barh(
-            positions, [row["n_cells"] for row in displayed],
-            color=["#2C7FB8" if row["status"] == ASSIGNMENT_STATUS_APPLIED
-                   else "#D98E32" for row in displayed])
-        axis.set_yticks(positions)
-        axis.set_yticklabels([row["label"] for row in displayed])
-        axis.invert_yaxis(); axis.set_xlabel("Cells")
-        axis.grid(axis="x", alpha=0.25)
-        for position, row in zip(positions, displayed):
-            axis.text(row["n_cells"], position,
-                      f" {row['n_cells']:,}  {row['status']}",
-                      va="center", fontsize=8)
-    else:
-        axis.text(0.5, 0.5, "No applied or review transitions",
-                  ha="center", va="center", transform=axis.transAxes)
-        axis.set_axis_off()
-    figure.suptitle("Exact identity line changes", fontsize=13,
-                    fontweight="bold")
-    figure.tight_layout(rect=(0, 0, 1, 0.96))
+    # Keep applied changes visible even when held proposals greatly outnumber
+    # them. Each panel has its own top-30 list and explicitly states its action.
+    panels = []
+    for title, rows, target, color, empty in (
+            ("Applied identity changes (CHANGE_APPLIED)", applied_rows,
+             "final_assignment", "#2C7FB8", "No applied changes"),
+            ("Held proposals — not applied (REVIEW_NEEDED)", review_rows,
+             "proposed_assignment", "#D98E32", "No held proposals")):
+        transitions = sorted(
+            (row for row in rows if row["library"] == "ALL"),
+            key=lambda row: (-int(row["n_cells"]),
+                             row["current_assignment"], row[target]))
+        panels.append((title, transitions[:30], len(transitions),
+                       target, color, empty))
+    heights = [max(2.8, 0.38 * len(rows) + 1.7)
+               for _, rows, _, _, _, _ in panels]
+    figure, axes = plt.subplots(
+        2, 1, figsize=(14, sum(heights) + 0.8),
+        gridspec_kw={"height_ratios": heights})
+    for axis, (title, rows, total, target, color, empty) in zip(axes, panels):
+        axis.set_title(f"{title}: displaying {len(rows)} of {total} transitions",
+                       fontsize=11, fontweight="bold", pad=12)
+        if rows:
+            positions = list(range(len(rows)))
+            counts = [int(row["n_cells"]) for row in rows]
+            axis.barh(positions, counts, color=color)
+            axis.set_yticks(positions)
+            axis.set_yticklabels([
+                f"{row['current_assignment']} -> {row[target]}" for row in rows])
+            axis.invert_yaxis()
+            axis.set_xlabel("Cells")
+            axis.grid(axis="x", alpha=0.25)
+            for position, count in zip(positions, counts):
+                axis.text(count, position, f" {count:,}",
+                          va="center", fontsize=8)
+        else:
+            axis.text(0.5, 0.5, empty, ha="center", va="center",
+                      transform=axis.transAxes)
+            axis.set_axis_off()
+    figure.suptitle("Applied identity changes and held proposals",
+                    fontsize=13, fontweight="bold", y=0.995)
+    figure.tight_layout(rect=(0, 0, 1, 0.97), h_pad=2.0)
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(str(path) + ".tmp")
     figure.savefig(temporary, format="png", dpi=180, bbox_inches="tight")
@@ -5140,18 +6420,21 @@ def _final_tsv_writer(stack, path, fields):
     path = Path(path); path.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(str(path) + ".tmp")
     handle = stack.enter_context(
-        gzip.open(temporary, "wt", newline="") if str(path).endswith(".gz")
+        gzip.open(temporary, "wt", compresslevel=1, newline="") if str(path).endswith(".gz")
         else open(temporary, "w", encoding="utf-8", newline=""))
-    writer = csv.DictWriter(
-        handle, fieldnames=list(fields), delimiter="\t", lineterminator="\n",
-        extrasaction="ignore")
-    writer.writeheader()
+    writer = csv.writer(handle, delimiter="\t", lineterminator="\n")
+    writer.writerow(fields)
     return writer, temporary, path
+
+
+def _final_assignment_line(barcode, genotype, score):
+    assignment_type = "D" if genotype.startswith("M{") or len(donor_components(genotype)) >= 2 else "S"
+    return "\t".join(map(format_value, (barcode, genotype, assignment_type, score))) + "\n"
 
 
 def _final_write_three_state_products(
         rows, ledger_fields, output_root, assignments_root, libraries,
-        demux_by_library):
+        demux_by_library, render_plots=True):
     """Write all primary products and assignments in one streaming pass."""
     output_root = Path(output_root)
     assignments_root = Path(assignments_root)
@@ -5161,6 +6444,7 @@ def _final_write_three_state_products(
     joint_review_counts = Counter()
     joint_review_ploidy_not_applicable = Counter()
     primary_review_reason_counts = defaultdict(Counter)
+    review_required_counts = Counter()
     preliminary_to_final_changes = Counter()
     seen = {library: set() for library in libraries}
     unknown_actions = Counter()
@@ -5191,12 +6475,25 @@ def _final_write_three_state_products(
             ledger_fields)
         replacements.append((tmp, path))
         assignment_handles = {}
+        eligible_handles, single_handles = {}, {}
+        eligible_cells, single_cells = {}, {}
+        eligible_cell_fields = list(dict.fromkeys(list(ledger_fields) + ["library_id", "reconciled_donor_genotype", "reconciled_droplet_state", "reconciled_uid", "uid_candidate_count", "uid_resolution_status"]))
         for library in libraries:
             path = assignments_root / f"{library}.reconciled.assignments"
             temporary = Path(str(path) + ".tmp")
             assignment_handles[library] = stack.enter_context(
                 open(temporary, "w", encoding="utf-8", newline=""))
             replacements.append((temporary, path))
+            for suffix, assignments, cells in (
+                    ("downstream_eligible", eligible_handles, eligible_cells),
+                    ("confirmed_single_cell", single_handles, single_cells)):
+                target = assignments_root / f"{library}.{suffix}.assignments"
+                temp = Path(str(target) + ".tmp")
+                assignments[library] = stack.enter_context(open(temp, "w", encoding="utf-8", newline=""))
+                replacements.append((temp, target))
+                cells[library], temp, target = _final_tsv_writer(stack,
+                    assignments_root / f"{library}.{suffix}_cells.tsv.gz", eligible_cell_fields)
+                replacements.append((temp, target))
 
         n_rows = 0
         for row in rows:
@@ -5225,13 +6522,28 @@ def _final_write_three_state_products(
             proposal = canonical_genotype(row.get("proposed_assignment", ""))
             final = canonical_genotype(row.get("final_assignment", ""))
             if not current or not final:
-                raise ValueError(
-                    f"missing current/final assignment: {library}/{barcode}")
+                if not (status == ASSIGNMENT_STATUS_REVIEW and
+                        clean(row.get("downstream_release_status")) == "EXCLUDED_NO_PRODUCTION_ASSIGNMENT"):
+                    raise ValueError(f"missing current/final assignment without explicit exclusion: {library}/{barcode}")
+                # Keep the barcode even when no valid biological call exists.
+                # Such cells never enter the downstream-eligible export.
+                current = current or "NA"
+                final = final or "NA"
 
-            primary.writerow({field: format_value(row.get(field, ""))
-                              for field in FINAL_PRIMARY_ASSIGNMENT_FIELDS})
-            legacy.writerow({field: format_value(row.get(field, ""))
-                             for field in FINAL_DOWNSTREAM_SAFE_FIELDS})
+            primary.writerow([format_value(row.get(field)) for field in FINAL_PRIMARY_ASSIGNMENT_FIELDS])
+            legacy.writerow([format_value(row.get(field)) for field in FINAL_DOWNSTREAM_SAFE_FIELDS])
+            in_review_queue = row.get("review_required") == "TRUE"
+            if in_review_queue or status == ASSIGNMENT_STATUS_REVIEW:
+                ledger_values = [format_value(row.get(field)) for field in ledger_fields]
+                if in_review_queue:
+                    review_queue.writerow(ledger_values)
+                    review.writerow([format_value(row.get(field)) for field in FINAL_REVIEW_NEEDED_FIELDS])
+                    reason = clean(row.get("review_reasons")) or clean(row.get("review_reason")) or "Unspecified review"
+                    for scope in (library, "ALL"):
+                        review_required_counts[scope] += 1
+                        primary_review_reason_counts[scope][reason] += 1
+                if status == ASSIGNMENT_STATUS_REVIEW:
+                    held.writerow(ledger_values)
             status_counts[library][status] += 1
             status_counts["ALL"][status] += 1
             preliminary = canonical_genotype(
@@ -5243,15 +6555,6 @@ def _final_write_three_state_products(
                 applied_counts[(library, current, final)] += 1
                 applied_counts[("ALL", current, final)] += 1
             elif status == ASSIGNMENT_STATUS_REVIEW:
-                reason = clean(row.get("review_reason")) or "Unspecified review"
-                primary_review_reason_counts[library][reason] += 1
-                primary_review_reason_counts["ALL"][reason] += 1
-                review.writerow({field: format_value(row.get(field, ""))
-                                 for field in FINAL_REVIEW_NEEDED_FIELDS})
-                review_queue.writerow({field: format_value(row.get(field, ""))
-                                       for field in ledger_fields})
-                held.writerow({field: format_value(row.get(field, ""))
-                               for field in ledger_fields})
                 review_counts[(library, current, proposal)] += 1
                 review_counts[("ALL", current, proposal)] += 1
                 if _final_joint_supported_held(row):
@@ -5266,14 +6569,30 @@ def _final_write_three_state_products(
             if barcode not in demux:
                 raise ValueError(
                     f"three-state barcode is absent from demux: {library}/{barcode}")
-            assignment_type = (
-                "D" if final.startswith("M{")
-                or len(donor_components(final)) >= 2 else "S")
             score = clean(demux[barcode].get("score")) or "NA"
-            assignment_handles[library].write("\t".join((
-                format_value(barcode), format_value(final),
-                format_value(assignment_type), format_value(score),
-            )) + "\n")
+            assignment_line = _final_assignment_line(barcode, final, score)
+            assignment_handles[library].write(assignment_line)
+            if clean(row.get("downstream_release_status")) == "READY":
+                donor = canonical_genotype(row.get("released_donor_identity", ""))
+                capture_donor_release = row.get("final_schema_version") in CAPTURE_DONOR_RELEASE_SCHEMAS
+                if not donor and not capture_donor_release:
+                    donor = final  # Historical, already-published READY row
+                if not donor:
+                    raise ValueError(f"READY cell has no released donor: {library}/{barcode}")
+                released_line = _final_assignment_line(barcode, donor, score)
+                eligible_handles[library].write(released_line)
+                released = dict(row)
+                released.update(library_id=library, reconciled_donor_genotype=donor,
+                    reconciled_droplet_state=row.get("reconciled_droplet_state", "UNKNOWN"),
+                    reconciled_uid=row.get("uid_or_uid_set", "NA"))
+                eligible_cells[library].writerow([format_value(released.get(field))
+                                                  for field in eligible_cell_fields])
+                if (released["reconciled_droplet_state"] == "SINGLE_CELL"
+                        and (not capture_donor_release
+                             or row.get("donor_release_basis") == "SUPPORTED_ENDPOINT")):
+                    single_handles[library].write(released_line)
+                    single_cells[library].writerow([format_value(released.get(field))
+                                                    for field in eligible_cell_fields])
 
         if not n_rows:
             raise ValueError("three-state final-cell ledger is empty")
@@ -5350,16 +6669,20 @@ def _final_write_three_state_products(
         str(output_root /
             "identity_reconciliation_joint_supported_held_transitions.tsv"),
         joint_legacy, FINAL_TRANSITION_FIELDS)
-    _final_write_transition_plot(
-        _final_figure_root(output_root) /
-        "identity_reconciliation_joint_supported_held_transitions.png",
-        joint_legacy, joint_total)
-    _final_write_assignment_status_plot(
-        _final_figure_root(output_root) / "identity_assignment_status.png",
-        status_rows)
-    _final_write_line_changes_plot(
-        _final_figure_root(output_root) / "identity_line_changes.png",
-        applied_rows, review_rows)
+    if render_plots:
+        try:
+            _final_write_transition_plot(
+                _final_figure_root(output_root) /
+                "identity_reconciliation_joint_supported_held_transitions.png",
+                joint_legacy, joint_total)
+            _final_write_assignment_status_plot(
+                _final_figure_root(output_root) / "identity_assignment_status.png",
+                status_rows)
+            _final_write_line_changes_plot(
+                _final_figure_root(output_root) / "identity_line_changes.png",
+                applied_rows, review_rows)
+        except Exception as exc:
+            print(f"WARNING: final tables were published, but optional figures failed: {exc}", file=sys.stderr)
     return {
         "n_rows": n_rows,
         "status_counts": status_counts,
@@ -5369,6 +6692,7 @@ def _final_write_three_state_products(
         "joint_review_ploidy_not_applicable":
             joint_review_ploidy_not_applicable,
         "primary_review_reason_counts": primary_review_reason_counts,
+        "review_required_counts": review_required_counts,
         "preliminary_to_final_changes": preliminary_to_final_changes,
         "unknown_actions": unknown_actions,
     }
@@ -5673,13 +6997,82 @@ def _final_resume_checkpoint_available(
         for path in completion)
 
 
+from validate_identity_reconciliation import (
+    REPLAY_EVIDENCE_FILE as REPLAY_EVIDENCE, REPLAY_EVIDENCE_FIELDS, replay_endpoint_digest)
+
+
+def _join_replay_evidence(row, evidence_for_row, records):
+    previous = canonical_genotype(row.get("nominated_proposal")) or canonical_genotype(row.get("comparison_current_assignment"))
+    evidence = dict(evidence_for_row(row))
+    original = evidence.pop("_original_nomination", previous) or "NA"
+    proposal = canonical_genotype(evidence.get("nominated_proposal")) or canonical_genotype(row.get("comparison_current_assignment"))
+    if proposal != previous:
+        # Only evidence measured on the saved pair can be carried forward.
+        for field in (*FINAL_AMBIENT_FIELDS, "event_id", "event_identity_evidence_disposition",
+                "metadata_event_status", "metadata_amendment_proposal", "library_exchange_status",
+                "event_review_scope", "event_review_disposition", "axis_candidate_a_assignment",
+                "axis_candidate_b_assignment", "axis_pair_relationship_to_current_proposal", "candidate_axis_exclusion_reason",
+                "nuclear_warning_reasons", "cell_exception_reasons", "legacy_review_reasons",
+                "review_disposition", "review_rationale", "review_scope", "review_record_scope", "review_record_target"):
+            row[field] = "NA"
+        row.update(candidate_axis_scope_status="UNAVAILABLE", nuclear_reconciliation_status="NUCLEAR_UNAVAILABLE")
+        row["review_evidence_sha256"] = _final_review_digest([row["library"],row["barcode"],previous,proposal,evidence])
+    row.update(evidence)
+    records.append(dict(library=row["library"], barcode=row["barcode"], previous_proposal=original,
+                        nominated_proposal=proposal or "NA", donor_challenger_status=row["donor_challenger_status"],
+                        native_evidence_sha256=replay_endpoint_digest(row)))
+
+
+def _capture_row_groups(rows, library_sizes):
+    """Stream complete captures. Spill only a ledger with interleaved captures."""
+    if library_sizes is None:
+        for library, group in groupby(rows, key=lambda r: r["library"]):
+            yield library, list(group)
+        return
+    collected = Counter()
+    completed = set()
+    partial = {}
+    with ExitStack() as files:
+        for library, group in groupby(rows, key=lambda r: r["library"]):
+            batch = list(group)
+            collected[library] += len(batch)
+            if library not in library_sizes or collected[library] > library_sizes[library]:
+                raise ValueError(f"Extra rows or unexpected capture in release ledger: {library}")
+            if collected[library] < library_sizes[library]:
+                if library not in partial:
+                    partial[library] = files.enter_context(TemporaryFile(dir=os.environ.get("SLURM_TMPDIR")))
+                pickle.dump(batch, partial[library], protocol=pickle.HIGHEST_PROTOCOL)
+                continue
+            if library in partial:
+                fh = partial.pop(library)
+                end = fh.tell()
+                fh.seek(0)
+                buffered = []
+                while fh.tell() < end:
+                    buffered.extend(pickle.load(fh))
+                fh.close()
+                buffered.extend(batch)
+                batch = buffered
+            completed.add(library)
+            yield library, batch
+    if completed != {lib for lib, n in library_sizes.items() if n}:
+        raise ValueError("Final ledger has incomplete capture barcode coverage")
+
+
 def _final_upgrade_checkpoint_ledger(
-        ledger, evidence_mode, run_id="", destination=None):
+        ledger, evidence_mode, run_id="", destination=None, application_mode="",
+        resolved_droplet_states=None, challenger_evidence=None, observe=None, publish_products=None,
+        decision_source=None, evidence_records=None, local_meta=None, direct_source=None,
+        population_context=None, library_sizes=None, cultures=None, decisions_root=None):
     iterator = iter_tsv(str(ledger))
     try:
         first = next(iterator)
     except StopIteration:
         raise ValueError("checkpoint final-cell ledger is empty")
+    # Historical checkpoints cannot supply cassette-aware source annotations retroactively.
+    if not set(SOURCE_FIELDS).issubset(first):
+        raise ValueError("Saved final ledger predates the current diploid origin fields. "
+                         "Rebuild final evidence from validated current decisions.")
     required = {
         "library", "barcode", "comparison_current_assignment",
         "nominated_proposal", "preliminary_reconciliation_action",
@@ -5698,33 +7091,95 @@ def _final_upgrade_checkpoint_ledger(
             "checkpoint ledger lacks three-state evidence fields: "
             + ", ".join(missing))
     fields = list(first)
+    for field in FINAL_ASSESSMENT_FIELDS:
+        if field not in fields:
+            fields.append(field)
     for field in (
-            *THREE_STATE_ASSIGNMENT_FIELDS,
+            *THREE_STATE_ASSIGNMENT_FIELDS, *RELEASE_POLICY_FIELDS,
+            *FINAL_UID_SOURCE_FIELDS, *OCCUPANCY_FIELDS, *("current_" + name for name in OCCUPANCY_FIELDS),
             "production_assignment", "downstream_release_status",
             *DOWNSTREAM_SAFE_ASSIGNMENT_FIELDS, "review_required",
             "production_assignment_source", "downstream_exclusion_reason",
             "application_state", "application_reason",
             "interpreted_identity", "scientific_recommendation",
             "recommendation_basis", "legacy_review_reasons", "run_id",
-            "final_schema_version"):
+            "final_schema_version", "reconciled_droplet_state"):
         if field not in fields:
             fields.append(field)
     unknown_actions = Counter()
+    first_schema = clean(first.get("final_schema_version"))
+
+    def prepare(row):
+        schema = clean(row.get("final_schema_version"))
+        if not _saved_replay() and (schema not in FINAL_RESUMABLE_SCHEMA_VERSIONS or schema != first_schema):
+            raise ValueError(f"Unsupported or mixed checkpoint schema for {row['library']}/{row['barcode']}: {schema}")
+        row.update(zip(RETENTION_FIELDS, published_retention_incumbent(row)))
+        for field in PREDECESSOR_RELEASE_FIELDS:
+            row["predecessor_" + field] = row.get(field, "NA")
+        if application_mode:
+            row["application_mode"] = application_mode
+        preliminary = decision_source(row["library"], row["barcode"]) if decision_source else None
+        if challenger_evidence:
+            _join_replay_evidence(row, challenger_evidence, evidence_records if evidence_records is not None else [])
+        if preliminary:
+            for field in (*CAPTURE_RELEASE_FIELDS, *NN_RELEASE_FIELDS, "nn_supported_ploidy", *SOURCE_FIELDS):
+                row[field] = preliminary[field]
+            row["explicit_multiplet_evidence"] = preliminary.get("explicit_multiplet_evidence", "NA")
+            if not clean(row.get("reconciled_droplet_state")):
+                row["reconciled_droplet_state"] = preliminary["reconciled_droplet_state"]
+        if resolved_droplet_states is not None:
+            key = (_final_library(row.get("library")), clean(row.get("barcode")))
+            if key not in resolved_droplet_states:
+                raise ValueError(
+                    "checkpoint cell has no upstream resolved droplet state: "
+                    f"{key[0]}/{key[1]}")
+            # A legacy source may omit this column. Absence is not new
+            # evidence against an existing resolved state; explicit
+            # UNKNOWN, however, is an upstream state and is preserved.
+            if clean(resolved_droplet_states[key]):
+                row["reconciled_droplet_state"] = resolved_droplet_states[key]
+        row["reconciled_droplet_state"] = _final_resolved_droplet_state(row)
+        direct = direct_source(row) if direct_source else {field: row.get(field, "NA") for field in DIRECT_FIELDS}
+        _attach_assessment_evidence(row, direct)
+        return preliminary
 
     def transformed():
-        for row in chain((first,), iterator):
-            schema = clean(row.get("final_schema_version"))
-            if schema not in FINAL_RESUMABLE_SCHEMA_VERSIONS:
-                raise ValueError(
-                    "checkpoint ledger schema is not resumable: "
-                    f"{row.get('library')}/{row.get('barcode')}={schema}")
-            updated = _final_apply_three_state(
-                row, evidence_mode, unknown_actions)
-            if run_id:
-                updated["run_id"] = run_id
-            yield updated
+        for library, batch in _capture_row_groups(chain((first,), iterator), library_sizes):
+            print(f"IDENTITY_FINALIZE replaying {library}", flush=True)
+            lookup = origin_lookup(cultures, library) if cultures is not None else None
+            sources = {row["barcode"]: prepare(row) for row in batch}
+            if decisions_root:
+                from identity_measured_endpoint import bind_rows, measure_endpoints
+                bind_rows(batch, measure_endpoints(decisions_root, library, batch, reuse=True))
+            if population_context is not None:
+                prior = {bc: _population_preliminary_member(source, evidence_mode) for bc, source in sources.items()}
+                local_population = _library_population_context(population_context, library, prior, batch, evidence_mode)
+            for row in batch:
+                if population_context is not None:
+                    _bind_population_evidence(row, local_population)
+                assessed_endpoint = canonical_genotype(row.get("assessment_final_assignment"))
+                updated = _final_apply_three_state(row, evidence_mode, unknown_actions=unknown_actions,
+                    uid_metadata=sources[row["barcode"]], local_meta=(local_meta or {}).get(library), culture_lookup=lookup)
+                if observe:
+                    observe(updated, assessed_endpoint)
+                if run_id:
+                    updated["run_id"] = run_id
+                yield updated
 
-    write_tsv(str(destination or ledger), transformed(), fields)
+    with ExitStack() as stack:
+        writer, temporary, target = _final_tsv_writer(stack, destination or ledger, fields)
+
+        def staged_rows():
+            for row in transformed():
+                writer.writerow([format_value(row.get(field)) for field in fields])
+                yield row
+
+        if publish_products is None:
+            for _ in staged_rows():
+                pass
+        else:
+            metrics = publish_products(staged_rows(), fields)
+    os.replace(temporary, target)
     if unknown_actions:
         print(
             "WARNING: unknown reconciliation actions were safely retained for "
@@ -5732,26 +7187,73 @@ def _final_upgrade_checkpoint_ledger(
                 f"{action}={unknown_actions[action]}"
                 for action in sorted(unknown_actions, key=natural_key)),
             file=sys.stderr)
-    return fields
+    return fields if publish_products is None else metrics
 
 
-def _final_resume_from_checkpoint(
-        args, library_numbers, libraries, output_root, assignments_root):
-    ledger = output_root / "identity_reconciliation_final_cells.tsv.gz"
-    staged_ledger = output_root / (
-        ".identity_reconciliation_final_cells.v8_replay.tsv.gz")
-    demux_by_library = {
-        library: read_assignments(
-            demux_prefix(args.demux_root, number) + ".assignments")
-        for number, library in zip(library_numbers, libraries)
-    }
-    ledger_fields = _final_upgrade_checkpoint_ledger(
-        ledger, args.evidence_mode, args.run_id, staged_ledger)
-    metrics = _final_write_three_state_products(
-        iter_tsv(str(staged_ledger)), ledger_fields, output_root,
-        assignments_root,
-        libraries, demux_by_library)
+def _decision_roster_root(manifest):
+    measured = manifest.get("input_generations", {}).get("measurements", {})
+    paths = [Path(name) for name in measured if Path(name).name == "library_expected_genotypes.tsv"]
+    if len(paths) != 1:
+        raise ValueError("A unique recorded capture roster is required to release ploidy by library")
+    return paths[0].parent
 
+
+def _replay_culture_context(metadata_root, manifest, libraries, *, require_recorded=True):
+    workbook, status = resolve_culture_workbook(metadata_root)
+    if workbook is None:
+        measurements = manifest.get("input_generations", {}).get("measurements", {})
+        for filename, stamp in measurements.items():
+            if Path(filename).suffix.lower() in (".xlsx", ".xlsm") and stamp and stamp[-1] is not None:
+                workbook, status = resolve_culture_workbook(metadata_root, filename)
+                if workbook:
+                    break
+    if require_recorded and not workbook and str(manifest.get("capture_workbook_status", "")).startswith("VERIFIED_"):
+        raise ValueError(f"Previously verified capture allocation workbook unavailable for replay: {status}")
+    cultures = load_culture_context(workbook, libraries)
+    if require_recorded and cultures.problem and manifest.get("capture_workbook_parse") == "OK":
+        raise ValueError(f"Cannot read previously verified capture allocations: {cultures.problem}")
+    return cultures
+
+
+def _assessment_release_metadata(decisions_root, *, require_recorded=False):
+    manifest = json.loads((Path(decisions_root) / "reconciliation_manifest.json").read_text())
+    root = _decision_roster_root(manifest)
+    return manifest, metadata_map(root), _replay_culture_context(root, manifest, manifest["libraries"],
+                                                                 require_recorded=require_recorded)
+
+
+def _replay_decision_inputs(args):
+    manifest = json.loads((Path(args.decisions_root) / "reconciliation_manifest.json").read_text())
+    confidence = getattr(args, "nn_homotypic_threshold", None)
+    if confidence is None:
+        confidence = (_replay_policy()["nn_homotypic_prob_tet"] if _saved_replay()
+                      else published_nn_confidence(manifest))
+    if _saved_replay():
+        manifest["event_min_cells"] = int(_replay_policy()["event_min_cells"])
+    root = _decision_roster_root(manifest)
+    cultures = _replay_culture_context(root, manifest, manifest["libraries"])
+    return manifest, _validated_nn_threshold(confidence), metadata_map(root), cultures
+
+
+def _policy_capture_decisions(decisions_root, library, local_meta, cultures, confidence, evidence_mode, min_cells):
+    from occupancy_diploid_origin import replay_capture_origins
+    path = Path(decisions_root) / f"{library}.reconciled_cells.tsv.gz"
+    rows = list(iter_tsv(str(path)))
+    keys = [row["barcode"] for row in rows]
+    if (not keys or len(set(keys)) != len(keys) or any(not b for b in keys)
+            or any(row["library"] != library for row in rows)):
+        raise ValueError(f"Duplicate, missing or cross-capture preliminary decision in {path}")
+    roster = capture_release_fields(capture_roster(library, keys, local_meta.get(library, {})))
+    for row in rows:
+        row["_preliminary_population_member"] = _population_preliminary_member(row, evidence_mode)
+        row.update(roster)
+        row["nn_supported_ploidy"] = nn_supported_ploidy(row, confidence)
+        row["release_nn_tetraploid_min"] = confidence
+    replay_capture_origins(rows, library, cultures, confidence, evidence_mode, min_cells)
+    return rows
+
+
+def _final_update_run_summary(output_root, libraries, metrics):
     run_summary_path = output_root / "identity_reconciliation_run_summary.tsv"
     run_summary = read_tsv(str(run_summary_path))
     if not run_summary:
@@ -5783,7 +7285,7 @@ def _final_resume_from_checkpoint(
         row["review_needed_cells"] = counts[ASSIGNMENT_STATUS_REVIEW]
         row["three_state_status_counts"] = ";".join(
             f"{status}:{counts[status]}" for status in ASSIGNMENT_STATUSES)
-        row["review_required_cells"] = counts[ASSIGNMENT_STATUS_REVIEW]
+        row["review_required_cells"] = metrics["review_required_counts"][library]
         reason_counts = metrics["primary_review_reason_counts"][library]
         row["review_reason_counts"] = ";".join(
             f"{reason}:{reason_counts[reason]}"
@@ -5803,16 +7305,135 @@ def _final_resume_from_checkpoint(
         raise ValueError(
             "checkpoint run summary does not represent all selected libraries")
     write_tsv(str(run_summary_path), run_summary, summary_fields)
-    # Commit the authoritative ledger last.  If product generation is
-    # interrupted, the completed v7/v8 source remains available for a clean
-    # checkpoint-only replay on the next run.
-    os.replace(staged_ledger, ledger)
+
+
+def _final_resume_from_checkpoint(
+        args, library_numbers, libraries, output_root, assignments_root):
+    from final_identity_assessment import _update_projection
+    from identity_release_receipts import refresh_replayed_assessment
+    ledger = output_root / "identity_reconciliation_final_cells.tsv.gz"
+    staged_ledger = output_root / (
+        ".identity_reconciliation_final_cells.v8_replay.tsv.gz")
+    demux_by_library = {
+        library: read_assignments(
+            demux_prefix(args.demux_root, number) + ".assignments")
+        for number, library in zip(library_numbers, libraries)
+    }
+    manifest, nn_confidence, local_meta, cultures = _replay_decision_inputs(args)
+    source_library, source_rows = None, {}
+    source_fields = tuple(dict.fromkeys((*SOURCE_FIELDS, *CAPTURE_RELEASE_FIELDS, *NN_RELEASE_FIELDS,
+        *FINAL_UID_SOURCE_FIELDS, "explicit_multiplet_evidence", "current_refined_assignment", "original_demux_assignment",
+        "proposed_donor_genotype", "reconciled_droplet_state", "nn_supported_ploidy", "_preliminary_population_member")))
+
+    def decision_source(library, barcode):
+        nonlocal source_library, source_rows
+        if library != source_library:
+            source_rows.clear()
+            rows = _policy_capture_decisions(args.decisions_root, library, local_meta, cultures,
+                    nn_confidence, args.evidence_mode, int(manifest["event_min_cells"]))
+            source_rows = {r["barcode"]: tuple(r.get(f, "NA") for f in source_fields) for r in rows}
+            source_library = library
+        if barcode not in source_rows:
+            raise ValueError(f"No preliminary decision for {library}/{barcode}")
+        return dict(zip(source_fields, source_rows[barcode]))
+    projections = {}
+    invalidated = defaultdict(dict)
+    evidence_records = []
+    prior_overlay_path = output_root / REPLAY_EVIDENCE
+    policy_only = getattr(args, "release_policy_only_replay", False)
+    if not _saved_replay() and not policy_only and prior_overlay_path.exists():
+        prior_overlay = {(r["library"], r["barcode"]): r for r in iter_tsv(str(prior_overlay_path))}
+    else:
+        prior_overlay = {}
+
+    prior_review_outcomes = Counter()
+
+    def observe(row, assessed_endpoint):
+        library, barcode = row["library"], row["barcode"]
+        final = canonical_genotype(row["final_assignment"])
+        if row.get("predecessor_assignment_status") == ASSIGNMENT_STATUS_REVIEW:
+            prior_review_outcomes[row["assignment_status"]] += 1
+        _update_projection(projections, library, barcode, row["final_assignment"], row["current_assignment"])
+        if assessed_endpoint and assessed_endpoint != final:
+            invalidated[library][barcode] = final
+
+    def publish_products(rows, fields):
+        return _final_write_three_state_products(
+            rows, fields, output_root, assignments_root, libraries, demux_by_library)
+
+    from final_identity_assessment import replay_direct_evidence
+    with TemporaryDirectory(prefix="identity-donor-replay-", dir=os.environ.get("SLURM_TMPDIR")) as temporary:
+        reader = direct_source = None
+        source_aggregate = getattr(args, "replay_source_aggregate", None)
+        if getattr(args, "reuse_published_direct", False) and not _saved_replay():
+            print("Reusing the published per-cell donor comparisons for release replay.", flush=True)
+            def direct_source(row):
+                fields = {name: row[name] for name in DIRECT_FIELDS}
+                if clean(fields["direct_comparison_tested"]):
+                    args.direct_replay_evaluated = True
+                return fields
+        elif source_aggregate and (source_aggregate / "final_identity_assessment_inputs.json").is_file():
+            reader = replay_direct_evidence(source_aggregate, target_scope=getattr(args, "donor_repair_scope", None),
+                                            target_root=getattr(args, "donor_repair_identity_root", None),
+                                            copy_controls=getattr(args, "release_copy_controls", None),
+                                            previous_copy_libraries=getattr(args, "previous_copy_libraries", ()),
+                                            **({"source_seal": args.replay_source_seal,
+                                                "extra_requests": args.replay_extra_requests} if _saved_replay() else {}))
+            reader.prepare(libraries, Path(temporary), args.workers)
+            direct_lib, direct_rows = None, {}
+
+            def direct_source(row):
+                nonlocal direct_lib, direct_rows
+                if row["library"] != direct_lib:
+                    direct_lib = row["library"]
+                    direct_rows = reader(direct_lib)
+                evidence = direct_rows.get(row["barcode"], {})
+                if clean(evidence.get("direct_comparison_tested")):
+                    args.direct_replay_evaluated = True
+                return evidence
+        prepared = getattr(args, "replay_prepared_captures", None)
+        if not policy_only and args.workers > 1 and prepared is None:
+            prepared = Path(temporary)
+            sources = _replay_decision_sources(args)
+            compute = partial(_prepare_replay_capture, args=args, sources=sources, directory=prepared)
+            workers = min(args.workers, len(library_numbers))
+            print(f"Re-evaluating saved donor and occupancy evidence for {len(library_numbers)} libraries with {workers} workers", flush=True)
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                for _ in pool.map(compute, library_numbers):
+                    pass
+        challenger_evidence = None if policy_only else _release_replay_challengers(
+            args, prepared, prior_nominations=prior_overlay, ledger=ledger)
+        if policy_only:
+            print("Releasing identities from the published donor comparisons and saved per-cell ploidy scores.", flush=True)
+        metrics = _final_upgrade_checkpoint_ledger(
+            ledger, args.evidence_mode, args.run_id, staged_ledger,
+            "AUTO_APPLY" if args.auto_apply is True else "REVIEW_ONLY" if args.auto_apply is False else "",
+            challenger_evidence=challenger_evidence, observe=observe, publish_products=publish_products,
+            decision_source=decision_source, evidence_records=evidence_records, local_meta=local_meta, cultures=cultures,
+            decisions_root=args.decisions_root, direct_source=direct_source,
+            population_context=_release_population_context(args.decisions_root),
+            library_sizes={lib: len(rows) for lib, rows in demux_by_library.items()})
+        if prior_overlay:
+            raise ValueError("Published endpoint attestations include cells absent from the replay ledger")
+        if not policy_only:
+            write_tsv(str(prior_overlay_path), evidence_records, REPLAY_EVIDENCE_FIELDS)
+
+        _final_update_run_summary(output_root, libraries, metrics)
+        os.replace(staged_ledger, ledger)
+        refresh_replayed_assessment(output_root, {lib: digest.hexdigest() for lib, digest in projections.items()},
+                                    invalidated, direct_records=reader)
+    if any(invalidated.values()) and getattr(args, "replay_assessment_figure_present", False):
+        from final_identity_assessment import render_assessment
+        render_assessment(ledger, Path(args.figure_root), libraries)
 
     counts = metrics["status_counts"]["ALL"]
+    if prior_review_outcomes:
+        print(f"Previously under review ({sum(prior_review_outcomes.values()):,} cells): "
+              + ", ".join(f"{status}={prior_review_outcomes[status]:,}" for status in ASSIGNMENT_STATUSES),
+              flush=True)
     print(
         "IDENTITY_FINALIZE: resumed from the completed final-cell evidence "
-        f"checkpoint; streamed {metrics['n_rows']} rows without recomputing "
-        "evidence joins; " + ", ".join(
+        f"checkpoint; reclassified {metrics['n_rows']:,} rows using saved evidence; " + ", ".join(
             f"{status}={counts[status]}" for status in ASSIGNMENT_STATUSES))
     return 0
 
@@ -6138,6 +7759,8 @@ def _final_cell_exception_reasons(row):
     if ploidy in {"CONFLICTED", "SUPPORTS_CURRENT"} and production == proposal:
         reasons.add("CELL_LOCAL_PLOIDY_CONFLICT")
     occupancy = clean(row.get("occupancy_evidence_status")).upper()
+    if clean(row.get("reconciled_droplet_state")) == "CELLULAR_ORIGIN_UNRESOLVED":
+        reasons.add("CELLULAR_ORIGIN_UNRESOLVED")
     if "CONFLICT" in occupancy and "UNRESOLVED" not in occupancy:
         reasons.add("CELL_LOCAL_OCCUPANCY_CONFLICT")
     if (clean(row.get("downstream_release_status")).upper()
@@ -6163,7 +7786,6 @@ def _final_phase3_summary_text(
         libraries, final_cells, final_events, actionable_review, review_input,
         used_review_inputs, evidence_mode, nonfinalized_worsened):
     library_numbers = [int(re.sub(r"\D", "", library)) for library in libraries]
-    deferred = [number for number in (38, 40) if number not in library_numbers]
     assignment_changes = sum(
         row["production_assignment"] != row["preliminary_reconciled_assignment"]
         for row in final_cells
@@ -6183,44 +7805,13 @@ def _final_phase3_summary_text(
             f"modifiers={clean(row.get('evidence_modifiers'))}"
         )
 
-    def exact_identity_event(library, candidate):
-        event_id = f"{library}:identity:{candidate}"
-        return [
-            row for row in final_events
-            if _final_library(row.get("library")) == library
-            and clean(row.get("event_id")) == event_id
-            and canonical_genotype(row.get("unexpected_component", ""))
-            == candidate
-        ]
-
     def has_directional_candidate_axis(row):
         return (
             fint(row.get("n_nuclear_proposal_direction"), 0)
             + fint(row.get("n_nuclear_current_direction"), 0)
         ) > 0
 
-    named_specs = [
-        ("lib12 C40210+CongoA4B", "lib12", canonical_genotype("C40210+CongoA4B")),
-        ("lib4 C8861+H20961", "lib4", canonical_genotype("C8861+H20961")),
-        ("lib36 C3651+H20961", "lib36", canonical_genotype("C3651+H20961")),
-        ("lib36 Chinobo-mCherry+H20961", "lib36", canonical_genotype("Chinobo-mCherry+H20961")),
-        ("lib11 Chinobo-mCherry+CongoA4B", "lib11", canonical_genotype("Chinobo-mCherry+CongoA4B")),
-    ]
     special_lines = []
-    for label, library, candidate in named_specs:
-        matches = exact_identity_event(library, candidate)
-        special_lines.append(
-            f"- {label}: "
-            + (" | ".join(event_text(row) for row in matches)
-               if matches else "NOT_FOUND_IN_SELECTED_EVENT_LEDGER")
-        )
-    for proposal in ("H20157", "H29089", "H21194", "H27322"):
-        matches = exact_identity_event("lib7", canonical_genotype(proposal))
-        special_lines.append(
-            f"- lib7 proposal group {proposal}: "
-            + (" | ".join(event_text(row) for row in matches)
-               if matches else "NOT_FOUND_IN_SELECTED_EVENT_LEDGER")
-        )
 
     sampling_proposal_reversal_rows = sorted((
         row for row in final_events
@@ -6307,7 +7898,6 @@ def _final_phase3_summary_text(
     return (
         "# Identity Reconciliation Phase 3 Summary\n\n"
         f"Selected libraries: {' '.join(str(number) for number in library_numbers)}  \n"
-        f"Deferred libraries: {' '.join(str(number) for number in deferred) or 'NONE'}  \n"
         f"Evidence mode: {evidence_mode.upper()}  \n"
         f"ATAC: {'ATAC_NOT_REQUESTED' if evidence_mode == 'rna' else 'RNA_ATAC'}  \n"
         f"Review records present: {len(review_input)}  \n"
@@ -6340,7 +7930,7 @@ def _final_phase3_summary_text(
         + _final_markdown_counts(
             row.get("review_level") for row in actionable_review
         ) + "\n\n"
-        "## Fixed special-resolution set\n\n"
+        "## Evidence-resolution examples\n\n"
         + "\n".join(special_lines) + "\n\n"
         "The preliminary all-40 `reports/summary.md` is not authoritative for "
         "this selected-scope Phase 3 result.\n"
@@ -6386,10 +7976,17 @@ def _final_read(path):
 
 def _final_merge_candidate_evidence(candidate, evidence, source):
     for field, value in evidence.items():
-        if field not in candidate or not clean(candidate.get(field)):
+        if field not in candidate:
             candidate[field] = value
             continue
-        if clean(candidate.get(field)) == clean(value):
+        prior = candidate[field]
+        if type(prior) is type(value) and prior == value:
+            continue
+        previous = clean(prior)
+        if not previous:
+            candidate[field] = value
+            continue
+        if previous == clean(value):
             continue
         candidate[f"{source}_{field}"] = value
 
@@ -6418,7 +8015,9 @@ def _final_axis_status(axis, exclusion, current, proposal, applicable):
     if structural_nonseparation:
         return "NUCLEAR_NONDISCRIMINATING", warnings
     direction = clean(axis.get("candidate_axis_direction")).upper()
-    if comparison == "LOW_EVIDENCE":
+    depth = _final_float(axis.get("discriminating_evidence_depth"))
+    sites = _final_float(axis.get("n_candidate_axis_discriminating_sites"))
+    if comparison == "LOW_EVIDENCE" or (math.isfinite(depth) and depth < 10) or (math.isfinite(sites) and sites < 2):
         return "NUCLEAR_PAIR_INADEQUATE", warnings
     if comparison == "NO_CANDIDATE_FITS":
         warnings.add("LEGACY_RAW_RESIDUAL_NO_CANDIDATE_FITS")
@@ -6461,7 +8060,7 @@ def _final_inferred_ploidy(genotype):
     return "UNAVAILABLE"
 
 
-def _final_ploidy_status(preliminary, current, proposal):
+def _final_ploidy_status(preliminary, current, proposal, nn_confidence):
     if not proposal or proposal == current:
         return "NOT_APPLICABLE"
     current_state = (
@@ -6472,16 +8071,28 @@ def _final_ploidy_status(preliminary, current, proposal):
         or _final_inferred_ploidy(proposal))
     if current_state.upper() == proposal_state.upper():
         return "NOT_APPLICABLE"
-    if not _final_bool(preliminary.get("nn_qc_pass")):
-        return "UNAVAILABLE"
-    call = clean(preliminary.get("nn_ploidy_call")).upper()
-    if not call:
-        return "UNAVAILABLE"
-    if proposal_state.upper().startswith(call[:3]) or call.startswith(proposal_state.upper()[:3]):
+    if len(donor_components(proposal)) == 2 and preliminary.get("occupancy_resolution_status") == EMPIRICAL_FUSION:
         return "SUPPORTS_PROPOSAL"
-    if current_state.upper().startswith(call[:3]) or call.startswith(current_state.upper()[:3]):
+    if nn_supported_ploidy(preliminary, nn_confidence) != "TETRAPLOID":
+        return "UNINFORMATIVE"
+    if "TETRAPLOID" in proposal_state.upper():
+        return "SUPPORTS_PROPOSAL"
+    if "TETRAPLOID" in current_state.upper():
         return "SUPPORTS_CURRENT"
-    return "CONFLICTED"
+    return "UNINFORMATIVE"
+
+
+def _final_review_digest(parts):
+    import hashlib
+    payload = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _verify_review_subject(record, current, proposal, evidence, target):
+    if not record:
+        return
+    if (record["current"], record["proposal"], record["evidence"]) != (current, proposal, evidence):
+        raise ValueError(f"Stale or mismatched review for {target}. Confirm it against the current endpoints and evidence.")
 
 
 def _final_review_input(path):
@@ -6493,16 +8104,24 @@ def _final_review_input(path):
     out = {}
     for row in rows:
         library = _final_library(row.get("library"))
-        target = clean(row.get("barcode_or_event_id"))
+        target = (clean(row.get("barcode_or_event_id")) or
+                  clean(row.get("event_id") if row.get("review_level") == "EVENT_REVIEW" else row.get("barcode")))
         disposition = clean(row.get("review_disposition")).upper()
         if not library or not target or disposition not in FINAL_REVIEW_DISPOSITIONS:
             raise ValueError("review input has an invalid library, target, or disposition")
         key = (library, target)
         if key in out:
             raise ValueError(f"duplicate review input target: {library}/{target}")
+        current = canonical_genotype(row.get("comparison_current_assignment") or row.get("current_assignment") or "")
+        proposal = canonical_genotype(row.get("nominated_proposal") or row.get("proposed_assignment") or "")
+        evidence = clean(row.get("review_evidence_sha256"))
+        bound_endpoints = (any(field in row for field in ("comparison_current_assignment", "current_assignment"))
+                           and any(field in row for field in ("nominated_proposal", "proposed_assignment")))
+        if not bound_endpoints or not re.fullmatch(r"[0-9a-f]{64}", evidence):
+            raise ValueError(f"Unbound review for {library}/{target}. Use the current review row, endpoints and review_evidence_sha256.")
         out[key] = {
-            "disposition": disposition,
-            "rationale": clean(row.get("rationale")),
+            "disposition": disposition, "current": current, "proposal": proposal, "evidence": evidence,
+            "rationale": clean(row.get("rationale") or row.get("review_rationale")),
         }
     return out
 
@@ -6534,9 +8153,12 @@ def _final_demux_warning_rows(path):
 
 def _final_controlled_ambient(root):
     root = Path(root) if root else None
-    rows = _final_read(root / "data" / "ambient_swap_cell_contrasts.tsv.gz") if root else []
-    planned_rows = _final_read(root / "data" / "ambient_swap_candidate_cells.tsv") if root else []
-    applicability = _final_read(root / "data" / "ambient_swap_library_applicability.tsv") if root else []
+    if root:
+        from controlled_ambient_evidence import require_generation
+        data = require_generation(root)
+    rows = _final_read(data / "ambient_swap_cell_contrasts.tsv.gz") if root else []
+    planned_rows = _final_read(data / "ambient_swap_candidate_cells.tsv") if root else []
+    applicability = _final_read(data / "ambient_swap_library_applicability.tsv") if root else []
     profile_by_library = {
         _final_library(row.get("library")): _final_na(row.get("plan_fingerprint"))
         for row in applicability
@@ -6559,7 +8181,22 @@ def _final_controlled_ambient(root):
 
 def _final_four_arm_ambient(root):
     root = Path(root) if root else None
-    data = root / "data" if root else None
+    # Pin the published generation for all three reads, even if a new one is published.
+    data = (root if root and (root / "reconciliation_numeric_receipt.json").is_file() else root / "data").resolve(strict=True) if root else None
+    if root:
+        receipt_path = data / "reconciliation_numeric_receipt.json"
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            from ambient_fit_receipt import FOUR_ARM_NUMERIC_VERSION
+            if receipt["schema_version"] != 1 or receipt.get("method") != FOUR_ARM_NUMERIC_VERSION:
+                raise ValueError("unknown numerical receipt schema")
+            for name in ("reconciliation_planned_contrast_cells.tsv", "reconciliation_planned_contrasts.tsv",
+                         "reconciliation_exact_donor_burden.tsv", "reconciliation_diagnostics.tsv"):
+                from identity_release_receipts import fingerprint
+                if receipt["outputs"][name] != fingerprint(data / name):
+                    raise ValueError(f"published numerical evidence changed: {name}")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise ValueError(f"Invalid published four-arm numerical evidence at {data}: {exc}") from exc
     contrasts = _final_read(data / "reconciliation_planned_contrast_cells.tsv") if data else []
     summaries = _final_read(data / "reconciliation_planned_contrasts.tsv") if data else []
     burdens = _final_read(data / "reconciliation_exact_donor_burden.tsv") if data else []
@@ -6617,7 +8254,10 @@ def _final_four_arm_fields(library, barcode, event_bearing, pivot, strata,
         status = "NOT_APPLICABLE_ZERO_EVENT"
     elif not comparisons:
         status = "PLANNED_CELL_MISSING_FROM_ALL_RECONCILIATION_ARMS"
-    elif not required <= set(comparisons):
+    elif not any(math.isfinite(_final_float(x)) for x in (arm_a, arm_b, arm_c, arm_d)):
+        status = "ALL_RECONCILIATION_ARM_FITS_UNAVAILABLE"
+    elif (not required <= set(comparisons) or
+          any(not math.isfinite(_final_float(row.get("right_minus_left"))) for row in comparisons.values())):
         status = "PARTIALLY_PAIRED_RECONCILIATION_ARMS"
     elif replacement:
         status = "PAIRED_A_B_C_D"
@@ -6635,7 +8275,8 @@ def _final_four_arm_fields(library, barcode, event_bearing, pivot, strata,
         "ambient_production_arm": production_arm,
         "ambient_production_c": _final_na(production_c),
         "ambient_production_minus_original_c": _final_na(
-            combined.get("right_minus_left") if production_arm == "C" else 0),
+            combined.get("right_minus_left") if production_arm == "C"
+            else 0 if math.isfinite(_final_float(arm_a)) else "NA"),
         "ambient_exact_donor_burden_fields": burden_text,
         "ambient_background_shift_fields": background_text,
         "ambient_evaluation_status": status,
@@ -6643,630 +8284,710 @@ def _final_four_arm_fields(library, barcode, event_bearing, pivot, strata,
 
 
 def finalize_main():
-    global FINAL_FIGURE_ROOT_OVERRIDE
     args = finalize_parse_args()
-    library_numbers = parse_library_spec(args.libraries)
-    libraries = [f"lib{number}" for number in library_numbers]
-    output_root = Path(args.output_root)
-    output_root.mkdir(parents=True, exist_ok=True)
-    if args.figure_root:
-        requested_figure_root = Path(args.figure_root).expanduser()
-        if not requested_figure_root.is_absolute():
-            raise ValueError("--figure-root must be an absolute path")
-        FINAL_FIGURE_ROOT_OVERRIDE = requested_figure_root.resolve(strict=False)
-    else:
-        FINAL_FIGURE_ROOT_OVERRIDE = None
-    _final_figure_root(output_root).mkdir(parents=True, exist_ok=True)
-    assignments_root = output_root.parent / "final_assignments"
-    assignments_root.mkdir(parents=True, exist_ok=True)
-    if args.checkpoint_only and args.review_input:
-        raise ValueError(
-            "--checkpoint-only reuses review decisions already embedded in "
-            "the completed ledger and cannot ingest a new --review-input")
-    resumable = (
-        False if args.review_input else
-        _final_resume_checkpoint_available(
-            output_root, assignments_root, libraries,
-            force_replay=args.checkpoint_only))
-    if args.checkpoint_only and not resumable:
-        raise ValueError(
-            "--checkpoint-only requires a compatible completed v7/v8 "
-            "final-cell ledger; evidence joins were not started")
-    _final_preserve_prewrite_manifest(
-        output_root, assignments_root, libraries)
-    if resumable:
-        try:
-            return _final_resume_from_checkpoint(
-                args, library_numbers, libraries, output_root,
-                assignments_root)
-        except ValueError as exc:
-            if args.checkpoint_only:
-                raise ValueError(
-                    "checkpoint-only finalization could not safely replay the "
-                    f"completed ledger; evidence joins were not started: {exc}") \
-                    from exc
-            print(
-                "WARNING: existing partial finalization is not safely "
-                f"resumable; rebuilding finalization: {exc}",
-                file=sys.stderr,
-            )
+    # Share the assessment writer's aggregate lock from the first ledger read
+    # through publication; duplicate launches cannot mix final generations.
+    from final_identity_assessment import owned_lock
+    with ExitStack() as locks:
+        # The preliminary input must also remain one complete generation while
+        # joining it; a duplicate reconcile launch uses this same source lock.
+        locks.enter_context(owned_lock(args.decisions_root, "reconcile"))
+        locks.enter_context(owned_lock(args.output_root))
+        from identity_release_receipts import (RECEIPT, input_contract, release_stage, require_current_final,
+                                               set_stage_source, validate_final_exports, repair_final_links, final_outputs_current)
+        public = Path(args.output_root).absolute()
+        numbers = parse_library_spec(args.libraries)
+        pin = args.expected_release_sha256
+        threshold = args.nn_homotypic_threshold
+        if threshold is not None:
+            _validated_nn_threshold(threshold)
+        if pin and not args.checkpoint_only:
+            raise ValueError("--expected-release-sha256 requires --checkpoint-only")
+        if args.release_validation_spec and not pin:
+            raise ValueError("--release-validation-spec requires a pinned checkpoint replay")
+        if pin:
+            receipt = public / ".identity_releases" / "current" / "aggregate" / RECEIPT
+            if sha256_file(str(receipt)) != pin:
+                raise ValueError("Published identity release changed since replay was planned")
+        repaired = repair_final_links(public)
+        if repaired and not args.checkpoint_only and final_outputs_current(
+                public.parent, numbers, args.evidence_mode, candidate_axis_root=args.candidate_axis_root,
+                four_arm_root=args.four_arm_root, frozen_ambient_root=args.frozen_ambient_root,
+                review_input=args.review_input, auto_apply=args.auto_apply, copy_controls=args.copy_controls,
+                demux_root=args.demux_root, candidate_root=args.candidate_root):
+            print("Restored public identity exports from the current verified generation", flush=True)
+            return 0
+        _protect_broader_ledger(public / "identity_reconciliation_final_cells.tsv.gz",
+                              {f"lib{n}" for n in numbers})
+        from identity_release_receipts import copy_control_binding
+        selected_copy = copy_control_binding(args.copy_controls, expected_sha=args.copy_controls_sha256)
+        if args.checkpoint_only:
+            prior_release = require_current_final(public)
+            old = prior_release["source"]
+            previous_copy = old.get("copy_controls")
+            if selected_copy is None:
+                selected_copy = previous_copy
+            args.previous_copy_libraries = tuple((previous_copy or {}).get("libraries", {}))
+            # The receipt is small. Pin exactly the same published generation
+            # under the same lock as its validation, replay and publication.
+            predecessor = pin or sha256_file(str(public / RECEIPT))
+            args.replay_source_aggregate = (public / ".identity_releases/current").resolve(strict=True) / "aggregate"
+            if (old["libraries"] != sorted(numbers) or old["mode"] != args.evidence_mode or
+                    str(Path(args.decisions_root).absolute() / "reconciliation_manifest.json") not in old["files"]):
+                raise ValueError("Checkpoint scope or decision root differs. Rebuild final evidence.")
+            if args.candidate_root and not any(
+                    str(Path(args.candidate_root).absolute() / f"lib{n}.identity_candidate_audit.tsv.gz") in old["files"] for n in numbers):
+                raise ValueError("Checkpoint candidate root differs")
+            if not all(str(Path(demux_prefix(args.demux_root,n)+".assignments").absolute()) in old["files"] for n in numbers):
+                raise ValueError("Checkpoint demux root differs")
+            auto_apply = old["auto_apply"] if args.auto_apply is None else args.auto_apply
+            from identity_release_receipts import replay_source_contract
+            if args.donor_repair_scope and not pin:
+                raise ValueError("Targeted donor measurements require their pinned source release")
+            repair_scope = args.donor_repair_scope = args.donor_repair_scope or old.get("donor_repair_scope")
+            from identity_targeted_requests import current_inventory, published_layers, targeted_release_files, VERSION as INVENTORY_VERSION
+            if (pin and old.get("donor_release_method") == FINAL_SCHEMA_VERSION and old.get("direct_comparison_applied") is True
+                    and selected_copy == previous_copy
+                    and (not repair_scope or current_inventory(old))
+                    and auto_apply == old["auto_apply"]
+                    and (threshold is None or threshold == old.get("release_nn_tetraploid_min"))):
+                print("The pinned release already has the current donor policy", flush=True)
+                return 0
+            if (pin and old.get("donor_release_method") in CAPTURE_DONOR_RELEASE_SCHEMAS
+                    and not (args.replay_source_aggregate / "final_identity_assessment_inputs.json").is_file()):
+                raise ValueError("This release has no completed all-cell assessment with saved donor comparisons.")
+            contract = replay_source_contract(old, FINAL_SCHEMA_VERSION, auto_apply, predecessor)
+            if repair_scope:
+                args.donor_repair_identity_root = public.parent
+                layers = list(published_layers(public.parent, old))
+                add_layer = not current_inventory(old)
+                if add_layer:
+                    repair_files = targeted_release_files(public.parent, predecessor, repair_scope)
+                    layers.append([predecessor, INVENTORY_VERSION])
+                    contract["files"] = {**old["files"], **repair_files}
+                    contract["donor_repair_files"] = sorted(set(old.get("donor_repair_files", ())) | repair_files.keys())
+                contract["donor_repair_scope"] = repair_scope
+                contract["donor_repair_source"] = layers[-1][0]
+                contract["donor_repair_layers"] = layers
+                # Earlier publications lack the current copy-state adjudication even
+                # where the underlying donor measurements and endpoints are unchanged.
+                args.reuse_published_direct = bool(
+                    pin and args.release_validation_spec and not add_layer
+                    and not selected_copy and not previous_copy
+                    and repair_scope == old.get("donor_repair_scope")
+                    and old.get("donor_release_method") == FINAL_SCHEMA_VERSION
+                    and old.get("direct_comparison_applied") is True
+                    and all(f"aggregate/lib{n}.final_identity_assessment.tsv.gz" in prior_release["products"]
+                            for n in numbers))
+            # The measurements come from the previous release; record the code
+            # generating this publication, including helpers added since then.
+            from identity_release_receipts import RELEASE_RULE_FILES
+            contract["files"] = dict(contract["files"])
+            for name in RELEASE_RULE_FILES:
+                path = str(Path(__file__).absolute().with_name(name))
+                contract["files"][path] = sha256_file(path)
+            contract.pop("direct_comparison_applied", None)
+            args.release_policy_only_replay = bool(pin and old.get("donor_release_method") in POLICY_REPLAY_SCHEMAS)
+            contract["release_policy_only_replay"] = args.release_policy_only_replay
+            if threshold is None and old.get("release_nn_tetraploid_min") is not None:
+                threshold = args.nn_homotypic_threshold = _validated_nn_threshold(old["release_nn_tetraploid_min"])
+        else:
+            contract = input_contract(args.decisions_root, numbers, args.evidence_mode,
+                args.demux_root, args.candidate_root, candidate_axis_root=args.candidate_axis_root,
+                frozen_ambient_root=args.frozen_ambient_root, four_arm_root=args.four_arm_root,
+                review_input=args.review_input, auto_apply=args.auto_apply)
+            for label, option in (("axis", "candidate_axis_root"), ("controlled", "frozen_ambient_root"),
+                                  ("four_arm", "four_arm_root")):
+                members = contract["branches"][label]
+                if members:
+                    setattr(args, option, str(Path(next(iter(members))).parent))
+        args.release_copy_controls = (selected_copy or {}).get("libraries", {})
+        if selected_copy:
+            contract["copy_controls"] = selected_copy
+        if threshold is not None:
+            contract["release_nn_tetraploid_min"] = threshold
+        if not args.figure_root:
+            args.figure_root = str(public.parent / "plots")
+        args.replay_assessment_figure_present = (Path(args.figure_root) / "A8_final_identity_assessment.png").is_file()
+        scratch = os.environ.get("SLURM_TMPDIR") or str(public)
+        publish_options = {}
+        if args.release_validation_spec:
+            from identity_release_replay import validate_staged
+            publish_options["before_publish"] = lambda generation: validate_staged(generation, args.release_validation_spec)
+        with release_stage(public, inherit=args.checkpoint_only, decisions_root=args.decisions_root, **publish_options) as stage:
+            args.output_root = str(stage)
+            if args.checkpoint_only and args.release_policy_only_replay:
+                from identity_release_replay import preserve_prior_release
+                preserve_prior_release(stage, predecessor)
+            if args.release_validation_spec:
+                args.figure_root = str(stage.parent / "release_figures")
+            with TemporaryDirectory(prefix=".finalize.", dir=scratch) as work:
+                result = _finalize_main(args, Path(work))
+            if getattr(args, "direct_replay_evaluated", False):
+                contract["direct_comparison_applied"] = True
+            elif pin and old.get("donor_release_method") in CAPTURE_DONOR_RELEASE_SCHEMAS:
+                raise ValueError("No saved donor comparison could be verified for the selected release")
+            validate_final_exports(stage, numbers)
+            set_stage_source(stage, contract)
+        return result
 
+
+def _finalize_capture(number, *, args, work, population_context, cultures=None, axis_by_cell, exclusion_by_cell, axis_fields,
+                      event_bearing, controlled, frozen_profile_by_library, controlled_planned,
+                      four_pivot, four_strata, four_summaries, four_burdens, review_input,
+                      exchange_by_library, amendment_by_key):
+    """Join one capture's cells and evidence, and spool its candidate audit in capture order."""
+    library = f"lib{number}"
+    started = monotonic()
+    print(f"FINALIZE {library} evidence joins started", flush=True)
     decisions_root = Path(args.decisions_root)
     candidate_root = Path(args.candidate_root)
-    event_rows = _final_read(decisions_root / "all_libraries.identity_events.tsv")
-    exchange_rows = _final_read(
-        decisions_root / "all_libraries.library_exchange_events.tsv")
-    amendment_rows = _final_read(
-        decisions_root / "all_libraries.metadata_amendments_proposed.tsv")
-    selected_libraries = set(libraries)
-    event_rows = [
-        row for row in event_rows
-        if _final_library(row.get("library")) in selected_libraries
-    ]
-    final_event_keys = {
-        (
-            _final_library(row.get("library")),
-            clean(row.get("event_id")),
-            canonical_genotype(row.get("unexpected_component", "")),
+    prefix = demux_prefix(args.demux_root, number)
+    demux = read_assignments(prefix + ".assignments")
+    diagnostic_path = prefix + ".diagnostics.gz"
+    (demux_warnings, demux_warning_provenance) = (
+        _final_demux_warning_rows(diagnostic_path))
+    decision_path = decisions_root / f"{library}.reconciled_cells.tsv.gz"
+    rows = _final_read(decision_path)
+    from identity_release_receipts import check_source_schema
+    check_source_schema(decision_path)
+    indexed = {}
+    for row in rows:
+        barcode = clean(row.get("barcode"))
+        if not barcode or barcode in indexed:
+            raise ValueError(f"{library} preliminary decision table has a blank or duplicate barcode")
+        indexed[barcode] = row
+    if set(indexed) != set(demux):
+        missing = sorted(set(demux) - set(indexed), key=natural_key)
+        extra = sorted(set(indexed) - set(demux), key=natural_key)
+        raise ValueError(
+            f"{library} preliminary/demux barcode accounting mismatch; "
+            f"missing={missing[:10]} extra={extra[:10]}"
         )
-        for row in event_rows
-        if clean(row.get("event_id"))
-        and canonical_genotype(row.get("unexpected_component", ""))
-    }
-    event_bearing = {
-        _final_library(row.get("library")) for row in event_rows
-        if _final_library(row.get("library")) in selected_libraries
-    }
-
-    exchange_by_library = defaultdict(list)
-    for row in exchange_rows:
-        for own, other in (("library_a", "library_b"), ("library_b", "library_a")):
-            library = _final_library(row.get(own))
-            if library:
-                exchange_by_library[library].append(
-                    f"{_final_library(row.get(other))}:"
-                    f"{_final_na(row.get('exchange_interpretation'))}:"
-                    f"{_final_na(row.get('reciprocal_exchange_status'))}"
-                )
-    amendment_by_key = defaultdict(list)
-    for row in amendment_rows:
-        key = (
-            _final_library(row.get("library")),
-            canonical_genotype(row.get("proposed_donor_genotype", "")),
-        )
-        amendment_by_key[key].append(
-            f"{_final_na(row.get('proposed_metadata_event'))}:"
-            f"{_final_na(row.get('uid_resolution_status'))}"
-        )
-
-    axis_root = Path(args.candidate_axis_root) if args.candidate_axis_root else None
-    if axis_root and (axis_root / "aggregate").is_dir():
-        axis_root = axis_root / "aggregate"
-    axis_rows = _final_read(axis_root / "candidate_axis_cell_scores.tsv.gz") if axis_root else []
-    exclusion_rows = _final_read(axis_root / "candidate_axis_pair_exclusions.tsv.gz") if axis_root else []
-    axis_rows = [
-        row for row in axis_rows
-        if (
-            _final_library(row.get("library")),
-            clean(row.get("selected_supported_event_id")),
-            canonical_genotype(
-                row.get("selected_supported_event_proposal", "")),
-        ) in final_event_keys
+    candidate_rows = _final_read(candidate_root / f"{library}.identity_candidate_audit.tsv.gz")
+    identity_root = decisions_root.parent
+    from identity_release_receipts import assay_evidence_roots
+    assay_dirs = assay_evidence_roots(decisions_root)
+    evidence_sources = [
+        ("nuclear", assay_dirs["nuclear"] /
+         f"{library}.identity_hypothesis_scores.tsv.gz"),
+        ("rna_fit", assay_dirs["nuclear"] / f"{library}.ambient_candidate_fits.tsv"),
+        ("mt", assay_dirs["mt"] /
+         f"{library}.mt_identity_scores.tsv.gz"),
     ]
-    exclusion_rows = [
-        row for row in exclusion_rows
-        if (
-            _final_library(row.get("library")),
-            clean(row.get("selected_supported_event_id")),
-            canonical_genotype(
-                row.get("selected_supported_event_proposal", "")),
-        ) in final_event_keys
-    ]
-    axis_fields = []
-    for row in axis_rows:
-        for field in row:
-            if field not in axis_fields:
-                axis_fields.append(field)
-    axis_by_cell = defaultdict(list)
-    for row in axis_rows:
-        axis_by_cell[(_final_library(row.get("library")), clean(row.get("barcode")))].append(row)
-    exclusion_by_cell = defaultdict(list)
-    for row in exclusion_rows:
-        exclusion_by_cell[(_final_library(row.get("library")), clean(row.get("barcode")))].append(row)
-
-    controlled, frozen_profile_by_library, controlled_planned = (
-        _final_controlled_ambient(args.frozen_ambient_root))
-    four_pivot, four_strata, four_summaries, four_burdens = (
-        _final_four_arm_ambient(args.four_arm_root))
-    review_input = _final_review_input(args.review_input)
-
-    preliminary_by_cell = {}
-    demux_by_library = {}
-    demux_warnings = {}
-    demux_warning_provenance = {}
-    all_candidate_audit = []
-    candidate_audit_fields = []
-    for number, library in zip(library_numbers, libraries):
-        prefix = demux_prefix(args.demux_root, number)
-        demux = read_assignments(prefix + ".assignments")
-        demux_by_library[library] = demux
-        diagnostic_path = prefix + ".diagnostics.gz"
-        (demux_warnings[library], demux_warning_provenance[library]) = (
-            _final_demux_warning_rows(diagnostic_path))
-        decision_path = decisions_root / f"{library}.reconciled_cells.tsv.gz"
-        rows = _final_read(decision_path)
-        indexed = {}
-        for row in rows:
-            barcode = clean(row.get("barcode"))
-            if not barcode or barcode in indexed:
-                raise ValueError(f"{library} preliminary decision table has a blank or duplicate barcode")
-            indexed[barcode] = row
-            preliminary_by_cell[(library, barcode)] = row
-        if set(indexed) != set(demux):
-            missing = sorted(set(demux) - set(indexed), key=natural_key)
-            extra = sorted(set(indexed) - set(demux), key=natural_key)
-            raise ValueError(
-                f"{library} preliminary/demux barcode accounting mismatch; "
-                f"missing={missing[:10]} extra={extra[:10]}"
-            )
-        candidate_rows = _final_read(candidate_root / f"{library}.identity_candidate_audit.tsv.gz")
-        identity_root = decisions_root.parent
-        evidence_sources = [
-            ("nuclear", identity_root / "nuclear" /
-             f"{library}.identity_hypothesis_scores.tsv.gz"),
-            ("mt", identity_root / "mt" /
-             f"{library}.mt_identity_scores.tsv.gz"),
-        ]
-        if args.evidence_mode == "rna-atac":
-            evidence_sources.append((
-                "atac", identity_root / "atac" /
-                f"{library}.atac_identity_scores.tsv.gz"))
-        evidence_by_source = {}
-        for source, path in evidence_sources:
-            indexed_evidence = {}
-            for evidence in _final_read(path):
-                evidence_key = (
-                    clean(evidence.get("barcode")),
-                    clean(evidence.get("hypothesis_id")),
-                )
-                if not all(evidence_key):
-                    continue
-                if evidence_key in indexed_evidence:
-                    raise ValueError(
-                        f"{library} {source} candidate evidence has a duplicate "
-                        f"barcode/hypothesis key: {evidence_key[0]}/{evidence_key[1]}")
-                indexed_evidence[evidence_key] = evidence
-            evidence_by_source[source] = indexed_evidence
-        candidate_folds = fold_map(str(
-            identity_root / "nuclear" /
-            f"{library}.identity_site_fold_scores.tsv.gz"))
-        for row in candidate_rows:
-            evidence_key = (
-                clean(row.get("barcode")), clean(row.get("hypothesis_id")))
-            if all(evidence_key):
-                for source, indexed_evidence in evidence_by_source.items():
-                    evidence = indexed_evidence.get(evidence_key)
-                    if evidence:
-                        _final_merge_candidate_evidence(row, evidence, source)
-                fold = candidate_folds.get(evidence_key)
-                if fold:
-                    _final_merge_candidate_evidence(row, fold, "nuclear_fold")
-            for field in row:
-                if field not in candidate_audit_fields:
-                    candidate_audit_fields.append(field)
-        all_candidate_audit.extend(candidate_rows)
-
+    if args.evidence_mode == "rna-atac":
+        evidence_sources.append((
+            "atac", assay_dirs["atac"] /
+            f"{library}.atac_identity_scores.tsv.gz"))
+    targets = defaultdict(list)
+    for row in candidate_rows:
+        key = clean(row.get("barcode")), clean(row.get("hypothesis_id"))
+        if all(key):
+            targets[key].append(row)
+    # Preserve source precedence and validate every evidence key, including
+    # records absent from the audit. Only candidate rows survive the join.
+    barcode_index = _assay_barcode_index(demux, library)
+    for source, path in evidence_sources:
+        seen = set()
+        for evidence in iter_tsv(str(path)) if path.is_file() else ():
+            barcode = clean(evidence.get("barcode"))
+            if source == "atac":
+                barcode = barcode_index.get(_assay_barcode_key(barcode, library))
+            key = barcode, clean(evidence.get("hypothesis_id"))
+            if not all(key):
+                continue
+            if key in seen:
+                raise ValueError(
+                    f"{library} {source} candidate evidence has a duplicate "
+                    f"barcode/hypothesis key: {key[0]}/{key[1]}")
+            seen.add(key)
+            for candidate in targets.get(key, ()):
+                expected = canonical_genotype(candidate.get("candidate_canonical") or candidate.get("donor_genotype"))
+                observed = canonical_genotype(evidence.get("donor_genotype"))
+                if source != "mt" and observed and expected and expected != observed:
+                    raise ValueError(f"{library}/{key}: {source} candidate identity mismatch")
+                if source == "rna_fit":
+                    for field in ("log_likelihood", "fit_status", "model_version", "profile_id", "contamination_fraction"):
+                        candidate["rna_fitted_" + field] = evidence.get(field, "NA")
+                else:
+                    _final_merge_candidate_evidence(candidate, evidence, source)
+                    if source == "nuclear":
+                        candidate["rna_raw_log_likelihood"] = evidence.get("log_likelihood", evidence.get("nuclear_log_likelihood", "NA"))
+    candidate_folds = fold_map(str(
+        assay_dirs["nuclear"] / f"{library}.identity_site_fold_scores.tsv.gz"))
+    for key, fold in candidate_folds.items():
+        for candidate in targets.get(key, ()):
+            _final_merge_candidate_evidence(candidate, fold, "nuclear_fold")
+    candidate_audit_fields = list(dict.fromkeys(chain.from_iterable(candidate_rows)))
+    all_candidate_audit = candidate_rows
+    del targets, seen, candidate_folds, rows
     selected_axis = {}
     selected_exclusion = {}
     used_review_inputs = set()
+    # One digest binds the decided capture (including marker/source annotations).
+    # Equivalent replays of these same files can reuse a signed review.
+    decision_generation = _final_review_digest([
+        sha256_file(str(decision_path)), sha256_file(str(decisions_root / "reconciliation_manifest.json")),
+        args.evidence_mode, POLICY_VERSION,
+    ])
     final_cells = []
-    for library in libraries:
-        demux = demux_by_library[library]
-        for barcode in sorted(demux, key=natural_key):
-            preliminary = preliminary_by_cell[(library, barcode)]
-            demux_raw = clean(demux[barcode].get("assignment"))
-            original = canonical_genotype(
-                preliminary.get("original_demux_assignment", ""))
-            if original != canonical_genotype(demux_raw):
-                raise ValueError(
-                    f"{library}/{barcode} immutable demux assignment mismatch")
-            refined = canonical_genotype(
-                preliminary.get("current_refined_assignment", ""))
-            current = refined or original
-            proposal = canonical_genotype(
-                preliminary.get("proposed_donor_genotype", ""))
-            event_id = clean(preliminary.get("event_id"))
-            action = clean(preliminary.get("final_action")).upper()
-            prelim_applied = _final_bool(preliminary.get("reassignment_applied"))
-            prelim_production = canonical_genotype(
-                preliminary.get("reconciled_donor_genotype", "")) or current
-            action_class = reconciliation_action_class(action)
-            active_proposal = bool(
-                proposal and proposal != current
-                and action_class in {"CHANGE", "REVIEW", "UNKNOWN"})
+    legacy_challenger_evidence = None
+    replay_records = []
+    manifest = json.loads((decisions_root / "reconciliation_manifest.json").read_text())
+    nn_confidence = getattr(args, "nn_homotypic_threshold", None)
+    if nn_confidence is None:
+        nn_confidence = published_nn_confidence(manifest)
+    local_meta = metadata_map(_decision_roster_root(manifest)).get(library, {})
+    if cultures is None:
+        cultures = _replay_culture_context(_decision_roster_root(manifest), manifest, [library], require_recorded=False)
+    lookup = origin_lookup(cultures, library)
+    source_method_current = manifest.get("final_donor_occupancy_method") in CAPTURE_DONOR_RELEASE_SCHEMAS
+    for barcode in sorted(demux, key=natural_key):
+        preliminary = indexed[barcode]
+        demux_raw = clean(demux[barcode].get("assignment"))
+        original = canonical_genotype(
+            preliminary.get("original_demux_assignment", ""))
+        if original != canonical_genotype(demux_raw):
+            raise ValueError(
+                f"{library}/{barcode} immutable demux assignment mismatch")
+        refined = canonical_genotype(
+            preliminary.get("current_refined_assignment", ""))
+        current = refined or original
+        proposal = canonical_genotype(
+            preliminary.get("proposed_donor_genotype", ""))
+        event_id = clean(preliminary.get("event_id"))
+        action = clean(preliminary.get("final_action")).upper()
+        prelim_applied = _final_bool(preliminary.get("reassignment_applied"))
+        prelim_production = canonical_genotype(
+            preliminary.get("reconciled_donor_genotype", "")) or current
+        action_class = reconciliation_action_class(action)
+        active_proposal = bool(
+            proposal and proposal != current
+            and action_class in {"CHANGE", "REVIEW", "OCCUPANCY", "UNKNOWN"})
 
-            available_axis = axis_by_cell.get((library, barcode), [])
-            matching_axis = [
-                row for row in available_axis
-                if (not event_id or clean(row.get("selected_supported_event_id")) == event_id)
-                and (not proposal or canonical_genotype(row.get("candidate_b", "")) == proposal)
-            ]
-            axis = sorted(
-                matching_axis or available_axis,
-                key=lambda row: natural_key(clean(row.get("score_pair_id"))))[0] \
-                if (matching_axis or available_axis) else {}
-            available_exclusions = exclusion_by_cell.get((library, barcode), [])
-            matching_exclusions = [
-                row for row in available_exclusions
-                if (not event_id or clean(row.get("selected_supported_event_id")) == event_id)
-                and (not proposal or canonical_genotype(
-                    row.get("selected_supported_event_proposal", "")) == proposal)
-            ]
-            exclusion = sorted(
-                matching_exclusions,
-                key=lambda row: natural_key(clean(row.get("exclusion_reason"))))[0] \
-                if matching_exclusions else {}
-            selected_axis[(library, barcode)] = axis
-            selected_exclusion[(library, barcode)] = exclusion
-            nuclear_status, nuclear_warnings = _final_axis_status(
-                axis, exclusion, current, proposal,
-                active_proposal and bool(event_id),
-            )
-            if len(available_axis) > 1:
-                nuclear_warnings.add("MULTIPLE_CANDIDATE_AXIS_ROWS")
-            if demux_warnings[library].get(barcode):
-                nuclear_warnings.add(demux_warnings[library][barcode])
-
-            axis_a = canonical_genotype(axis.get("candidate_a", ""))
-            axis_b = canonical_genotype(axis.get("candidate_b", ""))
-            if axis_a or axis_b:
-                relationship = ";".join((
-                    "A=CURRENT" if axis_a == current else
-                    "A=ORIGINAL_DEMUX" if axis_a == original else "A=OTHER",
-                    "B=PROPOSAL" if axis_b == proposal else "B=OTHER",
-                ))
-            else:
-                relationship = "NOT_APPLICABLE" if not active_proposal else "NO_EMITTED_PAIR"
-
-            frozen_candidates = controlled.get((library, barcode), [])
-            frozen_matching = [
-                row for row in frozen_candidates
-                if (not event_id or clean(row.get("event_id")) == event_id)
-                and (not proposal or canonical_genotype(row.get("candidate_identity", "")) == proposal)
-            ]
-            frozen = sorted(
-                frozen_matching,
-                key=lambda row: natural_key(clean(row.get("condition"))))[0] \
-                if frozen_matching else {}
-            frozen_plan_key = (library, barcode, event_id, proposal)
-            if not active_proposal:
-                frozen_status = "NOT_APPLICABLE"
-            elif frozen:
-                frozen_current = canonical_genotype(frozen.get("original_identity", ""))
-                frozen_proposal = canonical_genotype(frozen.get("candidate_identity", ""))
-                frozen_status = (
-                    "PAIRED_FIXED_PROFILE_FIT_NOT_EMITTED"
-                    if frozen_current == current and frozen_proposal == proposal else
-                    "PAIRED_ENDPOINTS_DO_NOT_MATCH_CURRENT_COMPARISON"
-                )
-            elif frozen_plan_key in controlled_planned:
-                frozen_status = "PLANNED_NOT_EMITTED"
-            else:
-                frozen_status = "NOT_PLANNED_OR_NOT_APPLICABLE"
-            frozen_fields = {
-                "ambient_frozen_current_c": _final_na(frozen.get("fixed_original_c")),
-                "ambient_frozen_proposal_c": _final_na(frozen.get("fixed_proposed_c")),
-                "ambient_frozen_proposal_minus_current_c": _final_na(frozen.get("fixed_delta_c")),
-                "ambient_frozen_current_fit": "NA",
-                "ambient_frozen_proposal_fit": "NA",
-                "ambient_frozen_fit_delta": "NA",
-                "ambient_frozen_current_exact_candidate_burden": "NA",
-                "ambient_frozen_proposal_exact_candidate_burden": "NA",
-                "ambient_frozen_profile_id": frozen_profile_by_library.get(library, "NA"),
-                "ambient_frozen_evaluation_status": frozen_status,
-            }
-            four_fields = _final_four_arm_fields(
-                library, barcode, library in event_bearing, four_pivot,
-                four_strata, four_summaries, four_burdens,
-            )
-
-            ploidy_status = _final_ploidy_status(
-                preliminary, current, proposal)
-            occupancy = clean(preliminary.get("occupancy_resolution_status")) or "NOT_APPLICABLE"
-            technical_state = clean(preliminary.get("competing_technical_state"))
-            if (not technical_state and
-                    clean(preliminary.get("proposed_droplet_state")) ==
-                    "TECHNICAL_MULTIPLET_CANDIDATE"):
-                technical_state = (
-                    clean(preliminary.get("proposed_droplet_constituents"))
-                    or "TECHNICAL_MULTIPLET_CANDIDATE")
-            technical_state = technical_state or "NOT_APPLICABLE"
-
-            review_reasons = set()
-            if active_proposal and nuclear_status in {
-                    "NUCLEAR_SUPPORTS_CURRENT", "NUCLEAR_UNSTABLE",
-                    "NUCLEAR_NONDISCRIMINATING", "NUCLEAR_PAIR_INADEQUATE",
-                    "NUCLEAR_PAIR_DOES_NOT_MATCH_CURRENT_COMPARISON",
-                    "NUCLEAR_OUTSIDE_PAIR_CONTRACT", "NUCLEAR_UNAVAILABLE"}:
-                review_reasons.add(nuclear_status)
-            if active_proposal and ploidy_status in {"UNAVAILABLE", "CONFLICTED", "SUPPORTS_CURRENT"}:
-                review_reasons.add("PLOIDY_" + ploidy_status)
-            if "UNRESOLVED" in occupancy or "AMBIG" in occupancy:
-                review_reasons.add("OCCUPANCY_" + occupancy)
-            if technical_state != "NOT_APPLICABLE" or _final_bool(
-                    preliminary.get("explicit_multiplet_evidence")):
-                review_reasons.add("TECHNICAL_MIXTURE_OR_MULTIPLET")
-            mt_status = clean(preliminary.get("mt_alternative_status")) or "MISSING"
-            if active_proposal and mt_status in {"SUPPORTS_CURRENT", "CONTRADICTS"}:
-                review_reasons.add("MITOCHONDRIAL_" + mt_status)
-            uid_status = clean(preliminary.get("uid_resolution_status")) or "UNAVAILABLE"
-            if any(token in uid_status for token in ("CONFLICT", "MISSING")):
-                review_reasons.add("METADATA_UID_" + uid_status)
-            upstream_warning = demux_warnings[library].get(barcode)
-            if upstream_warning:
-                review_reasons.add(upstream_warning)
-            event_class = clean(preliminary.get("event_class"))
-            if active_proposal and (
-                    "UNRESOLVED" in event_class
-                    or clean(preliminary.get("event_confidence")) in {"INSUFFICIENT", "SUGGESTIVE"}):
-                review_reasons.add("EVENT_MECHANISM_REQUIRES_REVIEW")
-            library_exchange_status = _final_set(exchange_by_library.get(library, [])) or "NONE"
-            if active_proposal and any(token in library_exchange_status for token in (
-                    "PARTIAL_RECIPROCAL", "UNRESOLVED", "ROSTER_EQUIVALENT")):
-                review_reasons.add("LIBRARY_EXCHANGE_AMBIGUITY")
-            frozen_delta = _final_float(frozen_fields[
-                "ambient_frozen_proposal_minus_current_c"])
-            refit_delta = _final_float(four_fields[
-                "ambient_assignment_effect_c_minus_b"])
-            if (math.isfinite(frozen_delta) and math.isfinite(refit_delta)
-                    and frozen_delta != 0 and refit_delta != 0
-                    and (frozen_delta < 0) != (refit_delta < 0)):
-                review_reasons.add(
-                    "AMBIENT_CONTROLLED_REFITTED_DIRECTION_CONFLICT")
-
-            if not active_proposal:
-                recommendation = "NOT_APPLICABLE"
-                interpreted = current
-                recommendation_basis = "NO_ACTIVE_RECONCILIATION_PROPOSAL"
-            elif prelim_applied or action in {"REASSIGN_GENOTYPE", "RECLASSIFY_PLOIDY"}:
-                recommendation = "USE_PROPOSAL"
-                interpreted = proposal
-                recommendation_basis = "PRELIMINARY_RECONCILIATION_ACTION"
-            elif action == "KEEP":
-                recommendation = "USE_CURRENT"
-                interpreted = current
-                recommendation_basis = "PRELIMINARY_RECONCILIATION_KEEP"
-            else:
-                recommendation = "UNRESOLVED"
-                interpreted = "UNRESOLVED"
-                recommendation_basis = "PRELIMINARY_RECONCILIATION_REVIEW"
-
-            cell_review_key = (library, barcode)
-            event_review_key = (library, event_id) if event_id else None
-            review = review_input.get(cell_review_key, {})
-            review_record_scope = "CELL" if review else "NONE"
-            review_record_target = barcode if review else "NA"
-            review_key = cell_review_key if review else None
-            if not review and event_review_key:
-                review = review_input.get(event_review_key, {})
-                if review:
-                    review_record_scope = "EVENT"
-                    review_record_target = event_id
-                    review_key = event_review_key
-            if review:
-                used_review_inputs.add(review_key)
-            disposition = review.get("disposition", "")
-            rationale = review.get("rationale", "")
-            production = prelim_production
-            production_source = (
-                "PRELIMINARY_RECONCILIATION_APPLIED"
-                if prelim_applied else
-                "REFINED_ASSIGNMENT" if refined else "DEMUX_ORIGINAL_ASSIGNMENT"
-            )
-            if disposition == "ACCEPT_PROPOSAL":
-                if not active_proposal:
-                    raise ValueError(
-                        f"review ACCEPT_PROPOSAL has no active proposal: {library}/{barcode}")
-                recommendation = "USE_PROPOSAL"
-                interpreted = proposal
-                production = proposal
-                production_source = "EXPLICIT_REVIEW_ACCEPT_PROPOSAL"
-                application_state = "APPLIED"
-                application_reason = rationale or disposition
-            elif disposition == "KEEP_CURRENT":
-                recommendation = "USE_CURRENT"
-                interpreted = current
-                production = current
-                production_source = "EXPLICIT_REVIEW_KEEP_CURRENT"
-                application_state = "NOT_APPLIED"
-                application_reason = rationale or disposition
-            elif disposition == "LEAVE_UNRESOLVED":
-                recommendation = "UNRESOLVED"
-                interpreted = "UNRESOLVED"
-                application_state = "HELD_FOR_REVIEW"
-                application_reason = rationale or disposition
-            elif not active_proposal:
-                application_state = "NOT_APPLICABLE"
-                application_reason = "NO_ACTIVE_RECONCILIATION_PROPOSAL"
-            elif prelim_applied:
-                application_state = "APPLIED"
-                application_reason = "PRESERVED_PRELIMINARY_APPLICATION"
-            elif review_reasons or action != "KEEP":
-                application_state = "HELD_FOR_REVIEW"
-                application_reason = "PRESERVED_PRELIMINARY_NONAPPLICATION"
-            else:
-                application_state = "NOT_APPLIED"
-                application_reason = "PRESERVED_PRELIMINARY_CURRENT_STATE"
-
-            review_required = bool(review_reasons) and not disposition
-            current_droplet = clean(preliminary.get("reconciled_droplet_state"))
-            if current_droplet == "TECHNICAL_MULTIPLET":
-                release = "EXCLUDED_TECHNICAL_MULTIPLET"
-                exclusion_reason = "TECHNICAL_MULTIPLET"
-            elif disposition == "LEAVE_UNRESOLVED" or review_required:
-                release = "HELD_FOR_REVIEW"
-                exclusion_reason = _final_set(review_reasons) or "UNRESOLVED"
-            elif not production:
-                release = "EXCLUDED_NO_PRODUCTION_ASSIGNMENT"
-                exclusion_reason = "NO_PRODUCTION_ASSIGNMENT"
-            else:
-                release = "READY"
-                exclusion_reason = "NONE"
-
-            proposal_kind = (
-                "NOT_APPLICABLE" if not proposal else
-                "TECHNICAL_MULTIPLET_HYPOTHESIS"
-                if clean(preliminary.get("proposed_droplet_state")) ==
-                "TECHNICAL_MULTIPLET_CANDIDATE" else
-                "BIOLOGICAL_SINGLE_CELL_IDENTITY")
-            row = {
-                "library": library, "barcode": barcode,
-                "demux_original_assignment": original,
-                "demux_original_assignment_raw": demux_raw,
-                "refined_assignment": refined or "NA",
-                "comparison_current_assignment": current,
-                "nominated_proposal": proposal or "NA", "event_id": event_id or "NA",
-                "preliminary_reconciliation_action": action or "NA",
-                "preliminary_action_applied": "TRUE" if prelim_applied else "FALSE",
-                "preliminary_reconciled_assignment": prelim_production,
-                "preliminary_decision_confidence": _final_na(
-                    preliminary.get("decision_confidence")),
-                "preliminary_decision_reason_codes": _final_na(
-                    preliminary.get("decision_reason_codes")),
-                "interpreted_identity": interpreted,
-                "scientific_recommendation": recommendation,
-                "recommendation_basis": recommendation_basis,
-                "review_required": "TRUE" if review_required else "FALSE",
-                "review_reasons": _final_set(review_reasons) or "NONE",
-                "review_disposition": disposition or (
-                    "PENDING" if review_required else "NONE"),
-                "review_rationale": rationale or "NA",
-                "review_record_scope": review_record_scope,
-                "review_record_target": review_record_target,
-                "application_state": application_state,
-                "application_reason": application_reason,
-                "production_assignment": production,
-                "production_assignment_source": production_source,
-                "candidate_roster_relationship": _final_na(
-                    preliminary.get("singlet_library_relationship")
-                    or preliminary.get("proposed_library_expected_status")),
-                "proposal_kind": proposal_kind,
-                "proposal_components": ",".join(donor_components(proposal)) or "NA",
-                "axis_candidate_a_assignment": axis_a or "NA",
-                "axis_candidate_b_assignment": axis_b or "NA",
-                "axis_pair_relationship_to_current_proposal": relationship,
-                "candidate_axis_scope_status": (
-                    _final_na(axis.get("candidate_axis_status")) if axis else
-                    "EXCLUDED" if exclusion else
-                    "NOT_APPLICABLE" if not active_proposal else "UNAVAILABLE"),
-                "candidate_axis_exclusion_reason": _final_na(
-                    exclusion.get("exclusion_reason")),
-                "nuclear_reconciliation_status": nuclear_status,
-                "nuclear_warning_reasons": _final_set(nuclear_warnings) or "NONE",
-                "current_donor_composition": ",".join(donor_components(current)),
-                "proposal_donor_composition": ",".join(donor_components(proposal)) or "NA",
-                "current_ploidy_state": _final_na(
-                    preliminary.get("current_ploidy")
-                    or _final_inferred_ploidy(current)),
-                "proposal_ploidy_state": _final_na(
-                    preliminary.get("proposed_biological_ploidy")
-                    or (_final_inferred_ploidy(proposal) if proposal else "")),
-                "ploidy_evidence_status": ploidy_status,
-                "occupancy_state": _final_na(
-                    preliminary.get("proposed_droplet_state")
-                    or preliminary.get("reconciled_droplet_state")),
-                "occupancy_evidence_status": occupancy,
-                "known_line_relationship": _final_na("|".join(filter(None, (
-                    clean(preliminary.get("proposed_global_biological_status")),
-                    clean(preliminary.get("proposed_library_expected_status")))))),
-                "technical_state": technical_state,
-                "species_evidence_status": "CURRENT=" + _final_na(
-                    preliminary.get("species_current_status")) + ";PROPOSAL=" +
-                    _final_na(preliminary.get("species_alternative_status")),
-                "mitochondrial_evidence_status": _final_na(mt_status),
-                "mitochondrial_resolution_status": _final_na(
-                    preliminary.get("mt_haplotype_resolution")
-                    or preliminary.get("mt_fit_status")),
-                "atac_evidence_status": (
-                    "ATAC_NOT_REQUESTED" if args.evidence_mode == "rna" else
-                    _final_na(preliminary.get("atac_status"))),
-                **frozen_fields, **four_fields,
-                "uid_resolution_status": uid_status,
-                "uid_or_uid_set": _final_na(
-                    preliminary.get("reconciled_uid")
-                    or preliminary.get("uid_candidates")),
-                "metadata_event_status": event_class or "NO_EVENT",
-                "metadata_amendment_proposal": _final_set(
-                    amendment_by_key.get((library, proposal), [])) or "NONE",
-                "library_exchange_status": library_exchange_status,
-                "downstream_release_status": release,
-                "downstream_exclusion_reason": exclusion_reason,
-                "event_identity_evidence_disposition": "NOT_DERIVED",
-                "event_review_scope": "NOT_DERIVED",
-                "review_scope": "NO_IMMEDIATE_REVIEW",
-                "cell_exception_reasons": "NONE",
-                "policy_version": _final_na(preliminary.get("policy_version")),
-                "run_id": args.run_id or "NA",
-                "final_schema_version": FINAL_SCHEMA_VERSION,
-            }
-            _final_apply_three_state(row, args.evidence_mode)
-            for field in axis_fields:
-                if field not in row:
-                    row[field] = axis.get(field, "NA") if axis else "NA"
-            final_cells.append(row)
-
-    unused_review_inputs = sorted(
-        set(review_input) - used_review_inputs,
-        key=lambda key: (natural_key(key[0]), natural_key(key[1])))
-    if unused_review_inputs:
-        raise ValueError(
-            "review input contains targets that do not map to an exact selected "
-            "library/barcode-or-event-id: "
-            + ", ".join(f"{library}/{target}"
-                        for library, target in unused_review_inputs[:10]))
-
-    final_cell_index = {
-        (row["library"], row["barcode"]): row for row in final_cells
-    }
-    if len(final_cell_index) != len(final_cells):
-        raise ValueError("canonical final-cell ledger contains duplicate keys")
-    invalid_safe_statuses = Counter(
-        row["downstream_assignment_status"] for row in final_cells
-        if row["downstream_assignment_status"] in {
-            "CURRENT_RETAINED_INVALID_PROPOSAL",
-            "NO_VALID_CURRENT_ASSIGNMENT",
-        }
-    )
-    if invalid_safe_statuses:
-        print(
-            "WARNING: downstream-safe assignment fallback states: "
-            + ";".join(
-                f"{status}={invalid_safe_statuses[status]}"
-                for status in sorted(invalid_safe_statuses)
-            ),
-            file=sys.stderr,
+        available_axis = axis_by_cell.get((library, barcode), [])
+        matching_axis = [
+            row for row in available_axis
+            if (not event_id or clean(row.get("selected_supported_event_id")) == event_id)
+            and (not proposal or canonical_genotype(row.get("candidate_b", "")) == proposal)
+        ]
+        axis = sorted(
+            matching_axis,
+            key=lambda row: natural_key(clean(row.get("score_pair_id"))))[0] \
+            if matching_axis else {}
+        available_exclusions = exclusion_by_cell.get((library, barcode), [])
+        matching_exclusions = [
+            row for row in available_exclusions
+            if (not event_id or clean(row.get("selected_supported_event_id")) == event_id)
+            and (not proposal or canonical_genotype(
+                row.get("selected_supported_event_proposal", "")) == proposal)
+        ]
+        exclusion = sorted(
+            matching_exclusions,
+            key=lambda row: natural_key(clean(row.get("exclusion_reason"))))[0] \
+            if matching_exclusions else {}
+        selected_axis[(library, barcode)] = axis
+        selected_exclusion[(library, barcode)] = exclusion
+        nuclear_status, nuclear_warnings = _final_axis_status(
+            axis, exclusion, current, proposal,
+            active_proposal and bool(event_id),
         )
+        if len(available_axis) > 1:
+            nuclear_warnings.add("MULTIPLE_CANDIDATE_AXIS_ROWS")
+        if demux_warnings.get(barcode):
+            nuclear_warnings.add(demux_warnings[barcode])
 
+        axis_a = canonical_genotype(axis.get("candidate_a", ""))
+        axis_b = canonical_genotype(axis.get("candidate_b", ""))
+        if axis_a or axis_b:
+            relationship = ";".join((
+                "A=CURRENT" if axis_a == current else
+                "A=ORIGINAL_DEMUX" if axis_a == original else "A=OTHER",
+                "B=PROPOSAL" if axis_b == proposal else "B=OTHER",
+            ))
+        else:
+            relationship = "NOT_APPLICABLE" if not active_proposal else "NO_EMITTED_PAIR"
+
+        frozen_candidates = controlled.get((library, barcode), [])
+        frozen_matching = [
+            row for row in frozen_candidates
+            if (not event_id or clean(row.get("event_id")) == event_id)
+            and (not proposal or canonical_genotype(row.get("candidate_identity", "")) == proposal)
+        ]
+        frozen = sorted(
+            frozen_matching,
+            key=lambda row: natural_key(clean(row.get("condition"))))[0] \
+            if frozen_matching else {}
+        if len(frozen_matching) > 1:
+            raise ValueError(f"Multiple controlled pairs or conditions for {library}/{barcode}/{event_id}; select the intended condition")
+        frozen_plan_key = (library, barcode, event_id, proposal)
+        if not active_proposal:
+            frozen_status = "NOT_APPLICABLE"
+        elif frozen:
+            frozen_current = canonical_genotype(frozen.get("original_identity", ""))
+            frozen_proposal = canonical_genotype(frozen.get("candidate_identity", ""))
+            frozen_status = (
+                "PAIRED_FIXED_PROFILE_FIT_NOT_EMITTED"
+                if frozen_current == current and frozen_proposal == proposal else
+                "PAIRED_ENDPOINTS_DO_NOT_MATCH_CURRENT_COMPARISON"
+            )
+        elif frozen_plan_key in controlled_planned:
+            frozen_status = "PLANNED_NOT_EMITTED"
+        else:
+            frozen_status = "NOT_PLANNED_OR_NOT_APPLICABLE"
+        # A fixed/refitted vote is defined only for the planned, matched donor swap.
+        matched = (frozen_plan_key in controlled_planned and active_proposal and frozen
+                   and canonical_genotype(frozen.get("original_identity")) == current
+                   and canonical_genotype(frozen.get("candidate_identity")) == proposal)
+        paired = frozen if matched else {}
+        if matched:
+            frozen_status = ("PAIRED_FIXED_PROFILE" if math.isfinite(_final_float(paired.get("fixed_delta_c")))
+                             else "PLANNED_FIXED_PAIR_UNAVAILABLE")
+        frozen_fields = {
+            "ambient_frozen_current_c": _final_na(paired.get("fixed_original_c")),
+            "ambient_frozen_proposal_c": _final_na(paired.get("fixed_proposed_c")),
+            "ambient_frozen_proposal_minus_current_c": _final_na(paired.get("fixed_delta_c")),
+            "ambient_matched_refit_proposal_minus_current_c": _final_na(paired.get("joint_delta_c")),
+            "ambient_frozen_current_fit": "NA",
+            "ambient_frozen_proposal_fit": "NA",
+            "ambient_frozen_fit_delta": "NA",
+            "ambient_frozen_current_exact_candidate_burden": "NA",
+            "ambient_frozen_proposal_exact_candidate_burden": "NA",
+            "ambient_frozen_profile_id": frozen_profile_by_library.get(library, "NA"),
+            "ambient_frozen_evaluation_status": frozen_status,
+        }
+        # A refresh can change the cells defining a fitted ambient population.
+        # Old rates or cohort summaries then refer to a different experiment.
+        four_fields = _final_four_arm_fields(
+            library, barcode, library in event_bearing, four_pivot,
+            four_strata, four_summaries, four_burdens)
+        if library in getattr(args, "refresh_changed_ambient_scope", ()):
+            frozen_fields = {key: "NA" for key in frozen_fields}
+            frozen_fields["ambient_frozen_evaluation_status"] = "REFRESHED_INPUT_POPULATION_DIFFERS"
+            # Arm A always uses the unchanged original demux assignment,
+            # original donor roster and demux LLR weights. Arm B/C/D, their
+            # contrasts and cohort summaries depend on the refreshed capture.
+            original_rate = four_fields["ambient_arm_a_c"]
+            production_arm = four_fields["ambient_production_arm"]
+            four_fields = {key: "NA" for key in four_fields}
+            four_fields.update(ambient_arm_a_c=original_rate, ambient_production_arm=production_arm,
+                               ambient_evaluation_status="REFRESHED_INPUT_POPULATION_DIFFERS")
+            if production_arm == "A" and math.isfinite(_final_float(original_rate)):
+                four_fields.update(ambient_production_c=original_rate, ambient_production_minus_original_c="0")
+
+        ploidy_status = _final_ploidy_status(
+            preliminary, current, proposal, nn_confidence)
+        occupancy = clean(preliminary.get("occupancy_resolution_status")) or "NOT_APPLICABLE"
+        technical_state = clean(preliminary.get("competing_technical_state"))
+        if (not technical_state and
+                clean(preliminary.get("proposed_droplet_state")) ==
+                "TECHNICAL_MULTIPLET_CANDIDATE"):
+            technical_state = (
+                clean(preliminary.get("proposed_droplet_constituents"))
+                or "TECHNICAL_MULTIPLET_CANDIDATE")
+        technical_state = technical_state or "NOT_APPLICABLE"
+
+        review_reasons = set()
+        if active_proposal and nuclear_status in {
+                "NUCLEAR_SUPPORTS_CURRENT", "NUCLEAR_UNSTABLE",
+                "NUCLEAR_NONDISCRIMINATING", "NUCLEAR_PAIR_INADEQUATE",
+                "NUCLEAR_PAIR_DOES_NOT_MATCH_CURRENT_COMPARISON",
+                "NUCLEAR_OUTSIDE_PAIR_CONTRACT", "NUCLEAR_UNAVAILABLE"}:
+            review_reasons.add(nuclear_status)
+        if active_proposal and ploidy_status in {"UNAVAILABLE", "CONFLICTED", "SUPPORTS_CURRENT"}:
+            review_reasons.add("PLOIDY_" + ploidy_status)
+        if "UNRESOLVED" in occupancy or "AMBIG" in occupancy:
+            review_reasons.add("OCCUPANCY_" + occupancy)
+        if technical_state != "NOT_APPLICABLE" or _final_bool(
+                preliminary.get("explicit_multiplet_evidence")):
+            review_reasons.add("TECHNICAL_MIXTURE_OR_MULTIPLET")
+        mt_status = clean(preliminary.get("mt_alternative_status")) or "MISSING"
+        if active_proposal and mt_status in {"SUPPORTS_CURRENT", "CONTRADICTS"}:
+            review_reasons.add("MITOCHONDRIAL_" + mt_status)
+        uid_status = clean(preliminary.get("uid_resolution_status")) or "UNAVAILABLE"
+        if any(token in uid_status for token in ("CONFLICT", "MISSING")):
+            review_reasons.add("METADATA_UID_" + uid_status)
+        upstream_warning = demux_warnings.get(barcode)
+        if upstream_warning:
+            review_reasons.add(upstream_warning)
+        event_class = clean(preliminary.get("event_class"))
+        if active_proposal and (
+                "UNRESOLVED" in event_class
+                or clean(preliminary.get("event_confidence")) in {"INSUFFICIENT", "SUGGESTIVE"}):
+            review_reasons.add("EVENT_MECHANISM_REQUIRES_REVIEW")
+        library_exchange_status = _final_set(exchange_by_library.get(library, [])) or "NONE"
+        if active_proposal and any(token in library_exchange_status for token in (
+                "PARTIAL_RECIPROCAL", "UNRESOLVED", "ROSTER_EQUIVALENT")):
+            review_reasons.add("LIBRARY_EXCHANGE_AMBIGUITY")
+        frozen_delta = _final_float(frozen_fields[
+            "ambient_frozen_proposal_minus_current_c"])
+        refit_delta = _final_float(frozen_fields[
+            "ambient_matched_refit_proposal_minus_current_c"])
+        if (math.isfinite(frozen_delta) and math.isfinite(refit_delta)
+                and frozen_delta != 0 and refit_delta != 0
+                and (frozen_delta < 0) != (refit_delta < 0)):
+            review_reasons.add(
+                "AMBIENT_CONTROLLED_REFITTED_DIRECTION_CONFLICT")
+
+        if not active_proposal:
+            recommendation = "NOT_APPLICABLE"
+            interpreted = current
+            recommendation_basis = "NO_ACTIVE_RECONCILIATION_PROPOSAL"
+        elif prelim_applied or action in {"REASSIGN_GENOTYPE", "RECLASSIFY_PLOIDY"}:
+            recommendation = "USE_PROPOSAL"
+            interpreted = proposal
+            recommendation_basis = "PRELIMINARY_RECONCILIATION_ACTION"
+        elif action == "KEEP":
+            recommendation = "USE_CURRENT"
+            interpreted = current
+            recommendation_basis = "PRELIMINARY_RECONCILIATION_KEEP"
+        else:
+            recommendation = "UNRESOLVED"
+            interpreted = "UNRESOLVED"
+            recommendation_basis = "PRELIMINARY_RECONCILIATION_REVIEW"
+
+        cell_review_key = (library, barcode)
+        event_review_key = (library, event_id) if event_id else None
+        review_evidence = _final_review_digest([
+            decision_generation, library, barcode, current, proposal, event_id, demux[barcode],
+            axis, exclusion, frozen_fields, four_fields, library_exchange_status, upstream_warning,
+            amendment_by_key.get((library, proposal), []), nuclear_status, sorted(nuclear_warnings),
+        ])
+        cell_review = review_input.get(cell_review_key, {})
+        _verify_review_subject(cell_review, current, proposal, review_evidence, cell_review_key)
+        event_review = review_input.get(event_review_key, {}) if event_review_key else {}
+        if cell_review:
+            used_review_inputs.add(cell_review_key)
+        if event_review:
+            used_review_inputs.add(event_review_key)
+        review = review_input.get(cell_review_key, {})
+        review_record_scope = "CELL" if review else "NONE"
+        review_record_target = barcode if review else "NA"
+        review_key = cell_review_key if review else None
+        if not review and event_review_key:
+            review = review_input.get(event_review_key, {})
+            if review:
+                review_record_scope = "EVENT"
+                review_record_target = event_id
+                review_key = event_review_key
+        if review:
+            used_review_inputs.add(review_key)
+        disposition = review.get("disposition", "")
+        rationale = review.get("rationale", "")
+        production = prelim_production
+        production_source = (
+            "PRELIMINARY_RECONCILIATION_APPLIED"
+            if prelim_applied else
+            "REFINED_ASSIGNMENT" if refined else "DEMUX_ORIGINAL_ASSIGNMENT"
+        )
+        if disposition == "ACCEPT_PROPOSAL" and cell_review:
+            if not active_proposal:
+                raise ValueError(
+                    f"review ACCEPT_PROPOSAL has no active proposal: {library}/{barcode}")
+            recommendation = "USE_PROPOSAL"
+            interpreted = proposal
+            production = proposal
+            production_source = "EXPLICIT_REVIEW_ACCEPT_PROPOSAL"
+            application_state = "APPLIED"
+            application_reason = rationale or disposition
+        elif disposition == "KEEP_CURRENT":
+            recommendation = "USE_CURRENT"
+            interpreted = current
+            production = current
+            production_source = "EXPLICIT_REVIEW_KEEP_CURRENT"
+            application_state = "NOT_APPLIED"
+            application_reason = rationale or disposition
+        elif disposition == "LEAVE_UNRESOLVED":
+            recommendation = "UNRESOLVED"
+            interpreted = "UNRESOLVED"
+            application_state = "HELD_FOR_REVIEW"
+            application_reason = rationale or disposition
+        elif not active_proposal:
+            application_state = "NOT_APPLICABLE"
+            application_reason = "NO_ACTIVE_RECONCILIATION_PROPOSAL"
+        elif prelim_applied:
+            application_state = "APPLIED"
+            application_reason = "PRESERVED_PRELIMINARY_APPLICATION"
+        elif review_reasons or action != "KEEP":
+            application_state = "HELD_FOR_REVIEW"
+            application_reason = "PRESERVED_PRELIMINARY_NONAPPLICATION"
+        else:
+            application_state = "NOT_APPLIED"
+            application_reason = "PRESERVED_PRELIMINARY_CURRENT_STATE"
+
+        review_required = bool(review_reasons) and not disposition
+        current_droplet = _final_resolved_droplet_state(preliminary)
+        if current_droplet == "TECHNICAL_MULTIPLET":
+            release = "EXCLUDED_TECHNICAL_MULTIPLET"
+            exclusion_reason = "TECHNICAL_MULTIPLET"
+        elif disposition == "LEAVE_UNRESOLVED" or review_required:
+            release = "HELD_FOR_REVIEW"
+            exclusion_reason = _final_set(review_reasons) or "UNRESOLVED"
+        elif not production:
+            release = "EXCLUDED_NO_PRODUCTION_ASSIGNMENT"
+            exclusion_reason = "NO_PRODUCTION_ASSIGNMENT"
+        else:
+            release = "READY"
+            exclusion_reason = "NONE"
+
+        proposal_kind = (
+            "NOT_APPLICABLE" if not proposal else
+            "TECHNICAL_MULTIPLET_HYPOTHESIS"
+            if (action == EMPIRICAL_DOUBLET_ACTION or clean(preliminary.get("proposed_droplet_state")) ==
+            "TECHNICAL_MULTIPLET_CANDIDATE") else
+            "BIOLOGICAL_SINGLE_CELL_IDENTITY")
+        row = {
+            "library": library, "barcode": barcode,
+            **{field: preliminary.get(field, "NA") for field in (*CAPTURE_RELEASE_FIELDS, *NN_RELEASE_FIELDS[:3])},
+            "release_nn_tetraploid_min": nn_confidence,
+            "explicit_multiplet_evidence": preliminary.get("explicit_multiplet_evidence", "NA"),
+            "demux_original_assignment": original,
+            "demux_original_assignment_raw": demux_raw,
+            "refined_assignment": refined or "NA",
+            "comparison_current_assignment": current,
+            "nominated_proposal": proposal or "NA", "event_id": event_id or "NA",
+            "review_evidence_sha256": review_evidence,
+            **{field: preliminary.get(field, "NA") for field in SOURCE_FIELDS},
+            "preliminary_reconciliation_action": action or "NA",
+            "preliminary_action_applied": "TRUE" if prelim_applied else "FALSE",
+            "preliminary_reconciled_assignment": prelim_production,
+            "preliminary_decision_confidence": _final_na(
+                preliminary.get("decision_confidence")),
+            "preliminary_decision_reason_codes": _final_na(
+                preliminary.get("decision_reason_codes")),
+            "interpreted_identity": interpreted,
+            "scientific_recommendation": recommendation,
+            "recommendation_basis": recommendation_basis,
+            "review_required": "TRUE" if review_required else "FALSE",
+            "review_reasons": _final_set(review_reasons) or "NONE",
+            "review_disposition": disposition or (
+                "PENDING" if review_required else "NONE"),
+            "review_rationale": rationale or "NA",
+            "review_record_scope": review_record_scope,
+            "review_record_target": review_record_target,
+            "application_mode": ("AUTO_APPLY" if args.auto_apply is True else
+                "REVIEW_ONLY" if args.auto_apply is False else
+                clean(preliminary.get("application_mode"))),
+            "rna_identity_evidence_state": preliminary.get("rna_identity_evidence_state", ""),
+            "donor_challenger_status": preliminary.get("donor_challenger_status", ""),
+            "nn_supported_ploidy": nn_supported_ploidy(preliminary, nn_confidence),
+            "atac_identity_evidence_state": preliminary.get("atac_identity_evidence_state", ""),
+            "rna_best_identity": preliminary.get("rna_best_identity", ""),
+            "atac_best_identity": preliminary.get("atac_best_identity", ""),
+            "assay_nomination_conflict": preliminary.get("assay_nomination_conflict", "FALSE"),
+            "assay_candidate_ambiguity": preliminary.get("assay_candidate_ambiguity", "FALSE"),
+            "cell_review_disposition": cell_review.get("disposition", "NONE"),
+            "event_review_disposition": event_review.get("disposition", "NONE"),
+            "application_state": application_state,
+            "application_reason": application_reason,
+            "production_assignment": production,
+            "production_assignment_source": production_source,
+            "candidate_roster_relationship": _final_na(
+                preliminary.get("singlet_library_relationship")
+                or preliminary.get("proposed_library_expected_status")),
+            "proposal_kind": proposal_kind,
+            "proposal_components": ",".join(donor_components(proposal)) or "NA",
+            "axis_candidate_a_assignment": axis_a or "NA",
+            "axis_candidate_b_assignment": axis_b or "NA",
+            "axis_pair_relationship_to_current_proposal": relationship,
+            "candidate_axis_scope_status": (
+                _final_na(axis.get("candidate_axis_status")) if axis else
+                "EXCLUDED" if exclusion else
+                "NOT_APPLICABLE" if not active_proposal else "UNAVAILABLE"),
+            "candidate_axis_exclusion_reason": _final_na(
+                exclusion.get("exclusion_reason")),
+            "nuclear_reconciliation_status": nuclear_status,
+            "nuclear_warning_reasons": _final_set(nuclear_warnings) or "NONE",
+            "current_donor_composition": ",".join(donor_components(current)),
+            "proposal_donor_composition": ",".join(donor_components(proposal)) or "NA",
+            "current_ploidy_state": _final_na(
+                preliminary.get("current_ploidy")
+                or _final_inferred_ploidy(current)),
+            "proposal_ploidy_state": _final_na(
+                preliminary.get("proposed_biological_ploidy")
+                or (_final_inferred_ploidy(proposal) if proposal else "")),
+            "ploidy_evidence_status": ploidy_status,
+            "occupancy_state": _final_na(
+                preliminary.get("proposed_droplet_state")
+                or preliminary.get("reconciled_droplet_state")),
+            "reconciled_droplet_state": current_droplet,
+            "occupancy_evidence_status": occupancy,
+            "current_occupancy_status": preliminary.get("current_occupancy_status", ""),
+            **{field: preliminary.get(field, "") for field in OCCUPANCY_FIELDS},
+            **{"current_" + field: preliminary.get("current_" + field, "") for field in OCCUPANCY_FIELDS},
+            "current_physical_state": preliminary.get("current_physical_state", ""),
+            "proposed_physical_state": preliminary.get("proposed_physical_state", ""),
+            "known_line_relationship": _final_na("|".join(filter(None, (
+                clean(preliminary.get("proposed_global_biological_status")),
+                clean(preliminary.get("proposed_library_expected_status")))))),
+            "technical_state": technical_state,
+            "species_evidence_status": "CURRENT=" + _final_na(
+                preliminary.get("species_current_status")) + ";PROPOSAL=" +
+                _final_na(preliminary.get("species_alternative_status")),
+            "mitochondrial_evidence_status": _final_na(mt_status),
+            "mitochondrial_resolution_status": _final_na(
+                preliminary.get("mt_haplotype_resolution")
+                or preliminary.get("mt_fit_status")),
+            "atac_evidence_status": (
+                "ATAC_NOT_REQUESTED" if args.evidence_mode == "rna" else
+                _final_na(preliminary.get("atac_status"))),
+            **frozen_fields, **four_fields,
+            "uid_resolution_status": uid_status,
+            "uid_or_uid_set": _final_na(
+                clean(preliminary.get("reconciled_uid"))
+                or clean(preliminary.get("uid_candidates"))),
+            "uid_candidate_count": preliminary.get("uid_candidate_count", "NA"),
+            "metadata_event_status": event_class or "NO_EVENT",
+            "metadata_amendment_proposal": _final_set(
+                amendment_by_key.get((library, proposal), [])) or "NONE",
+            "library_exchange_status": library_exchange_status,
+            "downstream_release_status": release,
+            "downstream_exclusion_reason": exclusion_reason,
+            "event_identity_evidence_disposition": "NOT_DERIVED",
+            "event_review_scope": "NOT_DERIVED",
+            "review_scope": "NO_IMMEDIATE_REVIEW",
+            "cell_exception_reasons": "NONE",
+            "policy_version": _final_na(preliminary.get("policy_version")),
+            "run_id": args.run_id or "NA",
+            "final_schema_version": FINAL_SCHEMA_VERSION,
+        }
+        if not source_method_current:
+            if legacy_challenger_evidence is None:
+                legacy_challenger_evidence = _release_replay_challengers(args)
+            _join_replay_evidence(row, legacy_challenger_evidence, replay_records)
+        for field in axis_fields:
+            if field not in row:
+                row[field] = axis.get(field, "NA") if axis else "NA"
+        final_cells.append(row)
+
+    prior_members = {barcode: _population_preliminary_member(source, args.evidence_mode)
+                     for barcode, source in indexed.items()}
+    from identity_measured_endpoint import bind_rows, measure_endpoints
+    bind_rows(final_cells, measure_endpoints(decisions_root, library, final_cells))
+    populations = _library_population_context(population_context, library, prior_members, final_cells, args.evidence_mode)
+    for row in final_cells:
+        _bind_population_evidence(row, populations)
+        _final_apply_three_state(row, args.evidence_mode, uid_metadata=indexed[row["barcode"]], local_meta=local_meta,
+                                 culture_lookup=lookup)
+    adjudicated = {row["barcode"]:row for row in final_cells}
     audit_by_cell = defaultdict(list)
+    if replay_records:
+        write_tsv(str(work / f"{library}.{REPLAY_EVIDENCE}"), replay_records, REPLAY_EVIDENCE_FIELDS)
     for row in all_candidate_audit:
         audit_by_cell[(_final_library(row.get("library")), clean(row.get("barcode")))].append(row)
-    for key in sorted(
-            final_cell_index,
-            key=lambda item: (natural_key(item[0]), natural_key(item[1]))):
+    for barcode in sorted(demux, key=natural_key):
+        key = library, barcode
         rows = audit_by_cell.get(key, [])
         if not rows:
             raise ValueError(
                 f"candidate audit has no rows for selected cell: {key[0]}/{key[1]}")
-        preliminary = preliminary_by_cell.get(key, {})
-        current = canonical_genotype(
-            preliminary.get("current_refined_assignment", "")
-            or preliminary.get("original_demux_assignment", ""))
-        proposal = canonical_genotype(preliminary.get("proposed_donor_genotype", ""))
-        active = bool(
-            proposal and proposal != current
-            and reconciliation_action_class(
-                preliminary.get("final_action"))
-            in {"CHANGE", "REVIEW", "UNKNOWN"})
+        preliminary = indexed[barcode]
+        final_row = adjudicated[barcode]
+        current = canonical_genotype(final_row.get("comparison_current_assignment"))
+        proposal = canonical_genotype(final_row.get("nominated_proposal"))
+        active = bool(proposal and proposal != current and
+                      reconciliation_action_class(final_row.get("preliminary_reconciliation_action"))
+                      in {"CHANGE", "REVIEW", "UNKNOWN"})
         axis = selected_axis.get(key, {})
         exclusion = selected_exclusion.get(key, {})
         endpoints = {
@@ -7349,7 +9070,7 @@ def finalize_main():
             if clean(row.get("candidate_eligibility")) == "SET_ASIDE"
         ]
         for row in rows:
-            row["event_id"] = clean(preliminary.get("event_id")) or "NA"
+            row["event_id"] = clean(final_row.get("event_id")) or "NA"
             row["selected_as_proposal"] = "TRUE" if row is chosen_proposal else "FALSE"
             roles = chosen_endpoint_roles.get(id(row), [])
             row["selected_for_candidate_axis"] = "TRUE" if roles else "FALSE"
@@ -7365,12 +9086,253 @@ def finalize_main():
                 f"selected proposal has no candidate-audit row: {key[0]}/{key[1]} {proposal}")
 
     all_candidate_audit.sort(key=lambda row: (
-        natural_key(_final_library(row.get("library"))),
         natural_key(clean(row.get("barcode"))),
         fint(row.get("candidate_priority"), 10**9),
         natural_key(clean(row.get("candidate_canonical"))),
         natural_key(clean(row.get("candidate_kind"))),
     ))
+    # Capture inputs can carry different optional score columns. Remember both
+    # discovery orders, including columns on synthesized endpoints.
+    for row in all_candidate_audit:
+        if _final_library(row.get("library")) != library:
+            raise ValueError(f"{library} candidate audit contains a row from another capture")
+    updated_fields = list(dict.fromkeys(chain.from_iterable(all_candidate_audit)))
+    fields = list(dict.fromkeys([*CANDIDATE_AUDIT_REQUIRED_FIELDS, *candidate_audit_fields, *updated_fields]))
+    _write_reconciled_cells(work / f"{library}.candidate_audit.tsv.gz", all_candidate_audit, fields)
+    # Avoid copying hundreds of columns per barcode through the process queue.
+    with (work / f"{library}.final.pickle").open("wb") as handle:
+        pickle.dump((demux, final_cells, used_review_inputs), handle, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"FINALIZE {library} joined {len(final_cells)} cells, {len(all_candidate_audit)} candidates "
+          f"in {monotonic()-started:.1f}s", flush=True)
+    return library, demux_warning_provenance, candidate_audit_fields, updated_fields, fields
+
+
+_FINAL_CAPTURE_OPERATION = None
+
+
+def _initialize_final_capture(operation):
+    global _FINAL_CAPTURE_OPERATION
+    _FINAL_CAPTURE_OPERATION = operation
+
+
+def _run_final_capture(number):
+    return _FINAL_CAPTURE_OPERATION(number)
+
+
+def _finalize_main(args, work):
+    global FINAL_FIGURE_ROOT_OVERRIDE
+    library_numbers = parse_library_spec(args.libraries)
+    libraries = [f"lib{number}" for number in library_numbers]
+    require_origin_decision_manifest(Path(args.decisions_root) / "reconciliation_manifest.json")
+    output_root = Path(args.output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+    _protect_broader_ledger(output_root / "identity_reconciliation_final_cells.tsv.gz", libraries)
+    if args.figure_root:
+        requested_figure_root = Path(args.figure_root).expanduser()
+        if not requested_figure_root.is_absolute():
+            raise ValueError("--figure-root must be an absolute path")
+        FINAL_FIGURE_ROOT_OVERRIDE = requested_figure_root.resolve(strict=False)
+    else:
+        FINAL_FIGURE_ROOT_OVERRIDE = None
+    assignments_root = output_root.parent / "final_assignments"
+    assignments_root.mkdir(parents=True, exist_ok=True)
+    if args.checkpoint_only and args.review_input:
+        raise ValueError(
+            "--checkpoint-only reuses review decisions already embedded in "
+            "the completed ledger and cannot ingest a new --review-input")
+    resumable = (
+        False if args.review_input or not args.checkpoint_only else
+        _final_resume_checkpoint_available(
+            output_root, assignments_root, libraries,
+            force_replay=args.checkpoint_only))
+    if args.checkpoint_only and not resumable:
+        raise ValueError(
+            "--checkpoint-only requires a compatible published "
+            "final-cell ledger; evidence joins were not started")
+    _final_preserve_prewrite_manifest(
+        output_root, assignments_root, libraries)
+    if resumable:
+        try:
+            return _final_resume_from_checkpoint(
+                args, library_numbers, libraries, output_root,
+                assignments_root)
+        except ValueError as exc:
+            if args.checkpoint_only:
+                raise ValueError(
+                    "checkpoint-only finalization could not safely replay the "
+                    f"completed ledger; evidence joins were not started: {exc}") \
+                    from exc
+            print(
+                "WARNING: existing partial finalization is not safely "
+                f"resumable; rebuilding finalization: {exc}",
+                file=sys.stderr,
+            )
+
+    decisions_root = Path(args.decisions_root)
+    event_rows = _final_read(decisions_root / "all_libraries.identity_events.tsv")
+    exchange_rows = _final_read(
+        decisions_root / "all_libraries.library_exchange_events.tsv")
+    amendment_rows = _final_read(
+        decisions_root / "all_libraries.metadata_amendments_proposed.tsv")
+    selected_libraries = set(libraries)
+    event_rows = [
+        row for row in event_rows
+        if _final_library(row.get("library")) in selected_libraries
+    ]
+    final_event_keys = {
+        (
+            _final_library(row.get("library")),
+            clean(row.get("event_id")),
+            canonical_genotype(row.get("unexpected_component", "")),
+        )
+        for row in event_rows
+        if clean(row.get("event_id"))
+        and canonical_genotype(row.get("unexpected_component", ""))
+    }
+    event_bearing = {
+        _final_library(row.get("library")) for row in event_rows
+        if _final_library(row.get("library")) in selected_libraries
+    }
+
+    exchange_by_library = defaultdict(list)
+    for row in exchange_rows:
+        for own, other in (("library_a", "library_b"), ("library_b", "library_a")):
+            library = _final_library(row.get(own))
+            if library:
+                exchange_by_library[library].append(
+                    f"{_final_library(row.get(other))}:"
+                    f"{_final_na(row.get('exchange_interpretation'))}:"
+                    f"{_final_na(row.get('reciprocal_exchange_status'))}"
+                )
+    amendment_by_key = defaultdict(list)
+    for row in amendment_rows:
+        key = (
+            _final_library(row.get("library")),
+            canonical_genotype(row.get("proposed_donor_genotype", "")),
+        )
+        amendment_by_key[key].append(
+            f"{_final_na(row.get('proposed_metadata_event'))}:"
+            f"{_final_na(row.get('uid_resolution_status'))}"
+        )
+
+    axis_root = Path(args.candidate_axis_root) if args.candidate_axis_root else None
+    if axis_root and (axis_root / "aggregate").is_dir():
+        axis_root = axis_root / "aggregate"
+    axis_rows = _final_read(axis_root / "candidate_axis_cell_scores.tsv.gz") if axis_root else []
+    exclusion_rows = _final_read(axis_root / "candidate_axis_pair_exclusions.tsv.gz") if axis_root else []
+    axis_rows = [
+        row for row in axis_rows
+        if (
+            _final_library(row.get("library")),
+            clean(row.get("selected_supported_event_id")),
+            canonical_genotype(
+                row.get("selected_supported_event_proposal", "")),
+        ) in final_event_keys
+    ]
+    exclusion_rows = [
+        row for row in exclusion_rows
+        if (
+            _final_library(row.get("library")),
+            clean(row.get("selected_supported_event_id")),
+            canonical_genotype(
+                row.get("selected_supported_event_proposal", "")),
+        ) in final_event_keys
+    ]
+    axis_fields = list(dict.fromkeys(chain.from_iterable(axis_rows)))
+    axis_by_cell = defaultdict(list)
+    axis_by_library = defaultdict(list)
+    for row in axis_rows:
+        library = _final_library(row.get("library"))
+        axis_by_cell[(library, clean(row.get("barcode")))].append(row)
+        axis_by_library[library].append(row)
+    exclusion_by_cell = defaultdict(list)
+    exclusions_by_library = defaultdict(list)
+    for row in exclusion_rows:
+        library = _final_library(row.get("library"))
+        exclusion_by_cell[(library, clean(row.get("barcode")))].append(row)
+        exclusions_by_library[library].append(row)
+
+    controlled, frozen_profile_by_library, controlled_planned = (
+        _final_controlled_ambient(args.frozen_ambient_root))
+    four_pivot, four_strata, four_summaries, four_burdens = (
+        _final_four_arm_ambient(args.four_arm_root))
+    changed_ambient = getattr(args, "refresh_changed_ambient_scope", ())
+    if changed_ambient:
+        controlled = {k: rows for k, rows in controlled.items() if k[0] not in changed_ambient}
+        controlled_planned = {k for k in controlled_planned if k[0] not in changed_ambient}
+    review_input = _final_review_input(args.review_input)
+
+    capture_manifest = json.loads((decisions_root / "reconciliation_manifest.json").read_text())
+    operation = partial(
+        _finalize_capture, args=args, work=work, population_context=_release_population_context(decisions_root),
+        cultures=_replay_culture_context(_decision_roster_root(capture_manifest), capture_manifest, libraries,
+                                         require_recorded=False),
+        axis_by_cell=axis_by_cell,
+        exclusion_by_cell=exclusion_by_cell, axis_fields=axis_fields, event_bearing=event_bearing,
+        controlled=controlled, frozen_profile_by_library=frozen_profile_by_library,
+        controlled_planned=controlled_planned, four_pivot=four_pivot, four_strata=four_strata,
+        four_summaries=four_summaries, four_burdens=four_burdens, review_input=review_input,
+        exchange_by_library=exchange_by_library, amendment_by_key=amendment_by_key)
+    workers = min(args.workers, len(libraries))
+    if workers < 1:
+        raise ValueError("finalization requires at least one worker and one selected library")
+    if workers == 1:
+        capture_products = [operation(n) for n in library_numbers]
+    else:
+        # The Linux workers inherit immutable aggregate evidence. Only compact
+        # capture metadata goes through the process queue.
+        with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("fork"),
+                                 initializer=_initialize_final_capture, initargs=(operation,)) as pool:
+            capture_products = list(_run_capture_tasks(pool, _run_final_capture, library_numbers))
+    if changed_ambient:
+        # The workers retained the baseline arm A. The old fitted arm
+        # contrasts also cannot contribute to the cohort's comparison counts.
+        four_pivot = {k: rows for k, rows in four_pivot.items() if k[0] not in changed_ambient}
+    demux_by_library, demux_warning_provenance = {}, {}
+    used_review_inputs = set()
+    final_cells = []
+    for library, provenance, _, _, _ in capture_products:
+        with (work / f"{library}.final.pickle").open("rb") as handle:
+            demux, cells, used = pickle.load(handle)
+        (work / f"{library}.final.pickle").unlink()
+        demux_by_library[library] = demux
+        demux_warning_provenance[library] = provenance
+        final_cells.extend(cells)
+        used_review_inputs.update(used)
+
+    unused_review_inputs = sorted(
+        set(review_input) - used_review_inputs,
+        key=lambda key: (natural_key(key[0]), natural_key(key[1])))
+    if unused_review_inputs:
+        raise ValueError(
+            "review input contains targets that do not map to an exact selected "
+            "library/barcode-or-event-id: "
+            + ", ".join(f"{library}/{target}"
+                        for library, target in unused_review_inputs[:10]))
+
+    final_cell_index = {
+        (row["library"], row["barcode"]): row for row in final_cells
+    }
+    if len(final_cell_index) != len(final_cells):
+        raise ValueError("canonical final-cell ledger contains duplicate keys")
+    invalid_safe_statuses = Counter(
+        row["downstream_assignment_status"] for row in final_cells
+        if row["downstream_assignment_status"] in {
+            "CURRENT_RETAINED_INVALID_PROPOSAL",
+            "NO_VALID_CURRENT_ASSIGNMENT",
+        }
+    )
+    if invalid_safe_statuses:
+        print(
+            "WARNING: downstream-safe assignment fallback states: "
+            + ";".join(
+                f"{status}={invalid_safe_statuses[status]}"
+                for status in sorted(invalid_safe_statuses)
+            ),
+            file=sys.stderr,
+        )
+
+    del operation, axis_by_cell, exclusion_by_cell, final_cell_index
 
     event_extra_fields = [
         "initial_supporting_barcodes", "initial_supporting_count_from_cells",
@@ -7380,7 +9342,7 @@ def finalize_main():
         "proposal_composition", "nuclear_status_distribution",
         "nuclear_stability_distribution", "ploidy_status_distribution",
         "occupancy_status_distribution", "library_exchange_status_final",
-        "ambient_frozen_delta_median", "ambient_assignment_effect_c_minus_b_median",
+        "ambient_frozen_delta_median", "ambient_assignment_effect_c_minus_b_median", "ambient_matched_refit_delta_median",
         "review_required_cells", "review_reason_counts", "event_review_state",
         "n_nuclear_proposal_direction", "n_nuclear_current_direction",
         "n_nuclear_nondirectional", "nuclear_event_pattern",
@@ -7391,7 +9353,9 @@ def finalize_main():
         "final_schema_version",
     ]
     voting_rows_by_event = defaultdict(list)
+    cells_by_event = defaultdict(list)
     for row in final_cells:
+        cells_by_event[(row["library"], row["event_id"])].append(row)
         if clean(row.get("population_votes_in_authoritative_event")).upper() != "TRUE":
             continue
         key = (
@@ -7417,10 +9381,7 @@ def finalize_main():
         event_proposal = canonical_genotype(
             event.get("unexpected_component", ""))
         event_key = (event_library, event_id, event_proposal)
-        linked = [
-            row for row in final_cells
-            if row["library"] == event_library and row["event_id"] == event_id
-        ]
+        linked = cells_by_event.get((event_library, event_id), [])
         interpreted = [
             row for row in linked if row["scientific_recommendation"]
             in {"USE_PROPOSAL", "UNRESOLVED", "NO_IDENTITY_PREFERENCE"}
@@ -7429,6 +9390,7 @@ def finalize_main():
         for row in linked:
             movement.append({
                 "USE_PROPOSAL": "INTERPRETED_AS_PROPOSAL",
+                "USE_MEASURED_WINNER": "INTERPRETED_AS_MEASURED_WINNER",
                 "USE_CURRENT": "RETAINED_CURRENT",
                 "UNRESOLVED": "INTERPRETATION_UNRESOLVED",
                 "NO_IDENTITY_PREFERENCE": "NO_IDENTITY_PREFERENCE",
@@ -7440,7 +9402,7 @@ def finalize_main():
         ]
         frozen_values = [value for value in frozen_values if math.isfinite(value)]
         refit_values = [
-            _final_float(row["ambient_assignment_effect_c_minus_b"])
+            _final_float(row["ambient_matched_refit_proposal_minus_current_c"])
             for row in linked
         ]
         refit_values = [value for value in refit_values if math.isfinite(value)]
@@ -7460,6 +9422,8 @@ def finalize_main():
         )
         frozen_median = median(frozen_values) if frozen_values else "NA"
         refit_median = median(refit_values) if refit_values else "NA"
+        cohort_shifts = [_final_float(row["ambient_assignment_effect_c_minus_b"]) for row in linked]
+        cohort_shifts = [value for value in cohort_shifts if math.isfinite(value)]
         controlled_pattern = _final_ambient_pattern(
             frozen_median, applicable, "CONTROLLED")
         refitted_pattern = _final_ambient_pattern(
@@ -7509,7 +9473,8 @@ def finalize_main():
             "library_exchange_status_final": _final_set(
                 row["library_exchange_status"] for row in linked) or "NONE",
             "ambient_frozen_delta_median": frozen_median,
-            "ambient_assignment_effect_c_minus_b_median": refit_median,
+            "ambient_matched_refit_delta_median": refit_median,
+            "ambient_assignment_effect_c_minus_b_median": median(cohort_shifts) if cohort_shifts else "NA",
             "review_required_cells": sum(
                 row["review_required"] == "TRUE" for row in linked),
             "review_reason_counts": _final_counter(
@@ -7601,9 +9566,21 @@ def finalize_main():
         "atac_evidence_mode", "accounting_status", "warnings",
         "final_schema_version",
     ]
+    final_cells_by_library = defaultdict(list)
+    for row in final_cells:
+        final_cells_by_library[row["library"]].append(row)
+    controlled_plan_by_library = defaultdict(list)
+    for key in controlled_planned:
+        controlled_plan_by_library[key[0]].append(key)
+    controlled_keys_by_library = defaultdict(list)
+    for key in controlled:
+        controlled_keys_by_library[key[0]].append(key)
+    four_counts_by_library = defaultdict(Counter)
+    for (library, _), comparisons in four_pivot.items():
+        four_counts_by_library[library].update(comparisons.keys())
     run_summary = []
     for library in libraries:
-        rows = [row for row in final_cells if row["library"] == library]
+        rows = final_cells_by_library[library]
         library_events = [
             row for row in final_events
             if _final_library(row.get("library")) == library
@@ -7613,30 +9590,26 @@ def finalize_main():
             if row["nominated_proposal"] not in {"NA", row["comparison_current_assignment"]}
         ]
         scored_keys = {
-            (_final_library(row.get("library")), clean(row.get("barcode")))
-            for row in axis_rows if _final_library(row.get("library")) == library
+            (library, clean(row.get("barcode")))
+            for row in axis_by_library[library]
         }
         excluded_keys = {
-            (_final_library(row.get("library")), clean(row.get("barcode")))
-            for row in exclusion_rows if _final_library(row.get("library")) == library
+            (library, clean(row.get("barcode")))
+            for row in exclusions_by_library[library]
         }
         planned_keys = scored_keys | excluded_keys
-        frozen_planned_keys = {
-            key for key in controlled_planned if key[0] == library}
+        frozen_planned_keys = set(controlled_plan_by_library[library])
         frozen_emitted_keys = {
             (
                 key[0], key[1], clean(row.get("event_id")),
                 canonical_genotype(row.get("candidate_identity", "")),
             )
-            for key, values in controlled.items() if key[0] == library
-            for row in values
+            for key in controlled_keys_by_library[library]
+            for row in controlled[key]
             if clean(row.get("event_id"))
             and canonical_genotype(row.get("candidate_identity", ""))
         }
-        four_counts = Counter()
-        for (lib, _), comparisons in four_pivot.items():
-            if lib == library:
-                four_counts.update(comparisons.keys())
+        four_counts = four_counts_by_library[library]
         review_reason_values = [
             reason for row in rows for reason in row["review_reasons"].split(";")
             if reason and reason != "NONE"
@@ -7658,8 +9631,7 @@ def finalize_main():
                 row["nuclear_reconciliation_status"] == "NUCLEAR_UNAVAILABLE"
                 for row in active),
             "candidate_axis_reason_counts": _final_counter(
-                row.get("exclusion_reason") for row in exclusion_rows
-                if _final_library(row.get("library")) == library),
+                row.get("exclusion_reason") for row in exclusions_by_library[library]),
             "candidate_axis_frozen_match_status": (
                 "RAW_FIELDS_COPIED_VERBATIM"
                 if scored_keys else
@@ -7834,10 +9806,14 @@ def finalize_main():
 
     actionable_review = []
     for event in final_events:
-        if event["review_scope"] != "EVENT_REVIEW":
-            continue
         key = (_final_library(event.get("library")), clean(event.get("event_id")))
         explicit = review_input.get(key, {})
+        reviewed_proposal = canonical_genotype(event.get("unexpected_component", ""))
+        members = sorted((r["barcode"], r["review_evidence_sha256"]) for r in cells_by_event.get(key, ()))
+        event_evidence = _final_review_digest([key, reviewed_proposal, members])
+        _verify_review_subject(explicit, "EVENT_LEVEL", reviewed_proposal, event_evidence, key)
+        if event["review_scope"] != "EVENT_REVIEW":
+            continue
         actionable_review.append({
             "review_level": "EVENT_REVIEW",
             "library": key[0],
@@ -7851,6 +9827,7 @@ def finalize_main():
             "review_disposition": explicit.get("disposition", "PENDING"),
             "review_rationale": explicit.get("rationale") or "NA",
             "comparison_current_assignment": "EVENT_LEVEL",
+            "review_evidence_sha256": event_evidence,
             "nominated_proposal": canonical_genotype(
                 event.get("unexpected_component", "")) or "NA",
             "production_assignment": "EVENT_LEVEL",
@@ -7875,6 +9852,7 @@ def finalize_main():
             ),
             "review_scope": "CELL_EXCEPTION_REVIEW",
             "review_reasons": row["cell_exception_reasons"],
+            "review_evidence_sha256": row["review_evidence_sha256"],
             "review_disposition": row["review_disposition"],
             "review_rationale": row["review_rationale"],
             "comparison_current_assignment": row[
@@ -7906,17 +9884,19 @@ def finalize_main():
     event_fields = RECONCILE_EVENT_FIELDS + [
         field for field in event_extra_fields if field not in RECONCILE_EVENT_FIELDS
     ]
-    for row in all_candidate_audit:
-        for field in row:
-            if field not in candidate_audit_fields:
-                candidate_audit_fields.append(field)
-    candidate_fields = CANDIDATE_AUDIT_REQUIRED_FIELDS + [
-        field for field in candidate_audit_fields
-        if field not in CANDIDATE_AUDIT_REQUIRED_FIELDS
-    ]
-    write_tsv(
-        str(output_root / "identity_reconciliation_final_cells.tsv.gz"),
-        final_cells, final_cell_fields)
+    # Preserve the old cohort's initial numeric-library and final audit-sort
+    # field discovery orders, even when optional fields differ across inputs.
+    ordered_audits = sorted(capture_products, key=lambda product: natural_key(product[0]))
+    replay_paths = [work / f"{product[0]}.{REPLAY_EVIDENCE}" for product in ordered_audits]
+    write_tsv(str(output_root / REPLAY_EVIDENCE),
+              chain.from_iterable(iter_tsv(str(path)) for path in replay_paths if path.is_file()),
+              REPLAY_EVIDENCE_FIELDS)
+    candidate_fields = list(dict.fromkeys(chain(
+        CANDIDATE_AUDIT_REQUIRED_FIELDS,
+        chain.from_iterable(product[2] for product in capture_products),
+        chain.from_iterable(product[3] for product in ordered_audits))))
+    _write_reconciled_cells(
+        output_root / "identity_reconciliation_final_cells.tsv.gz", final_cells, final_cell_fields)
     three_state_metrics = _final_write_three_state_products(
         iter(final_cells), final_cell_fields, output_root, assignments_root,
         libraries, demux_by_library)
@@ -7928,15 +9908,16 @@ def finalize_main():
                 for action in sorted(
                     three_state_metrics["unknown_actions"], key=natural_key)),
             file=sys.stderr)
-    write_tsv(
-        str(output_root / "identity_reconciliation_candidate_audit.tsv.gz"),
-        all_candidate_audit, candidate_fields)
+    audit_output = output_root / "identity_reconciliation_candidate_audit.tsv.gz"
+    audit_paths = [work / f"{product[0]}.candidate_audit.tsv.gz" for product in ordered_audits]
+    if all(product[4] == candidate_fields for product in ordered_audits):
+        _merge_reconciled_ledgers(audit_output, audit_paths, candidate_fields)
+    else:
+        _write_reconciled_cells(audit_output,
+            chain.from_iterable(iter_tsv(str(path)) for path in audit_paths), candidate_fields)
     write_tsv(
         str(output_root / "identity_reconciliation_final_events.tsv"),
         final_events, event_fields)
-    write_tsv(
-        str(output_root / "identity_reconciliation_review_queue.tsv.gz"),
-        review_queue, final_cell_fields)
     for field in (
             "fine_no_change_cells", "change_applied_cells",
             "review_needed_cells", "three_state_status_counts",
@@ -7957,7 +9938,7 @@ def finalize_main():
         row["review_needed_cells"] = counts[ASSIGNMENT_STATUS_REVIEW]
         row["three_state_status_counts"] = ";".join(
             f"{status}:{counts[status]}" for status in ASSIGNMENT_STATUSES)
-        row["review_required_cells"] = counts[ASSIGNMENT_STATUS_REVIEW]
+        row["review_required_cells"] = three_state_metrics["review_required_counts"][library]
         reason_counts = three_state_metrics[
             "primary_review_reason_counts"][library]
         row["review_reason_counts"] = ";".join(
@@ -8015,6 +9996,14 @@ JOINT_AGGREGATE_SCHEMA = "joint_doublet_ranked_cell_ledger_v3"
 JOINT_ANALYSIS_SCHEMA = "joint_doublet_post_gather_analysis_v1"
 
 
+def _joint_experiment_libraries():
+    from run_parameters import load_parameter_file
+    experiment = load_parameter_file("joint_doublet_experiment.json")
+    return (f"lib{experiment['CALIBRATION_LIBRARY']}",
+            tuple(f"lib{value}" for value in experiment["FROZEN_EVALUATION_LIBRARIES"]),
+            f"lib{experiment['PATHOLOGICAL_HOLDOUT_LIBRARY']}")
+
+
 def _joint_open(path):
     return gzip.open(path, "rt", encoding="utf-8", errors="replace") \
         if str(path).endswith(".gz") else \
@@ -8025,10 +10014,11 @@ def _joint_barcode(value):
     raw = clean(value).upper()
     if not raw:
         return ""
-    core = raw.split("-", 1)[0]
-    if not re.fullmatch(r"[ACGT]{16}", core):
+    # Joint score products have one DNA16 cell key per capture. Only the
+    # documented group-1 alias may be folded into that key.
+    if not re.fullmatch(r"[ACGT]{16}(?:-1)?", raw):
         return ""
-    return core
+    return raw[:16]
 
 
 def _joint_library(value):
@@ -8446,6 +10436,7 @@ def joint_prepare_parse_args():
 
 def joint_prepare_main():
     args = joint_prepare_parse_args()
+    calibration_library, heldout_libraries, pathological_library = _joint_experiment_libraries()
     library = _joint_library(args.library)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -8463,13 +10454,11 @@ def joint_prepare_main():
         args.rna_runner_ups, args.max_runner_ups)
     atac_runnerups = _joint_runnerups(
         args.atac_runner_ups, args.max_runner_ups)
-    # The fragments file contains the raw barcode universe, including empty
-    # droplets and sequencing background.  A barcode becomes an ATAC-observed
-    # cell only when it occurs in the completed ATAC demux evidence.  Scan the
-    # fragments once for QC features, but retain rows only for canonical cells.
-    atac_observed = (
-        set(atac_assignments) | set(atac_diagnostics) | set(atac_runnerups))
-    canonical_barcodes = set(rna_barcodes) | atac_observed
+    # A capture's filtered RNA roster defines the cell rows. Stale or
+    # off-roster ATAC calls can never add a droplet to the joint cell menu.
+    canonical_barcodes = set(rna_barcodes)
+    reported_atac = set(atac_assignments) | set(atac_diagnostics) | set(atac_runnerups)
+    atac_observed = canonical_barcodes & reported_atac
     fragments = _joint_fragment_features(
         args.atac_fragments, canonical_barcodes)
     ambient_rates = _joint_load_rates(args.ambient_rates)
@@ -8535,11 +10524,11 @@ def joint_prepare_main():
             "library": library,
             "barcode": barcode,
             "cohort_role": (
-                "CALIBRATION_TUNING_ONLY" if library == "lib25" else
+                "CALIBRATION_TUNING_ONLY" if library == calibration_library else
                 "HELD_OUT_FROZEN_EVALUATION"
-                if library in {"lib35", "lib38"} else
+                if library in heldout_libraries else
                 "HELD_OUT_PATHOLOGICAL_INTERPRET_LAST"
-                if library == "lib19" else
+                if library == pathological_library else
                 "ALL40_FEATURE_EXTRACTION_AND_FROZEN_APPLICATION"),
             "rna_called": barcode in rna_called,
             "atac_observed": barcode in atac_observed,
@@ -8764,7 +10753,7 @@ def joint_prepare_main():
         "rna_called_cells": len(rna_called),
         "atac_observed_cells": len(atac_observed),
         "rna_called_missing_atac": len(rna_called - atac_observed),
-        "atac_observed_not_rna_called": len(atac_observed - rna_called),
+        "atac_observed_not_rna_called": len(reported_atac - rna_called),
         "frozen_identity_available": sum(
             bool(row["reconciled_identity_locked"]) for row in ledger_rows),
         "candidate_rows": len(manifest_rows),
@@ -8842,8 +10831,9 @@ def _joint_score_rows(path, modality):
 
 
 def joint_aggregate_parse_args():
+    calibration_library, _, _ = _joint_experiment_libraries()
     parser = argparse.ArgumentParser(
-        description="Calibrate on Library 25 and build the frozen all-library ranked joint-doublet ledger.")
+        description=f"Calibrate on Library {calibration_library[3:]} and build the frozen all-library ranked joint-doublet ledger.")
     parser.add_argument("--input-root", default="")
     parser.add_argument(
         "--input-manifest", default="",
@@ -8851,7 +10841,7 @@ def joint_aggregate_parse_args():
               "RNA/ATAC manifest, and RNA/ATAC score paths."))
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--libraries", nargs="+", required=True)
-    parser.add_argument("--calibration-library", default="25")
+    parser.add_argument("--calibration-library", default=calibration_library[3:])
     parser.add_argument(
         "--allow-missing", action="store_true",
         help=("Warn and preserve incomplete scientific status when an expected "
@@ -8904,6 +10894,7 @@ def _joint_aggregate_sources(args, libraries):
 
 def joint_aggregate_main():
     args = joint_aggregate_parse_args()
+    _, heldout_libraries, pathological_library = _joint_experiment_libraries()
     output_root = Path(args.output_root)
     output_root.mkdir(parents=True, exist_ok=True)
     libraries = [_joint_library(value) for value in args.libraries]
@@ -9253,8 +11244,8 @@ def joint_aggregate_main():
             "schema_version": JOINT_AGGREGATE_SCHEMA,
             "interpretation_order": (
                 1 if library == calibration_library else
-                2 if library in {"lib35", "lib38"} else
-                4 if library == "lib19" else 3),
+                2 if library in heldout_libraries else
+                4 if library == pathological_library else 3),
             "best_candidate_id": best.get("candidate_id", "") if best else "",
             "best_second_state": best.get("second_state", "") if best else "",
             "best_second_copy_vector": best.get("second_copy_vector", "") if best else "",
@@ -9316,10 +11307,13 @@ def joint_aggregate_main():
         (row["library"], row["barcode"]): rank
         for rank, row in enumerate(ranked, 1)}
     within_library_rank = {}
-    for library in libraries:
-        subset = [row for row in ranked if row["library"] == library]
-        for rank, row in enumerate(subset, 1):
-            within_library_rank[(library, row["barcode"])] = rank
+    library_rank_counts = Counter()
+    selected_libraries = set(libraries)
+    for row in ranked:
+        library = row["library"]
+        if library in selected_libraries:
+            library_rank_counts[library] += 1
+            within_library_rank[(library, row["barcode"])] = library_rank_counts[library]
     for row in cell_rows:
         key = (row["library"], row["barcode"])
         row["global_candidate_doublet_rank"] = global_rank.get(key, "")
@@ -9401,9 +11395,12 @@ def joint_aggregate_main():
         str(output_root / f"library{calibration_library.removeprefix('lib')}_calibration.tsv"),
         calibration_rows, list(calibration_rows[0]))
 
+    cells_by_library = defaultdict(list)
+    for row in cell_rows:
+        cells_by_library[row["library"]].append(row)
     summary_rows = []
     for library in libraries:
-        rows = [row for row in cell_rows if row["library"] == library]
+        rows = cells_by_library[library]
         tiers = Counter(row["discovery_priority_tier"] for row in rows)
         conflicts = Counter(row["modality_conflict"] for row in rows)
         summary_rows.append({
@@ -9570,12 +11567,13 @@ def _joint_analysis_quantile(values, probability):
 
 def joint_analyze_main():
     args = joint_analyze_parse_args()
+    calibration_library, heldout_libraries, pathological_library = _joint_experiment_libraries()
     input_root = Path(args.input_root).resolve()
     output_root = Path(args.output_root).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     ledger_path = input_root / "joint_doublet_cell_ledger.tsv.gz"
     candidates_path = input_root / "joint_doublet_candidate_scores.tsv.gz"
-    calibration_path = input_root / "library25_calibration.tsv"
+    calibration_path = input_root / f"library{calibration_library[3:]}_calibration.tsv"
     library_summary_path = input_root / "joint_doublet_library_summary.tsv"
     for path in (
             ledger_path, candidates_path, calibration_path,
@@ -9938,8 +11936,9 @@ def joint_analyze_main():
     total_cells = sum(row["ledger_cells"] for row in summary_rows)
     total_candidates = sum(candidate_status.values()) // 2
     selected_libraries = ", ".join(libraries)
-    heldout_present = [library for library in ("lib35", "lib38")
+    heldout_present = [library for library in heldout_libraries
                        if library in library_counts]
+    heldout_numbers = " and ".join(library[3:] for library in heldout_libraries)
     report_lines = [
         "# Joint RNA/ATAC doublet post-gather diagnostics",
         "",
@@ -9950,17 +11949,17 @@ def joint_analyze_main():
         f"- Gathered libraries: {selected_libraries}",
         f"- Cells in ranked ledger: {total_cells:,}",
         f"- Candidate hypotheses represented: {total_candidates:,}",
-        "- Library 25 is the only empirical calibration reference.",
+        f"- Library {calibration_library[3:]} is the only empirical calibration reference.",
         "- P95/P99 are discovery percentiles, not truth labels, posterior "
         "probabilities, FDR estimates, or final singlet/doublet calls.",
         "- Raw RNA/ATAC top-contributor conflict includes weak and nearly "
         "tied hypotheses; use the both-P95 and top-gap diagnostics below "
         "before interpreting conflict biologically.",
-        "- Library 19 remains the pathological holdout and must be "
+        f"- Library {pathological_library[3:]} remains the pathological holdout and must be "
         "interpreted after the ordinary libraries.",
-        ("- Frozen held-out Libraries 35 and 38 are present."
-         if len(heldout_present) == 2 else
-         "- Frozen held-out Libraries 35 and 38 are not both present, so "
+        (f"- Frozen held-out Libraries {heldout_numbers} are present."
+         if len(heldout_present) == len(heldout_libraries) else
+         f"- Frozen held-out Libraries {heldout_numbers} are not both present, so "
          "the planned held-out evaluation is not yet possible."),
         "",
         "## Library diagnostics",
@@ -10008,8 +12007,8 @@ def joint_analyze_main():
         "candidate_hypotheses": total_candidates,
         "candidate_cells": len(candidate_cell_keys),
         "library25_calibration_only": True,
-        "heldout_35_38_complete": len(heldout_present) == 2,
-        "pathological_library19_interpret_last": "lib19" in library_counts,
+        "heldout_35_38_complete": len(heldout_present) == len(heldout_libraries),
+        "pathological_library19_interpret_last": pathological_library in library_counts,
         "source_files": {
             path.name: path.stat().st_size for path in (
                 ledger_path, candidates_path, calibration_path,
@@ -10037,6 +12036,7 @@ def joint_analyze_main():
 _COMMANDS = {
     "metadata": metadata_main,
     "candidates": candidates_main,
+    "rna-cached-audit": rna_cached_audit_main,
     "doublet-context": doublet_context_main,
     "reconcile": reconcile_main,
     "optional-status": optional_status_main,

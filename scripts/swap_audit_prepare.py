@@ -18,15 +18,13 @@ import argparse
 import json
 import os
 import shlex
-import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List
 
 from swap_audit_lib import (
     build_allowed_from_expected,
-    canonical_identity,
     discover_demux_prefixes,
-    identity_type,
     now_iso,
     normalize_library,
     parse_expected_metadata,
@@ -34,7 +32,6 @@ from swap_audit_lib import (
     read_allowed_identities,
     read_samples,
     safe_symlink,
-    sort_identity_key,
     write_tsv,
 )
 
@@ -220,39 +217,79 @@ def write_command_script(path: Path, command_lines: List[str]) -> None:
     os.chmod(path, 0o755)
 
 
+def _publish_roster(path: Path, text: str) -> None:
+    """Keep the previous complete roster visible while a concurrent worker writes."""
+    if path.is_file() and path.read_text() == text:
+        return
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        staged = Path(staging) / path.name
+        staged.write_text(text)
+        os.replace(staged, path)
+
+
+def prepare_audit_rosters(audit_root, samples_path, expected_pool_metadata,
+                          allowed_identities=None, allowed_identities_source="auto"):
+    """Prepare the posthoc donor menus used by both assays.
+
+    The broad list is the count panel's donor universe. The other list is an
+    explicit project-wide list or one derived from every expected pool.
+    """
+    audit_root = Path(audit_root)
+    audit_root.mkdir(parents=True, exist_ok=True)
+    samples = read_samples(samples_path)
+    if not samples:
+        raise ValueError(f"sample list is empty: {samples_path}")
+    if len(set(samples)) != len(samples):
+        raise ValueError(f"duplicate donors in count panel: {samples_path}")
+    expected = parse_expected_metadata(expected_pool_metadata, samples)
+    source = allowed_identities_source
+    if source == "auto":
+        source = "file" if allowed_identities else "expected_pool"
+    if source == "file":
+        if not allowed_identities:
+            raise ValueError("--allowed_identities_source file requires --allowed_identities")
+        allowed, allowed_meta = read_allowed_identities(allowed_identities, samples)
+        allowed_meta["allowed_identities_input"] = str(Path(allowed_identities).resolve())
+    elif source == "expected_pool":
+        allowed, allowed_meta = build_allowed_from_expected(expected, samples, include_all_singlets=True)
+        allowed_meta["allowed_identities_input"] = "NA"
+    else:
+        raise ValueError(f"unknown allowed identity source: {source}")
+    if not allowed:
+        raise ValueError("constrained audit roster is empty")
+    allowed_meta["allowed_identities_source"] = source
+
+    broad = audit_root / f"all_{len(samples)}_individuals.txt"
+    constrained = audit_root / "global_allowed_singlets_homotypics_fusions.txt"
+    _publish_roster(broad, "\n".join(samples) + "\n")
+    _publish_roster(constrained, "\n".join(allowed) + "\n")
+    _publish_roster(audit_root / "allowed_identities_manifest.json",
+                    json.dumps(allowed_meta, indent=2, sort_keys=True) + "\n")
+    return samples, expected, broad, constrained, allowed_meta
+
+
+def audit_demux_commands(audit_dir, lib, all_singlets_path, constrained_path,
+                         binary="demux_parallel", threads=8, extra_args=()):
+    """Construct native cached assignments for all donor pairs and project identities."""
+    commands = []
+    for mode, option, roster in (("unconstrained", "-i", all_singlets_path),
+                                 ("constrained", "-I", constrained_path)):
+        prefix = Path(audit_dir) / f"{lib}_audit_{mode}"
+        commands.append([
+            str(binary), "-o", str(prefix), "--reuse_counts", option, str(roster),
+            "-D", "0.5", "-N", "0", "--n_runner_ups", "250", "--close_threshold", "20",
+            "-t", str(threads), *map(str, extra_args),
+        ])
+    return commands
+
+
 def main() -> int:
     args = parse_args()
     audit_root = Path(args.audit_root).resolve()
-    audit_root.mkdir(parents=True, exist_ok=True)
-
-    samples = read_samples(args.vcf_samples)
-    if not samples:
-        raise SystemExit(f"ERROR: sample list is empty: {args.vcf_samples}")
+    samples, expected, all_singlets_file, constrained_file, allowed_meta = prepare_audit_rosters(
+        audit_root, args.vcf_samples, args.expected_pool_metadata,
+        args.allowed_identities, args.allowed_identities_source)
     sample_set = set(samples)
-    expected = parse_expected_metadata(args.expected_pool_metadata, samples)
-
-    source = args.allowed_identities_source
-    if source == "auto":
-        source = "file" if args.allowed_identities else "expected_pool"
-    if source == "file":
-        if not args.allowed_identities:
-            raise SystemExit("ERROR: --allowed_identities_source file requires --allowed_identities")
-        allowed, allowed_meta = read_allowed_identities(args.allowed_identities, samples)
-        allowed_meta["allowed_identities_source"] = "file"
-        allowed_meta["allowed_identities_input"] = str(Path(args.allowed_identities).resolve())
-    else:
-        allowed, allowed_meta = build_allowed_from_expected(expected, samples, include_all_singlets=True)
-        allowed_meta["allowed_identities_source"] = "expected_pool"
-        allowed_meta["allowed_identities_input"] = "NA"
-
-    # Broad unconstrained singlets file is generated directly from samples.
-    all_singlets_file = audit_root / f"all_{len(samples)}_individuals.txt"
-    all_singlets_file.write_text("\n".join(samples) + "\n")
-
-    constrained_file = audit_root / "global_allowed_singlets_homotypics_fusions.txt"
-    constrained_file.write_text("\n".join(allowed) + "\n")
-    (audit_root / "allowed_identities_manifest.json").write_text(json.dumps(allowed_meta, indent=2, sort_keys=True) + "\n")
-
     discovered = discover_demux_prefixes(args.demux_root)
     libs = parse_library_list(args.libraries, expected)
     if not libs:
@@ -327,14 +364,8 @@ def main() -> int:
         }
         (audit_dir / f"{lib}.capabilities.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
 
-        lib_audit_commands = [
-            "demux_parallel "
-            f"-o {audit_dir / (lib + '_audit_unconstrained')} --reuse_counts "
-            f"-i {all_singlets_file} -D 0.5 -N 0 --n_runner_ups 250 --close_threshold 20 -t 8",
-            "demux_parallel "
-            f"-o {audit_dir / (lib + '_audit_constrained')} --reuse_counts "
-            f"-I {constrained_file} -D 0.5 -N 0 --n_runner_ups 250 --close_threshold 20 -t 8",
-        ]
+        lib_audit_commands = [shlex.join(command) for command in audit_demux_commands(
+            audit_dir, lib, all_singlets_file, constrained_file)]
         command_lines.extend(lib_audit_commands)
 
         q = shlex.quote

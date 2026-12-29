@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -30,9 +31,13 @@
 #include <vector>
 #include <dirent.h>
 #include <float.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // CellBouncer / htswrapper barcode encoder used by .counts files.
 #include <htswrapper/bc.h>
@@ -687,25 +692,35 @@ static void update_score(ScoreAccum& acc, double expected_p, double ref, double 
     acc.bins += 1;
 }
 
+// Tokenize numeric count fields without allocating a string/vector per row.
+// Preserve the permissive legacy parsing, including empty and extra columns.
+static bool count_fields(char* buffer,char* fields[7]){
+    fields[0]=buffer;
+    for(int i=1;i<7;++i){
+        char* tab=strchr(fields[i-1],'\t');if(!tab)return false;
+        *tab='\0';fields[i]=tab+1;
+    }
+    if(*fields[6]=='\0')return false;
+    char* extra=strchr(fields[6],'\t');if(extra)*extra='\0';
+    return true;
+}
+
 static void stream_counts(const string& path, unordered_map<unsigned long, CellInfo>& cells,
                           double e_ref, double e_alt){
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) die("could not open counts: " + path);
     char buf[1<<20];
     while (gzgets(gz, buf, sizeof(buf))){
-        string line(buf);
-        if (line.empty()) continue;
-        vector<string> f = split(line, '\t');
-        if (f.size() < 7) continue;
-        unsigned long cell = strtoul(f[0].c_str(), nullptr, 10);
+        char* f[7];if(!count_fields(buf,f))continue;
+        unsigned long cell = strtoul(f[0], nullptr, 10);
         auto it = cells.find(cell);
         if (it == cells.end()) continue;
-        int indv1 = atoi(f[1].c_str());
-        int type1 = atoi(f[2].c_str());
-        int indv2 = atoi(f[3].c_str());
-        int type2 = atoi(f[4].c_str());
-        double ref = atof(f[5].c_str());
-        double alt = atof(f[6].c_str());
+        int indv1 = atoi(f[1]);
+        int type1 = atoi(f[2]);
+        int indv2 = atoi(f[3]);
+        int type2 = atoi(f[4]);
+        double ref = atof(f[5]);
+        double alt = atof(f[6]);
         double p = 0.0;
         if (expected_for_record(it->second.assignment, indv1, type1, indv2, type2, p)){
             update_score(it->second.assigned_acc, p, ref, alt, e_ref, e_alt);
@@ -731,15 +746,12 @@ static void stream_species_counts(const string& path,
     long line_no = 0;
     while (gzgets(gz, buf, sizeof(buf))){
         ++line_no;
-        string line(buf);
-        if (line.empty()) continue;
-        vector<string> f = split(line, '\t');
-        if (f.size() < 7) continue;
-        unsigned long cell = strtoul(f[0].c_str(), nullptr, 10);
-        int indv1 = atoi(f[1].c_str());
-        int type1 = atoi(f[2].c_str());
-        int indv2 = atoi(f[3].c_str());
-        int type2 = atoi(f[4].c_str());
+        char* f[7];if(!count_fields(buf,f))continue;
+        unsigned long cell = strtoul(f[0], nullptr, 10);
+        int indv1 = atoi(f[1]);
+        int type1 = atoi(f[2]);
+        int indv2 = atoi(f[3]);
+        int type2 = atoi(f[4]);
         if (indv1 < 0 || indv1 >= n_species || (indv2 >= 0 && indv2 >= n_species)){
             stringstream ss;
             ss << "species_counts dimensional guard failed at line " << line_no
@@ -749,8 +761,8 @@ static void stream_species_counts(const string& path,
         }
         auto it = cells.find(cell);
         if (it == cells.end()) continue;
-        double ref = atof(f[5].c_str());
-        double alt = atof(f[6].c_str());
+        double ref = atof(f[5]);
+        double alt = atof(f[6]);
         double p = 0.0;
         if (it->second.has_expected_species && expected_for_record(it->second.expected_species_identity, indv1, type1, indv2, type2, p)){
             update_score(it->second.species_expected_acc, p, ref, alt, e_ref, e_alt);
@@ -978,8 +990,10 @@ static vector<CandidateHypothesis> load_candidate_manifest(
         const size_t first_plus = c.donor_genotype.find('+');
         const bool too_many = first_plus != string::npos && c.donor_genotype.find('+', first_plus + 1) != string::npos;
         if (!c.donor_genotype.empty() && !too_many){
-            try { c.identity = parse_identity(c.donor_genotype, sample2idx); c.scoreable = true; }
-            catch (...) { c.scoreable = false; }
+            const vector<string> parts=split(c.donor_genotype,'+');
+            bool all_present=!parts.empty()&&c.donor_genotype.back()!='+';
+            for(const string& part:parts)if(sample2idx.find(trim(part))==sample2idx.end())all_present=false;
+            if(all_present){c.identity=parse_identity(c.donor_genotype,sample2idx);c.scoreable=true;}
         }
         const unsigned long encoded = bc_ul(c.barcode);
         if (candidate_axis_mode){
@@ -1005,21 +1019,67 @@ static void score_candidate_counts(
     double e_alt){
     gzFile gz = gzopen(path.c_str(), "rb");
     if (!gz) die("could not open counts: " + path);
+    // Nuclear expectations have only five values. Keep the original arithmetic
+    // and addition order, but compute the logarithms once per invocation.
+    double expected_adjusted[5], log_alt[5], log_ref[5];
+    for (int i=0; i<5; ++i){
+        expected_adjusted[i] = adjust_expected(i / 4.0, e_ref, e_alt);
+        double q = expected_adjusted[i];
+        if (q < 1e-12) q = 1e-12;
+        if (q > 1.0 - 1e-12) q = 1.0 - 1e-12;
+        log_alt[i] = log(q); log_ref[i] = log(1.0 - q);
+    }
+    // The producer groups counts by barcode. Index only the current cell's
+    // candidates; unrelated donor categories need no numeric scoring/parsing.
+    unordered_map<uint64_t,vector<size_t>> candidate_groups;
+    unsigned long indexed_cell=0;bool have_index=false;
+    const auto genotype_key=[](int a,int b){
+        if(b<0)b=a;
+        if(a>b)swap(a,b);
+        return (uint64_t)(uint32_t)a<<32|(uint32_t)b;
+    };
     char buf[1<<20];
     while (gzgets(gz, buf, sizeof(buf))){
-        vector<string> f = split(string(buf), '\t');
-        if (f.size() < 7) continue;
-        const unsigned long cell = strtoul(f[0].c_str(), nullptr, 10);
+        char* f[7];if(!count_fields(buf,f))continue;
+        const unsigned long cell = strtoul(f[0], nullptr, 10);
         auto hit = by_cell.find(cell); if (hit == by_cell.end()) continue;
-        const int indv1 = atoi(f[1].c_str()), type1 = atoi(f[2].c_str());
-        const int indv2 = atoi(f[3].c_str()), type2 = atoi(f[4].c_str());
-        const double ref = atof(f[5].c_str()), alt = atof(f[6].c_str());
-        for (size_t ci : hit->second){
+        if(!have_index||cell!=indexed_cell){
+            candidate_groups.clear();
+            for(size_t ci:hit->second)if(candidates[ci].scoreable){
+                const auto& identity=candidates[ci].identity;
+                candidate_groups[genotype_key(identity.a,identity.b)].push_back(ci);
+            }
+            indexed_cell=cell;have_index=true;
+        }
+        const int indv1=atoi(f[1]),indv2=atoi(f[3]);
+        const auto matching=candidate_groups.find(genotype_key(indv1,indv2));
+        if(matching==candidate_groups.end())continue;
+        const int type1=atoi(f[2]),type2=atoi(f[4]);
+        const double ref=atof(f[5]),alt=atof(f[6]);
+        bool computed = false;
+        double depth = 0.0, error = 0.0, likelihood = 0.0;
+        for (size_t ci : matching->second){
             CandidateHypothesis& c = candidates[ci]; if (!c.scoreable) continue;
             double expected = 0.0;
             if (!expected_for_record(c.identity, indv1, type1, indv2, type2, expected)) continue;
-            update_score(c.accum, expected, ref, alt, e_ref, e_alt);
-            c.log_likelihood += binom_log_kernel(ref, alt, adjust_expected(expected, e_ref, e_alt));
+            if (!computed){
+                const bool standard = type1 >= 0 && type1 <= 2 &&
+                    (indv2 == -1 || (type2 >= 0 && type2 <= 2));
+                const int index = indv2 == -1 ? 2 * type1 : type1 + type2;
+                const double adjusted = standard ? expected_adjusted[index] :
+                    adjust_expected(expected, e_ref, e_alt);
+                depth = ref + alt;
+                if (!(depth <= 0)) error = depth * fabs(alt / depth - adjusted);
+                likelihood = standard ? alt * log_alt[index] + ref * log_ref[index] :
+                    binom_log_kernel(ref, alt, adjusted);
+                computed = true;
+            }
+            if (!(depth <= 0)){
+                c.accum.abs_error_weighted += error;
+                c.accum.depth += depth;
+                c.accum.bins += 1;
+            }
+            c.log_likelihood += likelihood;
         }
     }
     if (gzclose(gz) != Z_OK) die("failed closing counts: " + path);
@@ -1054,7 +1114,6 @@ static void write_candidate_scores(
                 break;
             }
         }
-        if (cur_idx == (size_t)-1 && !kv.second.empty()) cur_idx = kv.second.front();
         if (cur_idx != (size_t)-1 && candidates[cur_idx].scoreable && candidates[cur_idx].accum.depth >= min_evidence) cur = candidates[cur_idx].log_likelihood;
         for (size_t ci : kv.second) current_ll[ci] = cur;
     }
@@ -1089,94 +1148,11 @@ static int stable_fold_cpp(int tid, int pos, int folds){
 }
 
 static void score_site_folds(
-    const string& sites_path,
-    const string& obs_path,
-    const string& output,
+    const string& sites_path,const string& obs_path,const string& output,
     vector<CandidateHypothesis>& candidates,
     const unordered_map<unsigned long, vector<size_t>>& by_cell,
-    int n_samples,
-    int folds,
-    double e_ref,
-    double e_alt){
-    if (output.empty()) return;
-    if (folds < 1) folds = 1;
-    vector<vector<FoldAccum>> accum(candidates.size(), vector<FoldAccum>(folds));
-    if (!file_exists(sites_path) || !file_exists(obs_path)){
-        gzFile out = gzopen(output.c_str(), "wb"); if (!out) die("could not open fold output: " + output);
-        gzprintf(out, "library\tbarcode\thypothesis_id\tfold\tfold_delta_ll\tfold_informative_depth\tfold_status\tschema_version\n");
-        for (const auto& c : candidates) for (int f=0; f<folds; ++f) gzprintf(out, "%s\t%s\t%s\t%d\tNA\t0\tSITE_FOLD_UNAVAILABLE\tidentity_site_fold_scores_v1\n", c.library.c_str(), c.barcode.c_str(), c.hypothesis_id.c_str(), f);
-        gzclose(out); return;
-    }
-    // The site sidecar contains the complete panel (often ~20 million sites).
-    // Discover the much smaller set observed in candidate cells before loading
-    // genotypes; loading the whole panel scales as panel_sites * roster_size and
-    // can exceed memory for large-pool libraries.
-    unordered_set<uint64_t> observed_sites;
-    observed_sites.reserve(by_cell.size() * 32);
-    char buf[1<<20];
-    gzFile discovery_gz = gzopen(obs_path.c_str(), "rb");
-    if (!discovery_gz) die("could not open pileup observations: " + obs_path);
-    while (gzgets(discovery_gz, buf, sizeof(buf))){
-        vector<string> f = split(string(buf), '\t');
-        if (f.size() < 5) continue;
-        const unsigned long bc = strtoul(f[0].c_str(), nullptr, 10);
-        if (by_cell.find(bc) == by_cell.end()) continue;
-        const double ref = atof(f[3].c_str());
-        const double alt = atof(f[4].c_str());
-        if (ref + alt <= 0.0) continue;
-        observed_sites.insert(site_key(atoi(f[1].c_str()), atoi(f[2].c_str())));
-    }
-    if (gzclose(discovery_gz) != Z_OK)
-        die("failed closing pileup observations: " + obs_path);
-
-    unordered_map<uint64_t, FoldSite> sites;
-    sites.reserve(observed_sites.size());
-    gzFile sgz = gzopen(sites_path.c_str(), "rb"); if (!sgz) die("could not open pileup sites: " + sites_path);
-    while (gzgets(sgz, buf, sizeof(buf))){
-        vector<string> f = split(string(buf), '\t'); if ((int)f.size() < 5 + n_samples) continue;
-        int tid = atoi(f[0].c_str()), pos = atoi(f[2].c_str());
-        const uint64_t key = site_key(tid, pos);
-        if (observed_sites.find(key) == observed_sites.end()) continue;
-        FoldSite site; site.genotype.resize(n_samples, -1);
-        for (int i=0;i<n_samples;++i)
-            site.genotype[i]=(int8_t)atoi(f[5+i].c_str());
-        sites[key] = site;
-    }
-    if (gzclose(sgz) != Z_OK) die("failed closing pileup sites: " + sites_path);
-    observed_sites.clear();
-    observed_sites.rehash(0);
-    gzFile ogz = gzopen(obs_path.c_str(), "rb"); if (!ogz) die("could not open pileup observations: " + obs_path);
-    while (gzgets(ogz, buf, sizeof(buf))){
-        vector<string> f = split(string(buf), '\t'); if (f.size() < 5) continue;
-        unsigned long bc = strtoul(f[0].c_str(), nullptr, 10); auto hit = by_cell.find(bc); if (hit == by_cell.end()) continue;
-        int tid=atoi(f[1].c_str()), pos=atoi(f[2].c_str()); auto sit=sites.find(site_key(tid,pos)); if (sit==sites.end()) continue;
-        double ref=atof(f[3].c_str()), alt=atof(f[4].c_str()); int fold=stable_fold_cpp(tid,pos,folds);
-        for (size_t ci : hit->second){
-            const CandidateHypothesis& c=candidates[ci]; if(!c.scoreable) continue;
-            int ga = c.identity.a >= 0 && c.identity.a < n_samples ? sit->second.genotype[c.identity.a] : -1;
-            int gb = c.identity.b >= 0 && c.identity.b < n_samples ? sit->second.genotype[c.identity.b] : -1;
-            if (ga < 0 || ga > 2) continue;
-            double p = 0.0;
-            if (c.identity.b < 0 || c.identity.a == c.identity.b) p = ga / 2.0;
-            else { if (gb < 0 || gb > 2) continue; p = (ga + gb) / 4.0; }
-            FoldAccum& a=accum[ci][fold]; a.ll += binom_log_kernel(ref,alt,adjust_expected(p,e_ref,e_alt)); a.depth += ref+alt; a.units += 1;
-        }
-    }
-    if (gzclose(ogz) != Z_OK) die("failed closing pileup observations: " + obs_path);
-    vector<vector<double>> current(candidates.size(), vector<double>(folds,NAN));
-    for (const auto& kv:by_cell){
-        size_t cur=(size_t)-1; for(size_t ci:kv.second){if(candidates[ci].donor_genotype==candidates[ci].current_donor_genotype){cur=ci;break;}}
-        if(cur==(size_t)-1&&!kv.second.empty()) cur=kv.second.front();
-        if(cur!=(size_t)-1) for(int f=0;f<folds;++f) for(size_t ci:kv.second) current[ci][f]=accum[cur][f].depth>0?accum[cur][f].ll:NAN;
-    }
-    gzFile out=gzopen(output.c_str(),"wb"); if(!out)die("could not open fold output: "+output);
-    gzprintf(out,"library\tbarcode\thypothesis_id\tfold\tfold_delta_ll\tfold_informative_depth\tfold_status\tschema_version\n");
-    for(size_t i=0;i<candidates.size();++i) for(int f=0;f<folds;++f){
-        double delta=(accum[i][f].depth>0&&isfinite(current[i][f]))?accum[i][f].ll-current[i][f]:NAN;
-        gzprintf(out,"%s\t%s\t%s\t%d\t%s\t%s\t%s\tidentity_site_fold_scores_v1\n",candidates[i].library.c_str(),candidates[i].barcode.c_str(),candidates[i].hypothesis_id.c_str(),f,fmt(delta).c_str(),fmt(accum[i][f].depth).c_str(),accum[i][f].depth>0?"PASS":"NO_INFORMATIVE_SITES");
-    }
-    gzclose(out);
-}
+    int n_samples,int folds,double e_ref,double e_alt,uint64_t memory_mb,
+    const string& competition_fits);
 
 // -------------------------------------------------------------------------
 // Common-evidence post-reconciliation identity probabilities
@@ -2167,10 +2143,10 @@ static long double strict_ld(const string& raw, const string& context){
 
 static string axis_fmt(long double value){
     if (!isfinite(value)) return "NA";
-    ostringstream out;
-    out.precision(numeric_limits<long double>::max_digits10);
-    out << value;
-    return out.str();
+    char buffer[128];
+    snprintf(buffer,sizeof(buffer),"%.*Lg",
+        numeric_limits<long double>::max_digits10,value);
+    return string(buffer);
 }
 
 static string axis_fmt6(double value){
@@ -2453,19 +2429,14 @@ private:
 struct AxisUnit {
     int32_t tid = -1;
     int32_t pos = -1;
-    long double ref = 0.0L;
-    long double alt = 0.0L;
-    long double y = 0.0L;
-    long double p_a = 0.0L;
-    long double p_b = 0.0L;
+    bool discriminating = false;
+    // Populated only when final hard-reference scoring elides equal endpoints.
+    uint32_t common_index = 0;
     long double a = 0.0L;
     long double b = 0.0L;
     long double n = 0.0L;
     long double d = 0.0L;
     long double m = 0.0L;
-    long double ll_a = 0.0L;
-    long double ll_b = 0.0L;
-    bool discriminating = false;
 };
 
 struct AxisSums {
@@ -2474,6 +2445,9 @@ struct AxisSums {
     long double d = 0.0L;
     long double sum_abs_n = 0.0L;
     long double sum_abs_m = 0.0L;
+    // Accumulation can be wider than the fitted parameters that define the
+    // endpoints. Widening binary64 fits must not claim long-double separation.
+    long double prediction_epsilon = numeric_limits<long double>::epsilon();
 };
 
 struct AxisNumericResult {
@@ -2512,7 +2486,7 @@ static AxisSamplingBrier axis_sampling_brier(
 static AxisNumericResult axis_numeric(const AxisSums& sums){
     AxisNumericResult result;
     const long double epsilon = numeric_limits<long double>::epsilon();
-    result.tau_d = 64.0L * epsilon * max(sums.w, 1.0L);
+    result.tau_d = 64.0L * max(epsilon, sums.prediction_epsilon) * max(sums.w, 1.0L);
     result.tau_m = 64.0L * epsilon *
         max(2.0L * sums.sum_abs_n + sums.d, 1.0L);
     if (sums.w == 0.0L) return result;
@@ -2546,6 +2520,46 @@ static AxisSums axis_sum_units(const vector<AxisUnit>& units){
     return result;
 }
 
+// Feeding zero to Kahan summation can flush a pending correction. Replay
+// the zeros of each omitted run until the state stops changing, then the
+// remaining identical zero additions would be fixed points.
+static void axis_add_zero_run(AxisKahan& sum, size_t count){
+    if (sum.correction == 0.0L) return;
+    while (count--){
+        const long double before = sum.value, correction = sum.correction;
+        sum.add(0.0L);
+        if (sum.value == before && sum.correction == correction) break;
+    }
+}
+
+static AxisSums axis_sum_sparse_hard_units(const vector<AxisUnit>& units,
+        size_t common_sites, AxisKahan& margin){
+    AxisKahan n, d, abs_n, abs_m;
+    size_t next = 0;
+    const auto zeros = [&](size_t end){
+        const size_t count = end - next;
+        if (!count) return;
+        axis_add_zero_run(n, count);
+        axis_add_zero_run(d, count);
+        axis_add_zero_run(abs_n, count);
+        axis_add_zero_run(abs_m, count);
+        axis_add_zero_run(margin, count);
+    };
+    for (const AxisUnit& unit : units){
+        zeros(unit.common_index);
+        n.add(unit.n); d.add(unit.d);
+        abs_n.add(fabsl(unit.n)); abs_m.add(fabsl(unit.m));
+        margin.add(unit.m);
+        next = size_t(unit.common_index) + 1;
+    }
+    zeros(common_sites);
+    AxisSums result;
+    result.w = common_sites;
+    result.n = n.value; result.d = d.value;
+    result.sum_abs_n = abs_n.value; result.sum_abs_m = abs_m.value;
+    return result;
+}
+
 static long double axis_probability_from_delta(long double delta){
     if (!isfinite(delta)) return NAN;
     if (delta >= 0.0L)
@@ -2568,31 +2582,55 @@ static string normalized_contig(string value){
     return lowercase(value);
 }
 
-static bool axis_expected(
-        const Identity& identity,
-        const AxisSiteDefinition& site,
-        const unordered_map<int,size_t>& donor_slot,
-        long double& expected){
-    auto first = donor_slot.find(identity.a);
-    if (first == donor_slot.end()) return false;
-    const int ga = site.genotype[first->second];
-    if (ga < 0 || ga > 2) return false;
-    if (identity.b < 0 || identity.a == identity.b){
-        expected = (long double)ga / 2.0L;
+struct AxisGenotypeSlots {
+    size_t first=0, second=0;
+    bool single=false, available=false;
+
+    void bind(const Identity& identity, const unordered_map<int,size_t>& donor_slot){
+        const auto a=donor_slot.find(identity.a);
+        if (a==donor_slot.end()) return;
+        first=a->second;
+        single=identity.b<0 || identity.a==identity.b;
+        if (!single){
+            const auto b=donor_slot.find(identity.b);
+            if (b==donor_slot.end()) return;
+            second=b->second;
+        }
+        available=true;
+    }
+
+    template<class SiteDefinition>
+    bool expected(const SiteDefinition& site, long double& value) const {
+        if (!available) return false;
+        const int ga=site.genotype[first];
+        if (ga<0 || ga>2) return false;
+        if (single){
+            value=(long double)ga / 2.0L;
+            return true;
+        }
+        const int gb=site.genotype[second];
+        if (gb<0 || gb>2) return false;
+        value=(long double)(ga+gb) / 4.0L;
         return true;
     }
-    auto second = donor_slot.find(identity.b);
-    if (second == donor_slot.end()) return false;
-    const int gb = site.genotype[second->second];
-    if (gb < 0 || gb > 2) return false;
-    expected = (long double)(ga + gb) / 4.0L;
-    return true;
+};
+
+template<class SiteDefinition>
+static bool axis_expected(
+        const Identity& identity,
+        const SiteDefinition& site,
+        const unordered_map<int,size_t>& donor_slot,
+        long double& expected){
+    AxisGenotypeSlots slots;
+    slots.bind(identity,donor_slot);
+    return slots.expected(site,expected);
 }
 
 struct AxisCellResult {
     AxisSums sums;
     AxisNumericResult numeric;
     vector<AxisUnit> units;
+    bool compact_hard_units = false;
     long n_unique_merged = 0;
     long n_duplicate_rows = 0;
     long excluded_mito = 0;
@@ -2683,9 +2721,9 @@ static long double axis_median(vector<long double> values){
 
 static AxisSums axis_remove(
         const AxisSums& full, const vector<AxisUnit>& units,
-        const vector<size_t>& order, size_t count){
+        const size_t* order, size_t count){
     AxisSums result = full;
-    for (size_t i = 0; i < min(count, order.size()); ++i){
+    for (size_t i = 0; i < count; ++i){
         const AxisUnit& unit = units[order[i]];
         result.w -= 1.0L;
         result.n -= unit.n;
@@ -2701,25 +2739,37 @@ static AxisSums axis_remove(
 
 static void axis_influence(AxisCellResult& result){
     if (result.numeric.status != "AVAILABLE") return;
-    vector<size_t> order;
-    for (size_t i = 0; i < result.units.size(); ++i)
-        if (result.units[i].discriminating) order.push_back(i);
-    sort(order.begin(), order.end(), [&](size_t left, size_t right){
+    const auto precedes = [&](size_t left, size_t right){
         const long double a = fabsl(result.units[left].m);
         const long double b = fabsl(result.units[right].m);
         if (a != b) return a > b;
         if (result.units[left].tid != result.units[right].tid)
             return result.units[left].tid < result.units[right].tid;
         return result.units[left].pos < result.units[right].pos;
-    });
-    if (order.empty()){
+    };
+    // The removal diagnostics consume only the five most influential sites.
+    // Keep them ranked so each removal uses the original subtraction order.
+    array<size_t, 5> order;
+    size_t selected = 0;
+    for (size_t i = 0; i < result.units.size(); ++i){
+        if (!result.units[i].discriminating) continue;
+        if (selected == order.size() && !precedes(i, order.back())) continue;
+        size_t position = min(selected, order.size() - 1);
+        while (position > 0 && precedes(i, order[position - 1])){
+            order[position] = order[position - 1];
+            --position;
+        }
+        order[position] = i;
+        if (selected < order.size()) ++selected;
+    }
+    if (selected == 0){
         result.removal_top_status = result.removal_five_status =
             "NO_AXIS_DISCRIMINATING_UNITS";
         result.concentration_status = "NO_NONZERO_BRIER_MARGIN_CONTRIBUTIONS";
         return;
     }
     result.removed_top = 1;
-    result.removed_five = (long)min<size_t>(5, order.size());
+    result.removed_five = static_cast<long>(selected);
     result.top_unit_id = axis_unit_id(result.units[order[0]]);
     result.top_five_unit_ids.clear();
     for (size_t i = 0; i < (size_t)result.removed_five; ++i){
@@ -2727,9 +2777,9 @@ static void axis_influence(AxisCellResult& result){
         result.top_five_unit_ids += axis_unit_id(result.units[order[i]]);
     }
     const AxisNumericResult top = axis_numeric(axis_remove(
-        result.sums, result.units, order, 1));
+        result.sums, result.units, order.data(), 1));
     const AxisNumericResult five = axis_numeric(axis_remove(
-        result.sums, result.units, order, 5));
+        result.sums, result.units, order.data(), selected));
     if (top.status == "AVAILABLE"){
         result.removal_top_status = "AVAILABLE";
         result.without_top_position = top.position;
@@ -2760,10 +2810,186 @@ static void axis_influence(AxisCellResult& result){
 
 static uint64_t axis_fold_hash(
         const string& library, const string& barcode,
-        const AxisUnit& unit){
+        int32_t tid, int32_t pos){
     return stable_text_hash(library + "|" + barcode + "|" +
-        to_string(unit.tid) + "|" + to_string(unit.pos) + "|" +
+        to_string(tid) + "|" + to_string(pos) + "|" +
         AXIS_FOLD_VERSION);
+}
+
+static uint64_t axis_fold_hash(
+        const string& library, const string& barcode,
+        const AxisUnit& unit){
+    return axis_fold_hash(library, barcode, unit.tid, unit.pos);
+}
+
+struct AxisFoldKey {
+    long double d;
+    uint64_t hash;
+    size_t index;
+};
+
+// Buckets contain exactly equal long-double weights. The double-precision
+// representation is used only for locating a bucket; equality and ranking
+// always use the original value.
+struct AxisFoldWeightGroup {
+    long double d;
+    size_t count;
+    size_t next;
+};
+
+// Shared only by candidates from one cell/model and its unchanged common sites.
+struct AxisFoldWorkspace {
+    vector<AxisFoldKey> keys;
+    vector<uint64_t> common_hashes;
+    vector<uint32_t> hash_order;
+    vector<uint16_t> site_group;
+    vector<uint32_t> ordered_sites;
+    vector<uint16_t> bucket_ids, weight_order;
+    vector<AxisFoldWeightGroup> weight_groups;
+    uint64_t max_group_sites = UINT32_MAX;
+    bool order_attempted = false;
+    bool duplicate_sites = false;
+    void reset_hash_order(){
+        hash_order.clear();
+        order_attempted = false;
+        duplicate_sites = false;
+    }
+};
+
+// The ambient model can produce many distinct fitted weights, most of
+// which occur repeatedly. Identify exact weights before walking common
+// sites in hash order. Limit the table and probe length so highly diverse
+// or colliding weights can use the ordinary comparison sort.
+static bool group_fitted_fold_weights(const vector<AxisUnit>& units,
+                                      AxisFoldWorkspace& work){
+    const size_t n = units.size();
+    size_t slots = 64;
+    while (slots < 8192 && slots * 2 <= n / 4) slots *= 2;
+    const size_t limit = slots / 2;
+    work.bucket_ids.assign(slots, UINT16_MAX);
+    work.weight_groups.clear();
+    work.weight_groups.reserve(limit);
+    for (size_t i = 0; i < n; ++i){
+        const long double d = units[i].d;
+        if (d == 0.0L){
+            work.site_group[i] = UINT16_MAX;
+            continue;
+        }
+        // All weights here are finite and positive. Equal values hash
+        // identically; unequal values with a rounded or colliding key
+        // still get separate groups.
+        const double narrowed = static_cast<double>(d);
+        uint64_t bits;
+        static_assert(sizeof(bits) == sizeof(narrowed), "64-bit double required");
+        memcpy(&bits, &narrowed, sizeof(bits));
+        bits ^= bits >> 33;
+        bits *= UINT64_C(0xff51afd7ed558ccd);
+        bits ^= bits >> 33;
+        size_t slot = bits & (slots - 1);
+        size_t probes = 0;
+        while (true){
+            uint16_t group = work.bucket_ids[slot];
+            if (group == UINT16_MAX){
+                if (work.weight_groups.size() == limit) return false;
+                group = static_cast<uint16_t>(work.weight_groups.size());
+                work.bucket_ids[slot] = group;
+                work.weight_groups.push_back({d, 0, 0});
+            }
+            if (work.weight_groups[group].d == d){
+                ++work.weight_groups[group].count;
+                work.site_group[i] = group;
+                break;
+            }
+            if (++probes == 24) return false;
+            slot = (slot + 1) & (slots - 1);
+        }
+    }
+    return true;
+}
+
+static bool order_discrete_positive_units(const vector<AxisUnit>& units,
+        size_t positive_count, AxisFoldWorkspace& work, uint64_t* weight_limit_hits=NULL){
+    constexpr size_t small_groups = 16;
+    const size_t n = units.size();
+    if (work.common_hashes.size() != n || work.duplicate_sites || n > UINT32_MAX ||
+            n > work.max_group_sites ||
+            positive_count < 128 || positive_count < n / 16)
+        return false;
+    if (!work.order_attempted){
+        // A single comparison cannot amortize sorting all common sites.
+        work.order_attempted = true;
+        return false;
+    }
+    array<long double, small_groups> weights;
+    array<size_t, small_groups> counts = {};
+    size_t groups = 0;
+    bool fitted_groups = false;
+    work.site_group.resize(n);
+    for (size_t i = 0; i < n; ++i){
+        const long double d = units[i].d;
+        size_t group = 0;
+        if (d == 0.0L){
+            work.site_group[i] = UINT16_MAX;
+            continue;
+        }
+        while (group < groups && weights[group] != d) ++group;
+        if (group == groups){
+            if (groups == small_groups){
+                if (!group_fitted_fold_weights(units, work)){
+                    if (weight_limit_hits) ++*weight_limit_hits;
+                    return false;
+                }
+                fitted_groups = true;
+                break;
+            }
+            weights[groups++] = d;
+        }
+        ++counts[group];
+        work.site_group[i] = static_cast<uint16_t>(group);
+    }
+    if (work.hash_order.empty()){
+        work.hash_order.resize(n);
+        iota(work.hash_order.begin(), work.hash_order.end(), uint32_t(0));
+        sort(work.hash_order.begin(), work.hash_order.end(), [&](uint32_t a, uint32_t b){
+            if (work.common_hashes[a] != work.common_hashes[b])
+                return work.common_hashes[a] < work.common_hashes[b];
+            if (units[a].tid != units[b].tid) return units[a].tid < units[b].tid;
+            return units[a].pos < units[b].pos;
+        });
+        // Distinct coordinates make the cached hash order fully determined.
+        // Preserve the original comparison sort if a caller supplies duplicates.
+        for (size_t j = 1; j < n; ++j){
+            const uint32_t a = work.hash_order[j-1], b = work.hash_order[j];
+            if (work.common_hashes[a] == work.common_hashes[b] &&
+                    units[a].tid == units[b].tid && units[a].pos == units[b].pos){
+                work.duplicate_sites = true;
+                return false;
+            }
+        }
+    }
+    if (!fitted_groups){
+        work.weight_groups.resize(groups);
+        for (size_t i = 0; i < groups; ++i)
+            work.weight_groups[i] = {weights[i], counts[i], 0};
+    }
+    auto& rank = work.weight_order;
+    rank.resize(work.weight_groups.size());
+    iota(rank.begin(), rank.end(), uint16_t(0));
+    sort(rank.begin(), rank.end(), [&](uint16_t a, uint16_t b){
+        return work.weight_groups[a].d > work.weight_groups[b].d;
+    });
+    size_t offset = 0;
+    for (uint16_t id : rank){
+        auto& group = work.weight_groups[id];
+        group.next = offset;
+        offset += group.count;
+    }
+    work.ordered_sites.resize(positive_count);
+    for (uint32_t i : work.hash_order){
+        const uint16_t id = work.site_group[i];
+        if (id != UINT16_MAX) work.ordered_sites[work.weight_groups[id].next++] = i;
+    }
+    return true;
 }
 
 static bool axis_sum_nearly_equal(
@@ -2778,43 +3004,75 @@ static bool axis_sum_nearly_equal(
     return fabsl(observed - expected) <= tolerance;
 }
 
-static void axis_folds(
-        AxisCellResult& result,
-        const string& library,
-        const string& barcode){
-    if (result.numeric.status != "AVAILABLE"){
-        result.fold_status = "FULL_SCORE_UNAVAILABLE";
-        return;
+// Set once while parsing the CLI, before any scoring workers start.
+static bool use_reference_fold_assignment = false;
+
+// These counters are private to a worker's current cell/model. Take timestamps
+// at candidate boundaries, never inside the per-site ordering or scoring loops.
+struct AxisFoldProfile {
+    double order_seconds = 0, assign_seconds = 0;
+    uint64_t grouped_pairs = 0, sorted_pairs = 0, positive_units = 0, weight_limit_hits = 0;
+
+    void record_order(chrono::steady_clock::time_point start, size_t positives, bool grouped){
+        order_seconds += chrono::duration<double>(chrono::steady_clock::now() - start).count();
+        positive_units += positives;
+        if (grouped) ++grouped_pairs;
+        else ++sorted_pairs;
     }
-    vector<size_t> positive, zero;
-    for (size_t i = 0; i < result.units.size(); ++i){
-        if (result.units[i].d > 0.0L) positive.push_back(i);
-        else zero.push_back(i);
+};
+
+static bool axis_accumulate_reference_folds(
+        AxisCellResult& result, const string& library, const string& barcode,
+        AxisFoldWorkspace* workspace, vector<AxisSums>& fold, AxisFoldProfile* profile=NULL){
+    auto started = profile ? chrono::steady_clock::now() : chrono::steady_clock::time_point();
+    size_t positive_count = 0;
+    for (const AxisUnit& unit : result.units){
+        if (unit.d > 0.0L) ++positive_count;
     }
-    if (positive.size() < 2){
+    if (positive_count < 2){
         result.fold_status = "INSUFFICIENT_POSITIVE_DESIGN_GROUPS";
-        return;
+        return false;
     }
-    result.fold_count = (int)min<size_t>(10, positive.size());
-    sort(positive.begin(), positive.end(), [&](size_t left, size_t right){
-        const AxisUnit& a = result.units[left];
-        const AxisUnit& b = result.units[right];
-        if (a.d != b.d) return a.d > b.d;
-        const uint64_t ah = axis_fold_hash(library, barcode, a);
-        const uint64_t bh = axis_fold_hash(library, barcode, b);
-        if (ah != bh) return ah < bh;
+    result.fold_count = (int)min<size_t>(10, positive_count);
+    // Keep comparison keys together instead of repeatedly loading distant
+    // units during sorting. Coordinates only break exact hash ties; the fold
+    // assignment below still consumes the original units in the same order.
+    AxisFoldWorkspace local;
+    vector<AxisFoldKey>& keys = workspace ? workspace->keys : local.keys;
+    keys.reserve(result.units.size());
+    keys.resize(result.units.size());
+    const bool reuse_hashes = workspace &&
+        workspace->common_hashes.size() == result.units.size();
+    size_t positive = 0, zero = positive_count;
+    for (size_t i = 0; i < result.units.size(); ++i){
+        const AxisUnit& unit = result.units[i];
+        const uint64_t hash = reuse_hashes ? workspace->common_hashes[i] :
+            axis_fold_hash(library, barcode, unit);
+        if (unit.d > 0.0L) keys[positive++] = {unit.d, hash, i};
+        else keys[zero++] = {unit.d, hash, i};
+    }
+    sort(keys.begin(), keys.begin() + positive_count,
+        [&](const AxisFoldKey& left, const AxisFoldKey& right){
+        if (left.d != right.d) return left.d > right.d;
+        if (left.hash != right.hash) return left.hash < right.hash;
+        const AxisUnit& a = result.units[left.index];
+        const AxisUnit& b = result.units[right.index];
         if (a.tid != b.tid) return a.tid < b.tid;
         return a.pos < b.pos;
     });
-    sort(zero.begin(), zero.end(), [&](size_t left, size_t right){
-        const uint64_t ah = axis_fold_hash(library, barcode, result.units[left]);
-        const uint64_t bh = axis_fold_hash(library, barcode, result.units[right]);
-        if (ah != bh) return ah < bh;
-        if (result.units[left].tid != result.units[right].tid)
-            return result.units[left].tid < result.units[right].tid;
-        return result.units[left].pos < result.units[right].pos;
+    sort(keys.begin() + positive_count, keys.end(),
+        [&](const AxisFoldKey& left, const AxisFoldKey& right){
+        if (left.hash != right.hash) return left.hash < right.hash;
+        const AxisUnit& a = result.units[left.index];
+        const AxisUnit& b = result.units[right.index];
+        if (a.tid != b.tid) return a.tid < b.tid;
+        return a.pos < b.pos;
     });
-    vector<AxisSums> fold(result.fold_count);
+    if (profile){
+        profile->record_order(started, positive_count, false);
+        started = chrono::steady_clock::now();
+    }
+    fold.resize(result.fold_count);
     vector<long> counts(result.fold_count, 0);
     auto add = [&](int target, const AxisUnit& unit){
         fold[target].w += 1.0L;
@@ -2824,7 +3082,8 @@ static void axis_folds(
         fold[target].sum_abs_m += fabsl(unit.m);
         ++counts[target];
     };
-    for (size_t index : positive){
+    for (size_t i = 0; i < positive_count; ++i){
+        const size_t index = keys[i].index;
         int best = 0;
         for (int f = 1; f < result.fold_count; ++f){
             const tuple<long double,long,long,int> candidate(
@@ -2835,7 +3094,8 @@ static void axis_folds(
         }
         add(best, result.units[index]);
     }
-    for (size_t index : zero){
+    for (size_t i = positive_count; i < keys.size(); ++i){
+        const size_t index = keys[i].index;
         int best = 0;
         for (int f = 1; f < result.fold_count; ++f){
             const tuple<long double,long,int> candidate(
@@ -2846,6 +3106,180 @@ static void axis_folds(
         }
         add(best, result.units[index]);
     }
+    if (profile) profile->assign_seconds += chrono::duration<double>(chrono::steady_clock::now() - started).count();
+    return true;
+}
+
+static bool axis_accumulate_optimized_folds(
+        AxisCellResult& result, const string& library, const string& barcode,
+        AxisFoldWorkspace* workspace, vector<AxisSums>& fold, AxisFoldProfile* profile=NULL){
+    auto started = profile ? chrono::steady_clock::now() : chrono::steady_clock::time_point();
+    size_t positive_count = 0;
+    bool trivial_zeros = true;
+    for (const AxisUnit& unit : result.units){
+        if (unit.d > 0.0L) ++positive_count;
+        else if (unit.d != 0.0L || unit.n != 0.0L || unit.m != 0.0L)
+            trivial_zeros = false;
+    }
+    if (positive_count < 2){
+        result.fold_status = "INSUFFICIENT_POSITIVE_DESIGN_GROUPS";
+        return false;
+    }
+    result.fold_count = (int)min<size_t>(10, positive_count);
+    // Keep comparison keys together instead of repeatedly loading distant
+    // units during sorting. Coordinates only break exact hash ties; the fold
+    // assignment below still consumes the original units in the same order.
+    AxisFoldWorkspace local;
+    vector<AxisFoldKey>& keys = workspace ? workspace->keys : local.keys;
+    // A unit with zero d, n, and m changes only the weight and count of
+    // its assigned fold. The assignment step can handle these as a count.
+    bool grouped = false;
+    if (workspace && !result.compact_hard_units && trivial_zeros){
+        try {
+            grouped = order_discrete_positive_units(result.units, positive_count, *workspace,
+                profile ? &profile->weight_limit_hits : NULL);
+        } catch (const bad_alloc&) {
+            // Keep the inputs to the comparison sort and drop all optional
+            // group tables. Avoid retrying the allocation for this cell.
+            AxisFoldWorkspace fallback;
+            fallback.keys.swap(workspace->keys);
+            fallback.common_hashes.swap(workspace->common_hashes);
+            fallback.max_group_sites = 0;
+            *workspace = move(fallback);
+        }
+    }
+    if (!grouped){
+        keys.reserve(result.units.size());
+        keys.resize(trivial_zeros ? positive_count : result.units.size());
+        const size_t common_size = result.compact_hard_units ? size_t(result.common_sites) : result.units.size();
+        const bool reuse_hashes = workspace &&
+            workspace->common_hashes.size() == common_size;
+        size_t positive = 0, zero = positive_count;
+        for (size_t i = 0; i < result.units.size(); ++i){
+            const AxisUnit& unit = result.units[i];
+            if (trivial_zeros && unit.d == 0.0L) continue;
+            const size_t hash_index = result.compact_hard_units ? unit.common_index : i;
+            const uint64_t hash = reuse_hashes ? workspace->common_hashes[hash_index] :
+                axis_fold_hash(library, barcode, unit);
+            if (unit.d > 0.0L) keys[positive++] = {unit.d, hash, i};
+            else keys[zero++] = {unit.d, hash, i};
+        }
+        sort(keys.begin(), keys.begin() + positive_count,
+            [&](const AxisFoldKey& left, const AxisFoldKey& right){
+            if (left.d != right.d) return left.d > right.d;
+            if (left.hash != right.hash) return left.hash < right.hash;
+            const AxisUnit& a = result.units[left.index];
+            const AxisUnit& b = result.units[right.index];
+            if (a.tid != b.tid) return a.tid < b.tid;
+            return a.pos < b.pos;
+        });
+        sort(keys.begin() + positive_count, keys.end(),
+            [&](const AxisFoldKey& left, const AxisFoldKey& right){
+            if (left.hash != right.hash) return left.hash < right.hash;
+            const AxisUnit& a = result.units[left.index];
+            const AxisUnit& b = result.units[right.index];
+            if (a.tid != b.tid) return a.tid < b.tid;
+            return a.pos < b.pos;
+        });
+    }
+    if (profile){
+        profile->record_order(started, positive_count, grouped);
+        started = chrono::steady_clock::now();
+    }
+    fold.resize(result.fold_count);
+    array<long,10> counts{};
+    auto add = [&](int target, const AxisUnit& unit){
+        fold[target].w += 1.0L;
+        fold[target].n += unit.n;
+        fold[target].d += unit.d;
+        fold[target].sum_abs_n += fabsl(unit.n);
+        fold[target].sum_abs_m += fabsl(unit.m);
+        ++counts[target];
+    };
+    auto precedes = [&](int left, int right){
+        if (fold[left].d != fold[right].d) return fold[left].d < fold[right].d;
+        if (counts[left] != counts[right]) return counts[left] < counts[right];
+        return left < right;
+    };
+
+    // Maintain the exact (design sum, site count, fold index) order. Only
+    // the first fold changes. With repeated weights it usually moves directly
+    // to the end; otherwise insert it back at its new position.
+    array<int,10> next{};
+    int first = 0, last = result.fold_count - 1;
+    for (int f = 0; f < last; ++f) next[f] = f + 1;
+    for (size_t i = 0; i < positive_count; ++i){
+#if defined(__GNUC__) || defined(__clang__)
+        // We visit units in weight/hash order, which rarely follows memory
+        // order for a large cell. Fetch the next cache line while accumulating.
+        if (i + 8 < positive_count){
+            const size_t ahead = grouped ? workspace->ordered_sites[i+8] : keys[i+8].index;
+            __builtin_prefetch(&result.units[ahead].d);
+        }
+#endif
+        const int used = first;
+        add(used, result.units[grouped ? workspace->ordered_sites[i] : keys[i].index]);
+        if (precedes(last, used)){
+            first = next[used];
+            next[last] = used;
+            last = used;
+        } else if (precedes(next[used], used)){
+            first = next[used];
+            int previous = first;
+            while (precedes(next[previous], used)) previous = next[previous];
+            next[used] = next[previous];
+            next[previous] = used;
+        }
+    }
+    size_t remaining_zeros = (result.compact_hard_units ? size_t(result.common_sites) : result.units.size()) - positive_count;
+    if (trivial_zeros && remaining_zeros){
+        // With zero n, d and m, only the number of sites assigned to each
+        // fold matters. Fill the least populated folds to each successive
+        // count, then break ties for the remaining sites by fold index.
+        auto levels = counts;
+        sort(levels.begin(), levels.begin() + result.fold_count);
+        size_t level = static_cast<size_t>(levels[0]);
+        size_t active = 1;
+        for (; active < static_cast<size_t>(result.fold_count); ++active){
+            const size_t gap = static_cast<size_t>(levels[active]) - level;
+            if (gap > remaining_zeros / active) break;
+            remaining_zeros -= gap * active;
+            level += gap;
+        }
+        level += remaining_zeros / active;
+        size_t extra = remaining_zeros % active;
+        for (int f = 0; f < result.fold_count; ++f){
+            if (static_cast<size_t>(counts[f]) > level) continue;
+            fold[f].w = static_cast<long double>(level + (extra > 0));
+            if (extra) --extra;
+        }
+    } else if (!trivial_zeros){
+        for (size_t i = positive_count; i < keys.size(); ++i){
+            int best = 0;
+            for (int f = 1; f < result.fold_count; ++f){
+                if (tie(fold[f].w, counts[f], f) < tie(fold[best].w, counts[best], best)) best = f;
+            }
+            add(best, result.units[keys[i].index]);
+        }
+    }
+    if (profile) profile->assign_seconds += chrono::duration<double>(chrono::steady_clock::now() - started).count();
+    return true;
+}
+
+static void axis_folds(
+        AxisCellResult& result,
+        const string& library,
+        const string& barcode,
+        AxisFoldWorkspace* workspace = NULL, AxisFoldProfile* profile = NULL){
+    if (result.numeric.status != "AVAILABLE"){
+        result.fold_status = "FULL_SCORE_UNAVAILABLE";
+        return;
+    }
+    vector<AxisSums> fold;
+    const bool available = use_reference_fold_assignment ?
+        axis_accumulate_reference_folds(result, library, barcode, workspace, fold, profile) :
+        axis_accumulate_optimized_folds(result, library, barcode, workspace, fold, profile);
+    if (!available) return;
     AxisSums reconstructed;
     for (const AxisSums& item : fold){
         reconstructed.w += item.w; reconstructed.n += item.n;
@@ -2853,7 +3287,7 @@ static void axis_folds(
         reconstructed.sum_abs_n += item.sum_abs_n;
         reconstructed.sum_abs_m += item.sum_abs_m;
     }
-    const size_t n_terms = result.units.size();
+    const size_t n_terms = result.compact_hard_units ? size_t(result.common_sites) : result.units.size();
     const bool reconstructed_ok =
         reconstructed.w == result.sums.w &&
         axis_sum_nearly_equal(reconstructed.n, result.sums.n, n_terms) &&
@@ -2912,53 +3346,254 @@ static void axis_folds(
     }
 }
 
-static AxisCellResult evaluate_candidate_axis_cell(
+// Optional coarse timings for the isolated scorer benchmark. These sum
+// worker elapsed time, and do not place clock calls inside the site loop.
+struct AxisEvaluationProfile {
+    double site=0, influence=0, folds=0;
+    double site_loop=0, site_reduce=0;
+    uint64_t evaluated_pairs=0, site_visits=0, common_sites=0, discriminating_sites=0;
+    uint64_t reused_site_contributions=0;
+    AxisFoldProfile fold_detail;
+    double influence_user_seconds=0, influence_system_seconds=0;
+    long influence_minor_faults=0, influence_major_faults=0;
+#ifdef RUSAGE_THREAD
+    bool influence_usage_available=true;
+#else
+    bool influence_usage_available=false;
+#endif
+
+    void measure_influence(AxisCellResult& result){
+#ifdef RUSAGE_THREAD
+        struct rusage before, after;
+        const bool sampled = influence_usage_available && getrusage(RUSAGE_THREAD, &before) == 0;
+#endif
+        const auto start = chrono::steady_clock::now();
+        axis_influence(result);
+        influence += chrono::duration<double>(chrono::steady_clock::now() - start).count();
+#ifdef RUSAGE_THREAD
+        if (!sampled || getrusage(RUSAGE_THREAD, &after) != 0){
+            influence_usage_available = false;
+            return;
+        }
+        const auto elapsed = [](const timeval& first, const timeval& last){
+            return (last.tv_sec - first.tv_sec) + (last.tv_usec - first.tv_usec) / 1e6;
+        };
+        influence_user_seconds += elapsed(before.ru_utime, after.ru_utime);
+        influence_system_seconds += elapsed(before.ru_stime, after.ru_stime);
+        influence_minor_faults += after.ru_minflt - before.ru_minflt;
+        influence_major_faults += after.ru_majflt - before.ru_majflt;
+#endif
+    }
+};
+
+// Common callable sites have the same observation and selected final endpoint
+// in every competitor comparison of a cell and model.
+struct AxisFinalSiteTerms {
+    long double depth, observed, prediction, adjusted;
+    AxisSamplingBrier brier;
+    long double weighted_residual;
+
+    AxisFinalSiteTerms(const AxisObservationRecord& row, long double final_prediction,
+                       long double e_ref, long double e_alt)
+        : depth(static_cast<long double>(row.ref) + row.alt), observed(row.alt / depth),
+          prediction(final_prediction), adjusted(prediction * (1.0L - e_alt) + (1.0L - prediction) * e_ref),
+          brier(axis_sampling_brier(observed, adjusted, depth)),
+          weighted_residual(depth * fabsl(observed - adjusted)) {}
+};
+
+// Reuse the common-callability pass's exact hard dosage comparisons.
+struct AxisHardDifferenceView {
+    const uint64_t* words;
+    size_t word_count;
+    long double common_depth;
+};
+
+// Cell-local fit parameters for evaluating the fitted competitor directly
+// at each retained genotype. Backgrounds are computed once per source row.
+struct AxisAmbientEndpoint {
+    size_t first, second;
+    long double r, c;
+    const long double (*endogenous)[3];
+    const size_t* source_rows;
+    const long double* background;
+    template<class SiteDefinition>
+    bool predict(const SiteDefinition& site, size_t i, long double& p) const {
+        const int ga=site.genotype.at(first), gb=site.genotype.at(second);
+        if (ga<0 || gb<0) return false;
+        const long double value=ga<=2 && gb<=2 ? endogenous[ga][gb] : (r*ga+(1-r)*gb)/2.0L;
+        p=(1-c)*value+c*background[source_rows[i]];
+        return p>=0 && p<=1;
+    }
+};
+
+// The molecule and fold audits need a unit for every site at its original
+// coordinates. Reuse only the arithmetic that produces a unit. Kahan sums
+// below still consume every contribution in its original site order.
+struct AxisSiteContributionCache {
+    static const size_t class_limit = 64;
+    struct Entry {
+        AxisUnit unit;
+        AxisSamplingBrier brier_a;
+        long double residual_a = 0;
+    };
+    vector<uint8_t> site_classes, populated;
+    vector<Entry> entries;
+
+    void begin_pair(){
+        fill(populated.begin(), populated.end(), 0);
+    }
+
+    template<class SiteDefinition>
+    size_t key(size_t i, const SiteDefinition& site, const AxisAmbientEndpoint& streamed) const {
+        if (site_classes[i] == UINT8_MAX) return SIZE_MAX;
+        const int a=site.genotype[streamed.first], b=site.genotype[streamed.second];
+        if (a<0 || a>2 || b<0 || b>2) return SIZE_MAX;
+        return static_cast<size_t>(site_classes[i])*9 + a*3 + b;
+    }
+};
+
+// The ordinary candidate-axis interface retains its legacy likelihood audit.
+// Final-call scoring emits Brier/axis diagnostics only, so its instantiation
+// omits calculations whose sole consumers are the legacy likelihood fields.
+// The dictionary type is dependent so final-call scoring can use compact
+// immutable site views without constructing the legacy owning site objects.
+template<class SiteDefinition, bool IncludeLegacyLikelihood, bool UseFinalSiteTerms = false, bool CompactHardUnits = false>
+static AxisCellResult evaluate_axis_cell_core(
         const CandidateHypothesis& candidate_a,
         const CandidateHypothesis& candidate_b,
         const vector<AxisObservationRecord>& merged,
         const vector<long>& duplicate_counts,
-        const vector<AxisSiteDefinition>& sites,
+        const vector<SiteDefinition>& sites,
         const unordered_map<int,size_t>& donor_slot,
         long double e_ref,
         long double e_alt,
         long min_evidence,
-        long double poor_fit_residual){
+        long double poor_fit_residual,
+        const vector<pair<long double,long double>>* fitted_expectations = NULL,
+        const vector<const SiteDefinition*>* resolved_sites = NULL,
+        AxisEvaluationProfile* profile = NULL,
+        vector<AxisUnit>* unit_workspace = NULL,
+        AxisFoldWorkspace* fold_workspace = NULL,
+        const vector<AxisFinalSiteTerms>* final_site_terms = NULL,
+        const AxisAmbientEndpoint* streamed = NULL,
+        const long double* cached_fitted_b = NULL,
+        const AxisHardDifferenceView* hard_difference = NULL,
+        AxisSiteContributionCache* cache = NULL){
+    auto phase_started=profile?chrono::steady_clock::now():chrono::steady_clock::time_point();
     AxisCellResult result;
+    if(unit_workspace){
+        result.units.swap(*unit_workspace);
+        result.units.clear();
+        result.units.reserve(merged.size());
+    }
+    AxisGenotypeSlots hard_competitor;
+    if (UseFinalSiteTerms && !fitted_expectations && !streamed)
+        hard_competitor.bind(candidate_a.identity,donor_slot);
+    // The hard model has exact finite, discrete raw dosages. Equal raw
+    // endpoints make all axis contributions zero, irrespective of depth.
+    // Keep their count and order but represent only discriminating sites.
+    result.compact_hard_units = CompactHardUnits;
+    if (CompactHardUnits){
+        result.n_unique_merged = result.common_sites = static_cast<long>(merged.size());
+        result.total_common_depth = hard_difference->common_depth;
+    }
+    uint64_t pending = 0;
+    size_t word = 0;
     AxisKahan residual_a, residual_b, ll_a, ll_b;
     AxisKahan observed_brier_a, expected_sampling_brier_a, excess_brier_a;
     AxisKahan observed_brier_b, expected_sampling_brier_b, excess_brier_b;
+    const auto add_brier_and_residual = [&](const AxisSamplingBrier& a,
+            const AxisSamplingBrier& b, long double ra, long double rb){
+        observed_brier_a.add(a.observed);
+        expected_sampling_brier_a.add(a.expected_sampling);
+        excess_brier_a.add(a.excess);
+        observed_brier_b.add(b.observed);
+        expected_sampling_brier_b.add(b.expected_sampling);
+        excess_brier_b.add(b.excess);
+        residual_a.add(ra);
+        residual_b.add(rb);
+    };
+    uint64_t reused_contributions=0;
+    const bool use_cache = UseFinalSiteTerms && cache && streamed;
+    if (use_cache) cache->begin_pair();
     for (size_t i = 0; i < merged.size(); ++i){
-        const AxisObservationRecord& observation = merged[i];
-        ++result.n_unique_merged;
-        result.n_duplicate_rows += duplicate_counts[i];
-        const uint64_t key = site_key(observation.tid, observation.pos);
-        auto found = lower_bound(sites.begin(), sites.end(), key,
-            [](const AxisSiteDefinition& site, uint64_t value){ return site.key < value; });
-        if (found == sites.end() || found->key != key || !found->found){
-            ++result.excluded_missing_definition;
-            continue;
+        if (CompactHardUnits){
+            while (!pending && word < hard_difference->word_count)
+                pending = hard_difference->words[word++];
+            if (!pending) break;
+            i = (word - 1) * 64 + __builtin_ctzll(pending);
+            pending &= pending - 1;
         }
-        if (found->mitochondrial){ ++result.excluded_mito; continue; }
-        const long double depth = (long double)observation.ref + observation.alt;
-        if (depth <= 0.0L){ ++result.excluded_nonpositive; continue; }
+        const AxisObservationRecord& observation = merged[i];
+        const AxisFinalSiteTerms* terms = UseFinalSiteTerms ? &(*final_site_terms)[i] : NULL;
+        if (!CompactHardUnits){
+            ++result.n_unique_merged;
+            result.n_duplicate_rows += duplicate_counts[i];
+        }
+        const SiteDefinition* found=NULL;
+        if (resolved_sites) found=(*resolved_sites)[i];
+        else{
+            const uint64_t key=site_key(observation.tid,observation.pos);
+            const auto site=lower_bound(sites.begin(),sites.end(),key,
+                [](const SiteDefinition& site,uint64_t value){return site.key<value;});
+            if(site!=sites.end()&&site->key==key)found=&*site;
+        }
+        if (!UseFinalSiteTerms){
+            if (!found || !found->found){ ++result.excluded_missing_definition; continue; }
+            if (found->mitochondrial){ ++result.excluded_mito; continue; }
+        }
+        const long double depth = terms ? terms->depth : (long double)observation.ref + observation.alt;
+        if (!UseFinalSiteTerms && depth <= 0.0L){ ++result.excluded_nonpositive; continue; }
+        size_t cache_key = SIZE_MAX;
+        if (use_cache){
+            cache_key=cache->key(i, *found, *streamed);
+            if (cache_key!=SIZE_MAX && cache->populated[cache_key]){
+                ++reused_contributions;
+                const auto& entry=cache->entries[cache_key];
+                result.units.push_back(entry.unit);
+                result.units.back().tid=observation.tid;
+                result.units.back().pos=observation.pos;
+                ++result.common_sites;
+                result.total_common_depth+=depth;
+                if (entry.unit.discriminating){
+                    ++result.discriminating_sites;
+                    result.discriminating_depth+=depth;
+                    add_brier_and_residual(entry.brier_a,terms->brier,
+                        entry.residual_a,terms->weighted_residual);
+                }
+                continue;
+            }
+        }
         long double p_a = 0.0L, p_b = 0.0L;
-        const bool has_a = axis_expected(candidate_a.identity, *found, donor_slot, p_a);
-        const bool has_b = axis_expected(candidate_b.identity, *found, donor_slot, p_b);
+        bool has_a=false,has_b=false;
+        if (streamed){
+            // Every common ambient site already passed background callability.
+            has_a=has_b=streamed->predict(*found,i,p_a);
+            if (has_a) p_b=terms ? terms->prediction : cached_fitted_b[i];
+        }else if(fitted_expectations){
+            const auto& fitted=(*fitted_expectations)[i];
+            has_a=has_b=!isnan(fitted.first);
+            if(has_a){p_a=fitted.first;p_b=terms ? terms->prediction : fitted.second;}
+        }else{
+            has_a=UseFinalSiteTerms ? hard_competitor.expected(*found,p_a) :
+                axis_expected(candidate_a.identity,*found,donor_slot,p_a);
+            if (terms){ p_b=terms->prediction; has_b=true; }
+            else has_b=axis_expected(candidate_b.identity,*found,donor_slot,p_b);
+        }
         if (!has_a && !has_b){ ++result.excluded_missing_both; continue; }
         if (!has_a){ ++result.excluded_missing_a; continue; }
         if (!has_b){ ++result.excluded_missing_b; continue; }
-        const long double observed = observation.alt / depth;
+        const long double observed = terms ? terms->observed : observation.alt / depth;
         const long double adjusted_a = p_a * (1.0L - e_alt) +
             (1.0L - p_a) * e_ref;
-        const long double adjusted_b = p_b * (1.0L - e_alt) +
-            (1.0L - p_b) * e_ref;
+        const long double adjusted_b = terms ? terms->adjusted :
+            p_b * (1.0L - e_alt) + (1.0L - p_b) * e_ref;
         if (observed < 0.0L || observed > 1.0L || adjusted_a < 0.0L ||
                 adjusted_a > 1.0L || adjusted_b < 0.0L || adjusted_b > 1.0L)
             throw runtime_error("candidate-axis prediction/observation out of [0,1] for barcode=" + candidate_a.barcode);
         AxisUnit unit;
+        if (CompactHardUnits) unit.common_index = static_cast<uint32_t>(i);
         unit.tid = observation.tid; unit.pos = observation.pos;
-        unit.ref = observation.ref; unit.alt = observation.alt;
-        unit.y = observed; unit.p_a = p_a; unit.p_b = p_b;
         unit.a = adjusted_a; unit.b = adjusted_b;
         const long double delta = adjusted_b - adjusted_a;
         unit.n = delta * (observed - adjusted_a);
@@ -2966,40 +3601,51 @@ static AxisCellResult evaluate_candidate_axis_cell(
         unit.m = 2.0L * unit.n - unit.d;
         unit.discriminating = p_a != p_b;
         result.units.push_back(unit);
-        ++result.common_sites;
-        result.total_common_depth += depth;
+        if (!CompactHardUnits){
+            ++result.common_sites;
+            result.total_common_depth += depth;
+        }
+        if (cache_key != SIZE_MAX){
+            cache->entries[cache_key].unit=unit;
+            cache->populated[cache_key]=1;
+        }
         if (!unit.discriminating) continue;
         ++result.discriminating_sites;
         result.discriminating_depth += depth;
         const AxisSamplingBrier brier_a = axis_sampling_brier(
             observed, adjusted_a, depth);
-        const AxisSamplingBrier brier_b = axis_sampling_brier(
+        const AxisSamplingBrier brier_b = terms ? terms->brier : axis_sampling_brier(
             observed, adjusted_b, depth);
-        observed_brier_a.add(brier_a.observed);
-        expected_sampling_brier_a.add(brier_a.expected_sampling);
-        excess_brier_a.add(brier_a.excess);
-        observed_brier_b.add(brier_b.observed);
-        expected_sampling_brier_b.add(brier_b.expected_sampling);
-        excess_brier_b.add(brier_b.excess);
-        residual_a.add(depth * fabsl(observed - adjusted_a));
-        residual_b.add(depth * fabsl(observed - adjusted_b));
-        unit.ll_a = axis_binom(observation.ref, observation.alt, adjusted_a);
-        unit.ll_b = axis_binom(observation.ref, observation.alt, adjusted_b);
-        result.units.back().ll_a = unit.ll_a;
-        result.units.back().ll_b = unit.ll_b;
-        ll_a.add(unit.ll_a); ll_b.add(unit.ll_b);
-        const long double delta_ll = unit.ll_a - unit.ll_b;
-        if (delta_ll > 1e-12L) ++result.sites_favor_a;
-        else if (delta_ll < -1e-12L) ++result.sites_favor_b;
-        else ++result.sites_tied;
+        const long double ra=depth * fabsl(observed - adjusted_a);
+        const long double rb=terms ? terms->weighted_residual : depth * fabsl(observed - adjusted_b);
+        add_brier_and_residual(brier_a, brier_b, ra, rb);
+        if (cache_key!=SIZE_MAX){
+            cache->entries[cache_key].brier_a=brier_a;
+            cache->entries[cache_key].residual_a=ra;
+        }
+        if (IncludeLegacyLikelihood){
+            const long double site_ll_a = axis_binom(observation.ref, observation.alt, adjusted_a);
+            const long double site_ll_b = axis_binom(observation.ref, observation.alt, adjusted_b);
+            ll_a.add(site_ll_a); ll_b.add(site_ll_b);
+            const long double delta_ll = site_ll_a - site_ll_b;
+            if (delta_ll > 1e-12L) ++result.sites_favor_a;
+            else if (delta_ll < -1e-12L) ++result.sites_favor_b;
+            else ++result.sites_tied;
+        }
     }
+    auto site_reduction_started = profile ? chrono::steady_clock::now() : chrono::steady_clock::time_point();
     const long classified = result.excluded_missing_definition +
         result.excluded_mito + result.excluded_nonpositive +
         result.excluded_missing_both + result.excluded_missing_a +
         result.excluded_missing_b + result.common_sites;
     if (classified != result.n_unique_merged)
         throw runtime_error("candidate-axis site-accounting identity failed for barcode=" + candidate_a.barcode);
-    result.sums = axis_sum_units(result.units);
+    AxisKahan margin_units;
+    result.sums = CompactHardUnits ?
+        axis_sum_sparse_hard_units(result.units, result.common_sites, margin_units) :
+        axis_sum_units(result.units);
+    if (fitted_expectations || streamed)
+        result.sums.prediction_epsilon = numeric_limits<double>::epsilon();
     result.numeric = axis_numeric(result.sums);
     if (result.sums.w > 0.0L){
         result.separation = 100.0L * sqrtl(max(result.sums.d, 0.0L) /
@@ -3007,8 +3653,8 @@ static AxisCellResult evaluate_candidate_axis_cell(
         result.similarity = 100.0L - result.separation;
     }
     if (result.numeric.status == "AVAILABLE"){
-        AxisKahan margin_units;
-        for (const AxisUnit& unit : result.units) margin_units.add(unit.m);
+        if (!CompactHardUnits)
+            for (const AxisUnit& unit : result.units) margin_units.add(unit.m);
         if (fabsl(margin_units.value - result.numeric.margin) > result.numeric.tau_m)
             throw runtime_error("candidate-axis Brier-margin identity failed for barcode=" + candidate_a.barcode);
     }
@@ -3027,10 +3673,10 @@ static AxisCellResult evaluate_candidate_axis_cell(
             expected_sampling_brier_b.value / denominator;
         result.candidate_b_excess_brier_mean =
             excess_brier_b.value / denominator;
-        result.ll_a = ll_a.value; result.ll_b = ll_b.value;
-        result.ll_delta = result.ll_a - result.ll_b;
-        result.legacy_probability_a = axis_probability_from_delta(result.ll_delta);
-        result.legacy_probability_b = 100.0L - result.legacy_probability_a;
+        if (IncludeLegacyLikelihood){
+            result.ll_a = ll_a.value; result.ll_b = ll_b.value;
+            result.ll_delta = result.ll_a - result.ll_b;
+        }
         if (result.discriminating_depth > 0.0L){
             result.residual_a = residual_a.value / result.discriminating_depth;
             result.residual_b = residual_b.value / result.discriminating_depth;
@@ -3039,15 +3685,15 @@ static AxisCellResult evaluate_candidate_axis_cell(
     if (result.common_sites == 0) result.comparison_status = "NO_COMMON_EVIDENCE";
     else if (result.discriminating_sites == 0)
         result.comparison_status = "PANEL_NONDISCRIMINATING";
+    else if (result.discriminating_depth < min_evidence ||
+            result.discriminating_sites < 2)
+        result.comparison_status = "LOW_EVIDENCE";
     else if (isfinite(result.residual_a) && isfinite(result.residual_b) &&
             result.residual_a > poor_fit_residual &&
             result.residual_b > poor_fit_residual)
         result.comparison_status = "NO_CANDIDATE_FITS";
-    else if (result.discriminating_depth < min_evidence ||
-            result.discriminating_sites < 2)
-        result.comparison_status = "LOW_EVIDENCE";
     else result.comparison_status = "PASS";
-    if (result.discriminating_sites > 0){
+    if (IncludeLegacyLikelihood && result.discriminating_sites > 0){
         const long double preferred_residual = result.ll_delta >= 0.0L ?
             result.residual_a : result.residual_b;
         result.absolute_fit_status = result.comparison_status == "NO_CANDIDATE_FITS" ?
@@ -3058,50 +3704,101 @@ static AxisCellResult evaluate_candidate_axis_cell(
     result.raw_residual_threshold_flag = axis_raw_residual_threshold_flag(
         result.residual_a, result.residual_b, poor_fit_residual);
 
-    vector<size_t> legacy_order;
-    for (size_t i = 0; i < result.units.size(); ++i)
-        if (result.units[i].discriminating) legacy_order.push_back(i);
-    sort(legacy_order.begin(), legacy_order.end(), [&](size_t left, size_t right){
-        const long double a = fabsl(result.units[left].ll_a - result.units[left].ll_b);
-        const long double b = fabsl(result.units[right].ll_a - result.units[right].ll_b);
-        if (a != b) return a > b;
-        if (result.units[left].tid != result.units[right].tid)
-            return result.units[left].tid < result.units[right].tid;
-        return result.units[left].pos < result.units[right].pos;
-    });
-    if (isfinite(result.ll_delta) && !legacy_order.empty()){
-        const int preferred_sign = result.ll_delta >= 0.0L ? 1 : -1;
-        long double removed = result.units[legacy_order[0]].ll_a -
-            result.units[legacy_order[0]].ll_b;
-        result.legacy_without_top = axis_probability_from_delta(
-            preferred_sign * (result.ll_delta - removed));
-        removed = 0.0L;
-        for (size_t i = 0; i < min<size_t>(5, legacy_order.size()); ++i)
-            removed += result.units[legacy_order[i]].ll_a - result.units[legacy_order[i]].ll_b;
-        result.legacy_without_top_five = axis_probability_from_delta(
-            preferred_sign * (result.ll_delta - removed));
-        const long double error_values[] = {e_ref, 0.005L, 0.01L, 0.02L};
-        result.minimum_error_probability = 100.0L;
-        for (long double error : error_values){
-            AxisKahan delta;
-            for (size_t index : legacy_order){
-                const AxisUnit& unit = result.units[index];
-                const long double a = unit.p_a * (1.0L - error) +
-                    (1.0L - unit.p_a) * error;
-                const long double b = unit.p_b * (1.0L - error) +
-                    (1.0L - unit.p_b) * error;
-                delta.add(axis_binom(unit.ref, unit.alt, a) -
-                    axis_binom(unit.ref, unit.alt, b));
-            }
-            result.minimum_error_probability = min(
-                result.minimum_error_probability,
-                axis_probability_from_delta(preferred_sign * delta.value));
-        }
-        result.error_stable = bool_text(result.minimum_error_probability > 50.0L);
+    // The retired likelihood-to-probability route and its resampling/error
+    // summaries are not executed. Compatibility fields remain explicitly NA.
+    result.error_stable = "RETIRED_NOT_COMPUTED";
+    if(profile){
+        const auto now = chrono::steady_clock::now();
+        profile->site += chrono::duration<double>(now - phase_started).count();
+        profile->site_loop += chrono::duration<double>(site_reduction_started - phase_started).count();
+        profile->site_reduce += chrono::duration<double>(now - site_reduction_started).count();
+        ++profile->evaluated_pairs;
+        profile->reused_site_contributions+=reused_contributions;
+        profile->site_visits += CompactHardUnits ? result.units.size() : merged.size();
+        profile->common_sites += result.common_sites;
+        profile->discriminating_sites += result.discriminating_sites;
+        profile->measure_influence(result);
+        phase_started=chrono::steady_clock::now();
+    } else axis_influence(result);
+    if (fold_workspace && fold_workspace->common_hashes.empty() &&
+            result.numeric.status == "AVAILABLE" &&
+            static_cast<size_t>(result.common_sites) == merged.size()){
+        fold_workspace->reset_hash_order();
+        fold_workspace->common_hashes.reserve(merged.size());
+        for (const AxisObservationRecord& observation : merged)
+            fold_workspace->common_hashes.push_back(axis_fold_hash(
+                candidate_a.library, candidate_a.barcode,
+                observation.tid, observation.pos));
     }
-    axis_influence(result);
-    axis_folds(result, candidate_a.library, candidate_a.barcode);
+    // The evaluator only filters sites and preserves their order. Full-sized
+    // units therefore share the common hashes; filtered units hash themselves.
+    axis_folds(result, candidate_a.library, candidate_a.barcode, fold_workspace, profile ? &profile->fold_detail : NULL);
+    if(profile)profile->folds+=chrono::duration<double>(chrono::steady_clock::now()-phase_started).count();
     return result;
+}
+
+static AxisCellResult evaluate_candidate_axis_cell(
+        const CandidateHypothesis& candidate_a,
+        const CandidateHypothesis& candidate_b,
+        const vector<AxisObservationRecord>& merged,
+        const vector<long>& duplicate_counts,
+        const vector<AxisSiteDefinition>& sites,
+        const unordered_map<int,size_t>& donor_slot,
+        long double e_ref,
+        long double e_alt,
+        long min_evidence,
+        long double poor_fit_residual,
+        const vector<pair<long double,long double>>* fitted_expectations = NULL,
+        const vector<const AxisSiteDefinition*>* resolved_sites = NULL,
+        AxisEvaluationProfile* profile = NULL,
+        vector<AxisUnit>* unit_workspace = NULL,
+        AxisFoldWorkspace* fold_workspace = NULL){
+    return evaluate_axis_cell_core<AxisSiteDefinition, true>(
+        candidate_a, candidate_b, merged, duplicate_counts, sites,
+        donor_slot, e_ref, e_alt, min_evidence, poor_fit_residual,
+        fitted_expectations, resolved_sites, profile, unit_workspace,
+        fold_workspace);
+}
+
+template<class SiteDefinition>
+static AxisCellResult evaluate_final_axis_cell(
+        const CandidateHypothesis& candidate_a,
+        const CandidateHypothesis& candidate_b,
+        const vector<AxisObservationRecord>& merged,
+        const vector<long>& duplicate_counts,
+        const vector<SiteDefinition>& sites,
+        const unordered_map<int,size_t>& donor_slot,
+        long double e_ref,
+        long double e_alt,
+        long min_evidence,
+        long double poor_fit_residual,
+        const vector<pair<long double,long double>>* fitted_expectations = NULL,
+        const vector<const SiteDefinition*>* resolved_sites = NULL,
+        AxisEvaluationProfile* profile = NULL,
+        vector<AxisUnit>* unit_workspace = NULL,
+        AxisFoldWorkspace* fold_workspace = NULL,
+        const vector<AxisFinalSiteTerms>* final_site_terms = NULL,
+        const AxisAmbientEndpoint* streamed = NULL,
+        const long double* cached_fitted_b = NULL,
+        const AxisHardDifferenceView* hard_difference = NULL,
+        AxisSiteContributionCache* cache = NULL){
+    if (hard_difference)
+        return evaluate_axis_cell_core<SiteDefinition, false, true, true>(
+            candidate_a, candidate_b, merged, duplicate_counts, sites,
+            donor_slot, e_ref, e_alt, min_evidence, poor_fit_residual,
+            NULL, resolved_sites, profile, unit_workspace,
+            fold_workspace, final_site_terms, NULL, NULL, hard_difference);
+    if (final_site_terms)
+        return evaluate_axis_cell_core<SiteDefinition, false, true>(
+            candidate_a, candidate_b, merged, duplicate_counts, sites,
+            donor_slot, e_ref, e_alt, min_evidence, poor_fit_residual,
+            fitted_expectations, resolved_sites, profile, unit_workspace,
+            fold_workspace, final_site_terms, streamed, cached_fitted_b, hard_difference, cache);
+    return evaluate_axis_cell_core<SiteDefinition, false>(
+        candidate_a, candidate_b, merged, duplicate_counts, sites,
+        donor_slot, e_ref, e_alt, min_evidence, poor_fit_residual,
+        fitted_expectations, resolved_sites, profile, unit_workspace,
+        fold_workspace, NULL, streamed, cached_fitted_b);
 }
 
 struct AxisResourceAudit {
@@ -3218,8 +3915,8 @@ static string axis_spill_run(
         to_string(run_index) + ".bin";
     ofstream out(path.c_str(), ios::binary);
     if (!out) throw runtime_error("could not create candidate-axis spill run: " + path);
-    for (const AxisObservationRecord& record : records)
-        axis_write_binary_record(out, record, path);
+    if(!records.empty())out.write(reinterpret_cast<const char*>(records.data()),
+        records.size()*sizeof(AxisObservationRecord));
     out.close();
     if (!out) throw runtime_error("failed closing candidate-axis spill run: " + path);
     records.clear();
@@ -3237,8 +3934,8 @@ static string axis_spill_key_run(
     ofstream out(path.c_str(), ios::binary);
     if (!out) throw runtime_error(
         "could not create candidate-axis selected-key spill run: " + path);
-    for (uint64_t key : keys)
-        out.write(reinterpret_cast<const char*>(&key), sizeof(key));
+    if(!keys.empty())out.write(reinterpret_cast<const char*>(keys.data()),
+        keys.size()*sizeof(uint64_t));
     out.close();
     if (!out) throw runtime_error(
         "failed closing candidate-axis selected-key spill run: " + path);
@@ -3486,9 +4183,12 @@ static void axis_merge_first_pass_runs(
 }
 
 static int8_t axis_parse_gt(
-        const string& raw, const string& context){
+        const string& raw,const string& path,unsigned long long line_no,int donor){
+    if(raw.size()==1&&raw[0]>='0'&&raw[0]<='2')return raw[0]-'0';
+    if(raw=="-1")return -1;
     const string value = lowercase(trim(raw));
     if (value.empty() || value == "." || value == "na") return -1;
+    const string context=path+": line "+to_string(line_no)+" sample_index="+to_string(donor);
     const long long parsed = strict_ll(raw, context);
     if (parsed < -1 || parsed > 2)
         throw runtime_error(context + ": hard GT must be -1, 0, 1, or 2");
@@ -3508,14 +4208,23 @@ static vector<AxisSiteDefinition> axis_load_site_definitions(
         throw runtime_error("selected genotype dictionary exceeds extraction memory budget");
     uint64_t allocated=selected_keys.size()*per_site;
     vector<AxisSiteDefinition> sites(selected_keys.size());
-    for (size_t i = 0; i < selected_keys.size(); ++i) sites[i].key = selected_keys[i];
+    for (size_t i = 0; i < selected_keys.size(); ++i){
+        sites[i].key = selected_keys[i];
+        sites[i].tid = static_cast<int32_t>(selected_keys[i] >> 32);
+        sites[i].pos = static_cast<int32_t>(selected_keys[i] & 0xffffffffULL);
+    }
     gzFile input = gzopen(path.c_str(), "rb");
     if (!input) throw runtime_error("could not open candidate-axis site definitions: " + path);
     char buffer[1<<20];
     unsigned long long line_no = 0;
+    auto genotype_progress=chrono::steady_clock::now();
     try {
         while (gzgets(input, buffer, sizeof(buffer))){
             ++line_no;
+            if((line_no&65535ULL)==0&&chrono::duration<double>(chrono::steady_clock::now()-genotype_progress).count()>=30){
+                fprintf(stderr,"site dictionary phase=scan rows=%llu selected_keys=%lu\n",line_no,(unsigned long)selected_keys.size());
+                genotype_progress=chrono::steady_clock::now();
+            }
             if (streaming_digest)
                 streaming_digest->update(buffer,strlen(buffer));
             string line(buffer);
@@ -3548,8 +4257,7 @@ static vector<AxisSiteDefinition> axis_load_site_definitions(
                 if (donor < 0 || donor >= n_samples)
                     throw runtime_error("candidate-axis donor index outside sample vector");
                 definition.genotype.push_back(axis_parse_gt(
-                    fields[5 + donor], path + ": line " + to_string(line_no) +
-                    " sample_index=" + to_string(donor)));
+                    fields[5 + donor],path,line_no,donor));
             }
             if (sites[index].found){
                 const AxisSiteDefinition& prior = sites[index];
@@ -3735,9 +4443,14 @@ static string joint_stage_observations_one_pass(
     vector<string> key_runs;
     char buffer[1<<20];
     unsigned long long line_no = 0;
+    auto observation_progress=chrono::steady_clock::now();
     try {
         while (gzgets(input, buffer, sizeof(buffer))){
             ++line_no;
+            if((line_no&65535ULL)==0&&chrono::duration<double>(chrono::steady_clock::now()-observation_progress).count()>=30){
+                fprintf(stderr,"observation cache phase=scan rows=%llu selected_rows=%llu target_cells=%lu\n",line_no,audit.target_rows,(unsigned long)targets.size());
+                observation_progress=chrono::steady_clock::now();
+            }
             if (streaming_digest)
                 streaming_digest->update(buffer,strlen(buffer));
             string line(buffer);
@@ -3759,7 +4472,8 @@ static string joint_stage_observations_one_pass(
             axis_write_binary_record(spool, record, spool_path);
             ++audit.target_rows;
             ++rows_by_barcode[barcode];
-            key_chunk.push_back(site_key(record.tid, record.pos));
+            const uint64_t key=site_key(record.tid,record.pos);
+            if(key_chunk.empty()||key_chunk.back()!=key)key_chunk.push_back(key);
             if (key_chunk.size() >= key_capacity){
                 key_runs.push_back(axis_spill_key_run(
                     key_chunk, temp_path, key_runs.size()));
@@ -3887,6 +4601,7 @@ static uint8_t joint_molecule_basis_code(const string& raw){
     if (basis=="UB_GX") return 1;
     if (basis=="UB_GN") return 2;
     if (basis=="QNAME_FALLBACK") return 3;
+    if (basis=="ATAC_FRAGMENT") return 4;
     throw runtime_error("unsupported pileup molecule basis: " + basis);
 }
 
@@ -3894,12 +4609,14 @@ static string joint_molecule_basis_name(uint8_t basis){
     if (basis==1) return "UB_GX";
     if (basis==2) return "UB_GN";
     if (basis==3) return "QNAME_FALLBACK";
+    if (basis==4) return "ATAC_FRAGMENT";
     return "UNKNOWN";
 }
 
 static string joint_molecule_fold_basis_name(uint8_t basis){
     if (basis==1 || basis==2) return "UMI_GENE";
     if (basis==3) return "READ_NAME";
+    if (basis==4) return "ATAC_FRAGMENT";
     return "UNKNOWN";
 }
 
@@ -4179,10 +4896,10 @@ static vector<string> axis_output_row(
         axis_fmt6((double)result.ll_delta),axis_fmt6((double)result.discriminating_depth),
         axis_fmt6((double)result.legacy_probability_a),
         axis_fmt6((double)result.legacy_probability_b),result.comparison_status,
-        "nuclear_site_likelihood_equal_priors","MOLECULE_SIDECAR_UNAVAILABLE","NA",
+        "RETIRED_NOT_COMPUTED","MOLECULE_SIDECAR_UNAVAILABLE","NA",
         axis_fmt(result.legacy_probability_a),axis_fmt(result.legacy_probability_b),
         axis_fmt(preferred_probability),
-        "LEGACY_AUDIT_ONLY_TOTAL_SITE_LIKELIHOOD_PERCENTAGE_NOT_CORRECTNESS",
+        "RETIRED_NOT_COMPUTED_NOT_CORRECTNESS_PROBABILITY",
         to_string(result.sites_favor_a),to_string(result.sites_favor_b),
         to_string(result.sites_tied),axis_fmt(result.residual_a),axis_fmt(result.residual_b),
         result.absolute_fit_status,axis_fmt(result.legacy_without_top),
@@ -4464,7 +5181,7 @@ static int candidate_axis_self_test(){
         if (!condition) throw runtime_error("candidate-axis self-test failed: " + message);
     };
     auto one = [](long double a, long double b, long double y, int tid, int pos){
-        AxisUnit unit; unit.a = a; unit.b = b; unit.y = y;
+        AxisUnit unit; unit.a = a; unit.b = b;
         unit.tid = tid; unit.pos = pos; unit.discriminating = a != b;
         const long double delta = b - a;
         unit.n = delta * (y - a); unit.d = delta * delta;
@@ -4649,10 +5366,12 @@ static int candidate_axis_self_test(){
                 fabsl(recovered.position-coordinate) <= geometry_tolerance,
                 "known 0/25/50/75/100 coordinate recovery");
             vector<AxisUnit> reversed_candidates;
-            for (size_t i = 0; i < noiseless.size(); ++i)
+            for (size_t i = 0; i < noiseless.size(); ++i){
+                const long double y = design.a[i] +
+                    (coordinate/100.0L)*(design.b[i]-design.a[i]);
                 reversed_candidates.push_back(one(
-                    design.b[i],design.a[i],noiseless[i].y,
-                    (int)i,(int)i+1));
+                    design.b[i],design.a[i],y,(int)i,(int)i+1));
+            }
             const AxisNumericResult reversed_candidates_score = axis_numeric(
                 axis_sum_units(reversed_candidates));
             require(reversed_candidates_score.status == "AVAILABLE" &&
@@ -4772,7 +5491,7 @@ static int candidate_axis_self_test(){
         one(0.2L,0.8L,1.1L,1,1)))).position > 100.0L, "raw position above 100 retained");
     require(axis_sum_units(replicated).w == (long double)replicated.size(),
         "every primary site has exactly unit weight");
-    vector<size_t> removal_order = {0};
+    const size_t removal_order[] = {0};
     const AxisSums removed = axis_remove(single_sums, units, removal_order, 1);
     require(removed.w == single_sums.w-1.0L &&
         removed.n == single_sums.n-units[0].n &&
@@ -6478,11 +7197,19 @@ static string joint_external_sort(const string& path,const string& temp_root,Les
                 present[i]=streams[i].gcount()==sizeof(Record);
             };
             for(size_t i=0;i<count;++i){streams[i].open(runs[begin+i].c_str(),ios::binary);if(!streams[i])throw runtime_error("cannot open sort run");advance(i);}
-            for(;;){
-                size_t best=count;
-                for(size_t i=0;i<count;++i)if(present[i] && (best==count || less(heads[i],heads[best])))best=i;
-                if(best==count)break;
+            // Preserve the first-run tie order while avoiding a scan of all
+            // merge runs for every record.
+            const auto later=[&](size_t a,size_t b){
+                if(less(heads[b],heads[a]))return true;
+                if(less(heads[a],heads[b]))return false;
+                return a>b;
+            };
+            priority_queue<size_t,vector<size_t>,decltype(later)> ready(later);
+            for(size_t i=0;i<count;++i)if(present[i])ready.push(i);
+            while(!ready.empty()){
+                const size_t best=ready.top();ready.pop();
                 out.write(reinterpret_cast<const char*>(&heads[best]),sizeof(Record));advance(best);
+                if(present[best])ready.push(best);
             }
             out.close();if(!out)throw runtime_error("failed closing merged numerical run");
             for(size_t i=0;i<count;++i){streams[i].close();unlink(runs[begin+i].c_str());}
@@ -7087,7 +7814,7 @@ static void joint_load_normalized_samples(
 }
 
 static vector<AxisSiteDefinition> joint_load_normalized_sites(
-        const string& prefix,vector<int>& donors,uint64_t memory_limit){
+        const string& prefix,vector<int>& donors,uint64_t memory_limit,bool profile=false){
     const string path=prefix+".sites.bin";
     ifstream input(path.c_str(),ios::binary);
     if (!input) throw runtime_error("could not open normalized site cache: "+path);
@@ -7108,7 +7835,24 @@ static vector<AxisSiteDefinition> joint_load_normalized_sites(
     for (size_t i=0;i<donors.size();++i){
         int32_t donor=0; joint_read_binary_value(input,donor,path); donors[i]=donor;
     }
+    auto phase_started=profile?chrono::steady_clock::now():chrono::steady_clock::time_point();
+    struct rusage phase_usage={};
+    if(profile)getrusage(RUSAGE_SELF,&phase_usage);
+    const auto report_phase=[&](const char* phase){
+        if(!profile)return;
+        const auto now=chrono::steady_clock::now();
+        struct rusage usage={};getrusage(RUSAGE_SELF,&usage);
+        const double user=usage.ru_utime.tv_sec-phase_usage.ru_utime.tv_sec+
+            (usage.ru_utime.tv_usec-phase_usage.ru_utime.tv_usec)/1e6;
+        const double system=usage.ru_stime.tv_sec-phase_usage.ru_stime.tv_sec+
+            (usage.ru_stime.tv_usec-phase_usage.ru_stime.tv_usec)/1e6;
+        fprintf(stderr,"final-call axis profile dictionary_phase=%s seconds=%.9f user_seconds=%.6f system_seconds=%.6f minor_page_faults=%ld major_page_faults=%ld\n",
+            phase,chrono::duration<double>(now-phase_started).count(),user,system,
+            usage.ru_minflt-phase_usage.ru_minflt,usage.ru_majflt-phase_usage.ru_majflt);
+        phase_started=now;phase_usage=usage;
+    };
     vector<AxisSiteDefinition> sites(static_cast<size_t>(n_sites));
+    report_phase("allocate");
     for (AxisSiteDefinition& site : sites){
         uint8_t found=0,mitochondrial=0;
         joint_read_binary_value(input,site.tid,path);
@@ -7135,10 +7879,12 @@ static vector<AxisSiteDefinition> joint_load_normalized_sites(
     if (input.read(&extra,1))
         throw runtime_error("normalized site cache has trailing bytes: "+path);
     if (!input.eof()) throw runtime_error("failed reading normalized site cache: "+path);
+    report_phase("read");
     sort(sites.begin(),sites.end(),[](const AxisSiteDefinition& left,
                                      const AxisSiteDefinition& right){
         return left.key<right.key;
     });
+    report_phase("sort");
     return sites;
 }
 
@@ -9732,6 +10478,8 @@ static void run_joint_doublet(
         targeted_cache_path,hypotheses,results,modality,e_ref,e_alt);
 }
 
+#include "final_call_axis.h"
+
 static void usage(){
     fprintf(stderr,
         "tetra_score_calls --counts FILE --samples FILE --assignments FILE --diagnostics FILE --output FILE [options]\n"
@@ -9752,12 +10500,12 @@ static void usage(){
         "  --candidate_manifest FILE       targeted identity-reconciliation hypotheses\n"
         "  --pileup-sites FILE             optional headerless pileup site table for fold scoring\n"
         "  --pileup-observations FILE      optional headerless pileup observation table\n"
+        "  --candidate-competition-fits FILE selected native fits for full rival fold diagnostics\n"
         "  --pileup-molecules FILE         optional molecule-aware pileup sidecar\n"
         "  --site-folds N                  deterministic site folds (default 5)\n"
         "  --site-fold-output FILE         candidate-by-fold score output\n"
-        "  --probability-output FILE       targeted original-vs-reconciliation-swap probability\n"
-        "  --probability-resamples N       bootstrap/downsample replicates (default 100)\n"
-        "  --probability-seed N            deterministic resampling seed (default 1729)\n"
+        "  --site-fold-only                preserve validated --output scores; recompute folds only\n"
+        "  --candidate-axis-memory-mb N    total site-fold/all-cell memory budget (default 2048; minimum 512)\n"
         "  --poor-fit-residual X           flag both candidates as poor fits above X (default 0.30)\n"
         "  --score-prefix STR              prefix candidate score columns (e.g. atac)\n"
         "\nStandalone fixed-pair candidate-axis pilot (not a correctness probability):\n"
@@ -9770,6 +10518,27 @@ static void usage(){
         "  counts, assignments, molecule evidence, resamples, and legacy outputs are rejected.\n"
         "  candidate_axis_position_raw is uncalibrated and must never be called confidence,\n"
         "  certainty, accuracy, FDR, posterior probability, or correctness probability.\n"
+        "\nStandalone every-cell final-call assessment (does not change assignments):\n"
+        "  --final-call-axis-output FILE   all nominated candidates, common-site Brier and pair axes\n"
+        "  --final-call-axis-targeted-pairs   score only exact comparisons in targeted_donor_rivals\n"
+        "  --final-call-axis-cache-prefix PREFIX  absolute durable checkpoint prefix; reused on retry\n"
+        "  --final-call-axis-locate-cache  locate matching published production preparation\n"
+        "  --final-call-axis-cell-summary FILE  barcode workloads for fixture selection\n"
+        "  --final-call-axis-export-fixture DIR  indexed selected-cell fixture export\n"
+        "  --final-call-axis-fixture-barcodes FILE  one selected barcode per line\n"
+        "  --final-call-axis-prepared-prefix PREFIX  immutable exported evidence fixture\n"
+        "  --final-call-axis-evidence-cache PREFIX  read-only production evidence generation; private scoring cache required\n"
+        "  --final-call-axis-fold-mode MODE  optimized (default) or reference for matched benchmarks\n"
+        "  --final-call-axis-profile-output FILE  per-cell/model phase timings\n"
+        "  --final-call-axis-memory-mb N   total configured memory budget (default 2048)\n"
+        "  --final-call-axis-expectations FILE  optional native candidate-keyed nuisance fits\n"
+        "  --final-call-axis-ambient-profile FILE  selected called-cell profile\n"
+        "  --final-call-axis-ambient-state FILE  selected per-cell background state\n"
+        "  Uses --candidate_manifest, --samples, --pileup-sites, --pileup-observations,\n"
+        "  --candidate-axis-temp-dir, --libname, --modality RNA|ATAC, --threads.\n"
+        "  Optional --pileup-molecules audits linked units with 1/k discriminating-site weights.\n"
+        "  Candidate A is competitor; B is final (100). Rankings use raw mean Brier on\n"
+        "  all eligible candidates' common callable sites. Joint consumers can sum N/W,D/W.\n"
         "\nStandalone generalized joint-doublet scoring:\n"
         "  --joint-doublet-output FILE    K=1 versus K=2 + ambient candidate rows\n"
         "  --joint-doublet-manifest FILE  joint_doublet_candidate_manifest_v4 TSV[.gz]\n"
@@ -9810,8 +10579,14 @@ int main(int argc, char** argv){
     string counts, samples_path, assignments, diagnostics, output, runnerups, panel_path, libname="NA";
     string species_counts, species_condf, species_samples_path, condf;
     string candidate_manifest, pileup_sites, pileup_observations;
-    string pileup_molecules, site_fold_output, probability_output, score_prefix;
+    string pileup_molecules, site_fold_output, probability_output, score_prefix, candidate_competition_fits;
     string candidate_axis_output, candidate_axis_temp_dir;
+    string final_call_axis_output, final_call_axis_cache_prefix;
+    string final_call_axis_expectations,final_call_axis_ambient_profile,final_call_axis_ambient_state;
+    uint64_t final_call_axis_memory_mb=2048;
+    string final_call_axis_export_fixture,final_call_axis_fixture_barcodes,final_call_axis_cell_summary;
+    string final_call_axis_profile_output,final_call_axis_prepared_prefix,final_call_axis_evidence_cache;
+    bool final_call_axis_locate_cache=false, final_call_axis_targeted_pairs=false;
     string joint_doublet_output, joint_doublet_manifest;
     string joint_doublet_targeted_evidence_cache;
     string joint_doublet_temp_dir, modality;
@@ -9838,7 +10613,7 @@ int main(int argc, char** argv){
     double max_second_fraction = 0.95;
     int joint_folds = 5;
     int threads = 1;
-    bool strict = false;
+    bool strict = false, site_fold_only = false;
     bool candidate_axis_self_test_requested = false;
     bool joint_doublet_v4_self_test_requested = false;
     bool explicit_error_ref = false, explicit_error_alt = false;
@@ -9862,18 +10637,41 @@ int main(int argc, char** argv){
         else if (a == "--libname") need(libname);
         else if (a == "--threads") { string tmp; need(tmp); threads = atoi(tmp.c_str()); explicit_threads = true; }
         else if (a == "--min_evidence") { string tmp; need(tmp); min_evidence = atol(tmp.c_str()); explicit_min_evidence = true; }
-        else if (a == "--error_ref") { string tmp; need(tmp); e_ref = atof(tmp.c_str()); explicit_error_ref = true; }
-        else if (a == "--error_alt") { string tmp; need(tmp); e_alt = atof(tmp.c_str()); explicit_error_alt = true; }
+        else if (a == "--error_ref") { string tmp; need(tmp); e_ref = parse_optional_diagnostic_number(tmp,a);if(!isfinite(e_ref))die(a+" requires a finite number"); explicit_error_ref = true; }
+        else if (a == "--error_alt") { string tmp; need(tmp); e_alt = parse_optional_diagnostic_number(tmp,a);if(!isfinite(e_alt))die(a+" requires a finite number"); explicit_error_alt = true; }
         else if (a == "--species_support_threshold") { string tmp; need(tmp); species_support_threshold = atof(tmp.c_str()); }
         else if (a == "--candidate_manifest") need(candidate_manifest);
         else if (a == "--pileup-sites") need(pileup_sites);
         else if (a == "--pileup-observations") need(pileup_observations);
         else if (a == "--pileup-molecules") need(pileup_molecules);
         else if (a == "--site-fold-output") need(site_fold_output);
+        else if (a == "--site-fold-only") site_fold_only=true;
+        else if (a == "--candidate-competition-fits") need(candidate_competition_fits);
         else if (a == "--probability-output") need(probability_output);
         else if (a == "--candidate-axis-output") need(candidate_axis_output);
         else if (a == "--candidate-axis-temp-dir") need(candidate_axis_temp_dir);
         else if (a == "--candidate-axis-self-test") candidate_axis_self_test_requested = true;
+        else if (a == "--final-call-axis-targeted-pairs") final_call_axis_targeted_pairs=true;
+        else if (a == "--final-call-axis-locate-cache") final_call_axis_locate_cache=true;
+        else if (a == "--final-call-axis-export-fixture") need(final_call_axis_export_fixture);
+        else if (a == "--final-call-axis-fixture-barcodes") need(final_call_axis_fixture_barcodes);
+        else if (a == "--final-call-axis-cell-summary") need(final_call_axis_cell_summary);
+        else if (a == "--final-call-axis-fold-mode"){
+            string mode;
+            need(mode);
+            if (mode != "reference" && mode != "optimized")
+                die(a + " expects reference or optimized");
+            use_reference_fold_assignment = mode == "reference";
+        }
+        else if (a == "--final-call-axis-profile-output") need(final_call_axis_profile_output);
+        else if (a == "--final-call-axis-prepared-prefix") need(final_call_axis_prepared_prefix);
+        else if (a == "--final-call-axis-evidence-cache") need(final_call_axis_evidence_cache);
+        else if (a == "--final-call-axis-output") need(final_call_axis_output);
+        else if (a == "--final-call-axis-cache-prefix") need(final_call_axis_cache_prefix);
+        else if (a == "--final-call-axis-expectations") need(final_call_axis_expectations);
+        else if (a == "--final-call-axis-ambient-profile") need(final_call_axis_ambient_profile);
+        else if (a == "--final-call-axis-ambient-state") need(final_call_axis_ambient_state);
+        else if (a == "--final-call-axis-memory-mb" || a == "--candidate-axis-memory-mb") {string tmp;need(tmp);const long value=parse_required_long(tmp,a);if(value<512)die(a+" must be at least 512 MiB");if(uint64_t(value)>UINT64_MAX/(1024ULL*1024ULL))die(a+" is too large");final_call_axis_memory_mb=value;}
         else if (a == "--joint-doublet-v4-self-test")
             joint_doublet_v4_self_test_requested = true;
         else if (a == "--joint-doublet-output") need(joint_doublet_output);
@@ -9932,6 +10730,46 @@ int main(int argc, char** argv){
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else die("unknown argument: " + a);
     }
+    if (final_call_axis_targeted_pairs && (final_call_axis_output.empty() ||
+            final_call_axis_locate_cache || !final_call_axis_export_fixture.empty() ||
+            !final_call_axis_profile_output.empty()))
+        die("--final-call-axis-targeted-pairs requires a scoring output and does not produce profiling or fixture exports");
+    if (!final_call_axis_evidence_cache.empty() &&
+            (final_call_axis_output.empty() || !final_call_axis_prepared_prefix.empty() ||
+             final_call_axis_locate_cache || !final_call_axis_export_fixture.empty()))
+        die("--final-call-axis-evidence-cache requires scoring original inputs into a private output");
+    if(site_fold_only){
+        if(candidate_manifest.empty()||site_fold_output.empty()||!file_exists(output))
+            die("--site-fold-only requires candidate manifest, site-fold output and an existing validated score output");
+        if(site_fold_output==output)die("--site-fold-only requires distinct score and fold outputs");
+        if(!candidate_axis_output.empty()||candidate_axis_self_test_requested||
+                joint_doublet_v4_self_test_requested||!joint_doublet_output.empty()||
+                !joint_doublet_normalized_cache_prefix.empty()||!joint_doublet_targeted_analysis_output.empty()||
+                !final_call_axis_output.empty()||!final_call_axis_cache_prefix.empty()||
+                !final_call_axis_expectations.empty()||!final_call_axis_ambient_profile.empty()||!final_call_axis_ambient_state.empty())
+            die("--site-fold-only is only available for ordinary candidate scoring");
+    }
+    if (!probability_output.empty() || explicit_probability_resamples || explicit_probability_seed)
+        die("legacy probability scoring/resampling is retired; use --candidate-axis-output or --final-call-axis-output");
+    if(!candidate_competition_fits.empty()&&(site_fold_output.empty()||candidate_manifest.empty()))
+        die("--candidate-competition-fits requires ordinary candidate scoring with --site-fold-output");
+    if(final_call_axis_locate_cache||!final_call_axis_export_fixture.empty()){
+        if(samples_path.empty()||candidate_manifest.empty()||pileup_sites.empty()||pileup_observations.empty()||final_call_axis_cache_prefix.empty()||libname=="NA")
+            die("fixture lookup/export requires original final-call inputs and cache prefix");
+        try{
+            final_axis_fixture(samples_path,candidate_manifest,pileup_sites,pileup_observations,pileup_molecules,final_call_axis_cache_prefix,libname,uppercase(modality),e_ref,e_alt,min_evidence,poor_fit_residual,final_call_axis_expectations,final_call_axis_ambient_profile,final_call_axis_ambient_state,final_call_axis_memory_mb,final_call_axis_fixture_barcodes,final_call_axis_export_fixture,final_call_axis_cell_summary);
+            return 0;
+        }catch(const exception& error){fprintf(stderr,"ERROR: %s\n",error.what());return 1;}
+    }
+    if (!final_call_axis_output.empty()){
+        if(samples_path.empty()||candidate_manifest.empty()||(final_call_axis_prepared_prefix.empty()&&(pileup_sites.empty()||pileup_observations.empty()))||candidate_axis_temp_dir.empty()||final_call_axis_cache_prefix.empty()||libname=="NA")
+            die("final-call axis requires samples, candidate_manifest, pileup sites/observations, temp dir, cache prefix and libname");
+        if(!counts.empty()||!assignments.empty()||!diagnostics.empty()||!output.empty()||!candidate_axis_output.empty()||!joint_doublet_output.empty()||!joint_doublet_normalized_cache_prefix.empty()||!joint_doublet_targeted_analysis_output.empty())
+            die("final-call axis is standalone and rejects other scoring modes");
+        try{run_final_call_axis(samples_path,candidate_manifest,pileup_sites,pileup_observations,pileup_molecules,final_call_axis_output,final_call_axis_cache_prefix,candidate_axis_temp_dir,libname,uppercase(modality),e_ref,e_alt,min_evidence,poor_fit_residual,threads,final_call_axis_memory_mb,final_call_axis_expectations,final_call_axis_ambient_profile,final_call_axis_ambient_state,final_call_axis_profile_output,final_call_axis_prepared_prefix,final_call_axis_evidence_cache,final_call_axis_targeted_pairs);return 0;}
+        catch(const exception& error){fprintf(stderr,"ERROR: %s\n",error.what());return 1;}
+    }
+    if (!final_call_axis_cache_prefix.empty())die("--final-call-axis-cache-prefix requires --final-call-axis-output");
     if (candidate_axis_self_test_requested){
         try { return candidate_axis_self_test(); }
         catch (const exception& error){
@@ -10113,20 +10951,15 @@ int main(int argc, char** argv){
         unordered_map<unsigned long, vector<size_t>> candidate_by_cell;
         vector<CandidateHypothesis> candidates = load_candidate_manifest(candidate_manifest, sample2idx, candidate_by_cell);
         if (candidates.empty()) die("candidate manifest contained no hypotheses");
-        score_candidate_counts(counts, candidates, candidate_by_cell, e_ref, e_alt);
-        write_candidate_scores(output, candidates, candidate_by_cell, min_evidence, score_prefix);
+        if(!site_fold_only){
+            score_candidate_counts(counts, candidates, candidate_by_cell, e_ref, e_alt);
+            write_candidate_scores(output, candidates, candidate_by_cell, min_evidence, score_prefix);
+        }
         if (!site_fold_output.empty()){
-            score_site_folds(pileup_sites, pileup_observations, site_fold_output, candidates, candidate_by_cell, (int)samples.size(), site_folds, e_ref, e_alt);
+            score_site_folds(pileup_sites, pileup_observations, site_fold_output, candidates, candidate_by_cell, (int)samples.size(), site_folds, e_ref, e_alt,final_call_axis_memory_mb,candidate_competition_fits);
         }
-        if (!probability_output.empty()){
-            write_pairwise_probability_scores(
-                pileup_sites, pileup_observations, pileup_molecules,
-                probability_output, candidates, candidate_by_cell,
-                (int)samples.size(), e_ref, e_alt, min_evidence,
-                probability_resamples, probability_seed,
-                poor_fit_residual);
-        }
-        fprintf(stderr, "Wrote targeted identity hypothesis scores for %lu candidate rows to %s\n", (unsigned long)candidates.size(), output.c_str());
+        if(site_fold_only)fprintf(stderr,"Reused candidate scores; wrote folds for %lu candidate rows to %s\n",(unsigned long)candidates.size(),site_fold_output.c_str());
+        else fprintf(stderr, "Wrote targeted identity hypothesis scores for %lu candidate rows to %s\n", (unsigned long)candidates.size(), output.c_str());
         return 0;
     }
     unordered_map<string,string> panel = load_panel(panel_path);

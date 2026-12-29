@@ -12,7 +12,6 @@ import argparse
 import csv
 import fcntl
 import gzip
-import importlib.util
 import math
 import os
 import shutil
@@ -25,8 +24,8 @@ from pathlib import Path
 
 PAIR_SCHEMA = "identity_candidate_axis_pair_manifest_v1"
 RAW_SCHEMA = "identity_candidate_axis_pair_score_v2_sampling_adjusted_fit_diagnostic"
-CELL_SCHEMA = "identity_candidate_axis_cell_v2_sampling_adjusted_fit_diagnostic"
-AGGREGATE_SCHEMA = "identity_candidate_axis_aggregate_v3_multilibrary_sampling_adjusted_fit"
+CELL_SCHEMA = "identity_candidate_axis_cell_v3_axis_only"
+AGGREGATE_SCHEMA = "identity_candidate_axis_aggregate_v4_axis_only"
 PAIR_AUDIT_SCHEMA = "identity_candidate_axis_pair_source_audit_v1"
 SCORE_PROVENANCE_SCHEMA = "identity_candidate_axis_score_provenance_v1"
 SAMPLING_ADJUSTED_BRIER_FIELDS = (
@@ -48,14 +47,6 @@ SAMPLING_ADJUSTED_SUMMARY_FIELDS = [
     "median_candidate_a_excess_brier_mean",
     "median_candidate_b_excess_brier_mean",
 ]
-RELATIVE_FIT_BASIS = (
-    "SITE_DELTA_LOG_LIKELIHOOD_A_MINUS_B_DIVIDED_BY_"
-    "DISCRIMINATING_EVIDENCE_DEPTH"
-)
-RELATIVE_FIT_INTERPRETATION = (
-    "EXPERIMENTAL_AVERAGE_PAIRWISE_FIT_BETWEEN_FIXED_CANDIDATES_"
-    "NOT_PROBABILITY_IDENTITY_IS_CORRECT"
-)
 OPERATIONAL_CONTRACT = (
     "ORIGINAL_ALLOWED_DEMUX_VS_RECONCILIATION_NOMINATED_SWAP_ONLY"
 )
@@ -80,34 +71,8 @@ PAIR_EXCLUSION_FIELDS = [
     "schema_version",
 ]
 
-BASELINE_FIELDS = [
-    "original_assignment_relative_fit_score_out_of_100",
-    "proposed_swap_relative_fit_score_out_of_100",
-    "proposed_minus_original_relative_fit_score_points",
-    "relative_fit_score_status",
-    "relative_fit_score_basis",
-    "relative_fit_score_interpretation",
-]
-ESTABLISHED_FIELDS = [
-    "headline_probability_status", "headline_probability_exclusion_reason",
-    "primary_probability_basis", "headline_qc_basis_alignment",
-    "absolute_fit_status", "original_residual_mismatch",
-    "proposed_swap_residual_mismatch", "snps_favor_original",
-    "snps_favor_proposed_swap", "minimum_error_sensitivity_probability_pct",
-    "error_sensitivity_stable", "ambient_sensitivity_status",
-    "ambient_original_c", "ambient_reconciled_c",
-    "ambient_reconciled_minus_original_c", "ambient_stratum",
-    "ambient_assignment_diagnostic", "reconciliation_final_action",
-    "reconciliation_reassignment_applied", "comparison_outcome",
-    "proposed_swap_preferred", "original_assignment_probability_pct",
-    "proposed_swap_probability_pct", "probability_without_top_site_pct",
-    "probability_without_top_five_sites_pct", "comparison_status",
-    "probability_basis", "error_ref", "error_alt",
-]
-
 SUMMARY_METRIC_FIELDS = [
     "n_cells_total", "n_cells_candidate_axis_available",
-    "n_cells_legacy_qc_eligible", "n_cells_headline_eligible",
     "n_cells_original_side", "n_cells_proposal_side", "n_cells_tied",
     "n_cells_unavailable", "candidate_axis_status_counts",
     "candidate_axis_evidence_basis_counts", "candidate_axis_position_raw_q10",
@@ -133,22 +98,7 @@ SUMMARY_METRIC_FIELDS = [
     "top_five_primary_units_removal_status_counts",
     "raw_residual_threshold_flag_counts",
     "absolute_fit_status_legacy_counts",
-    "candidate_axis_vs_v6_3_direction_status_counts",
-    "v6_3_baseline_origin_counts", "n_cells_v6_3_available",
-    "n_cells_v6_3_original_side", "n_cells_v6_3_proposal_side",
-    "n_cells_v6_3_tied", "n_cells_v6_3_unavailable",
-    "v6_3_proposed_relative_fit_score_q10_out_of_100",
-    "v6_3_proposed_relative_fit_score_q25_out_of_100",
-    "median_v6_3_proposed_relative_fit_score_out_of_100",
-    "v6_3_proposed_relative_fit_score_q75_out_of_100",
-    "v6_3_proposed_relative_fit_score_q90_out_of_100",
-    "median_v6_3_original_relative_fit_score_out_of_100",
-    "eligible_n_cells_candidate_axis_available",
-    "eligible_candidate_axis_position_raw_q10",
-    "eligible_candidate_axis_position_raw_q25",
-    "eligible_median_candidate_axis_position_raw",
-    "eligible_candidate_axis_position_raw_q75",
-    "eligible_candidate_axis_position_raw_q90", "voting_semantics",
+    "voting_semantics",
 ]
 
 
@@ -188,13 +138,18 @@ def file_identity(path):
 
 
 def read_tsv(path):
+    return list(iter_tsv(path))
+
+
+def iter_tsv(path):
     with open_text(path, "rt") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames is None:
             raise ValueError(f"TSV is missing a header: {path}")
         if len(reader.fieldnames) != len(set(reader.fieldnames)):
             raise ValueError(f"TSV has duplicate header fields: {path}")
-        return [dict(row) for row in reader]
+        for row in reader:
+            yield dict(row)
 
 
 def read_tsv_fields(path):
@@ -261,25 +216,6 @@ def canonical_genotype(value):
     return "+".join(sorted(part.strip() for part in raw.replace("x", "+").split("+") if part.strip()))
 
 
-def import_v6(path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("candidate_axis_frozen_v6_3", path)
-    if spec is None or spec.loader is None:
-        raise ValueError(f"could not load V6.3 source: {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    required = (
-        "relative_fit_scores", "primary_site_probabilities",
-        "headline_probability_eligibility", "build_cell_row", "fmt",
-        "RELATIVE_FIT_BASIS", "RELATIVE_FIT_INTERPRETATION",
-        "TIE_TOLERANCE_PP",
-    )
-    missing = [name for name in required if not hasattr(module, name)]
-    if missing:
-        raise ValueError("V6.3 source is missing required symbols: " + ", ".join(missing))
-    return module
-
-
 def parse_input_specs(values):
     result = {}
     for value in values:
@@ -302,7 +238,7 @@ def score_provenance_main(argv):
     parser.add_argument("--command", required=True)
     parser.add_argument("--input", action="append", default=[])
     parser.add_argument("--raw-output", required=True)
-    parser.add_argument("--scorer-binary", required=True)
+    parser.add_argument("--scorer-binary", default=None)
     parser.add_argument("--temp-root", required=True)
     parser.add_argument("--error-ref", required=True)
     parser.add_argument("--error-alt", required=True)
@@ -310,7 +246,6 @@ def score_provenance_main(argv):
     parser.add_argument("--poor-fit-residual", required=True)
     args = parser.parse_args(argv)
     inputs = parse_input_specs(args.input)
-    scorer_binary = file_identity(args.scorer_binary)
     raw = file_identity(args.raw_output)
     pair_manifest_rows = data_row_count(inputs["pair_manifest"])
     pair_summary_rows = read_tsv(inputs["pair_summary"])
@@ -331,9 +266,10 @@ def score_provenance_main(argv):
         "pair_summary_n_score_pairs": clean(
             pair_summary_rows[0].get("n_score_pairs"), "0"
         ),
-        "scorer_binary_path": scorer_binary["path"],
-        "scorer_binary_size_bytes": scorer_binary["size_bytes"],
-        "scorer_binary_mtime_ns": scorer_binary["mtime_ns"],
+        # Historical reports used these columns. Writing metadata should work
+        # wherever the completed score is available.
+        "scorer_binary_path": args.scorer_binary or "NA",
+        "scorer_binary_size_bytes": "NA", "scorer_binary_mtime_ns": "NA",
         "candidate_axis_temp_root": str(Path(args.temp_root).resolve()),
         "error_ref": args.error_ref, "error_alt": args.error_alt,
         "min_evidence": args.min_evidence,
@@ -506,6 +442,13 @@ def validate_raw_join(manifest, raw, key):
             f"raw candidate-axis Brier diagnostics must be unavailable without "
             f"discriminating sites: {key}"
         )
+    for candidate in ("a", "b"):
+        observed = finite(raw.get(f"candidate_{candidate}_observed_brier_mean"))
+        sampling = finite(raw.get(f"candidate_{candidate}_expected_sampling_brier_mean"))
+        excess = finite(raw.get(f"candidate_{candidate}_excess_brier_mean"))
+        if discriminating_sites and not math.isclose(
+                observed - sampling, excess, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(f"candidate {candidate} Brier decomposition mismatch: {key}")
     residual_a = finite(raw.get("candidate_a_residual_mismatch_legacy"))
     residual_b = finite(raw.get("candidate_b_residual_mismatch_legacy"))
     threshold = finite(raw.get("poor_fit_residual_threshold_legacy"))
@@ -560,418 +503,57 @@ def validate_raw_join(manifest, raw, key):
             )
 
 
-def load_optional_frozen_v6(root, library):
-    if not root:
-        return {}, {}, {"cell": "NA", "review": "NA"}
-    root = Path(root).resolve()
-    cell_path = root / "cell_swap_identity_scores.tsv.gz"
-    review_path = root / "review_only_identity_scores.tsv.gz"
-    if not cell_path.is_file() or not review_path.is_file():
-        return {}, {}, {"cell": "NA", "review": "NA"}
-    def index(path, label):
-        indexed = {}
-        for row in read_tsv(path):
-            key = (normalize_library(row.get("library")), clean(row.get("barcode"), ""))
-            if key[0] != library:
-                continue
-            if not key[1] or key in indexed:
-                raise ValueError(f"{label} has a blank or duplicate key: {key}")
-            indexed[key] = row
-        return indexed
-    cell = index(cell_path, "frozen V6.3 cell")
-    review = index(review_path, "frozen V6.3 review-only")
-    if set(cell) & set(review):
-        raise ValueError("frozen V6.3 cell and review-only tables are not disjoint")
-    return cell, review, {
-        "cell": file_identity(cell_path), "review": file_identity(review_path)
-    }
+def active_axis_field(field):
+    """Retain count/fit diagnostics; retired probability payloads stay archived."""
+    return not any(token in field for token in (
+        "probability", "v6_3", "relative_fit_score", "headline_"))
 
 
-def v6_direction_from_row(row, tie_tolerance):
-    preferred = clean(row.get("proposed_swap_preferred"), "").upper()
-    outcome = clean(row.get("comparison_outcome"), "").upper()
-    if preferred == "TRUE":
-        if outcome and outcome != "PROPOSED_SWAP_PREFERRED":
-            raise ValueError("frozen V6.3 proposed_swap_preferred/outcome mismatch")
-        return "PROPOSAL_SIDE"
-    if preferred == "FALSE":
-        if outcome and outcome != "ORIGINAL_PREFERRED":
-            raise ValueError("frozen V6.3 proposed_swap_preferred/outcome mismatch")
-        return "ORIGINAL_SIDE"
-    if preferred == "TIE" or outcome == "TIE":
-        return "TIE"
-    proposed = finite(row.get("proposed_swap_probability_pct"))
-    original = finite(row.get("original_assignment_probability_pct"))
-    if not (math.isfinite(proposed) and math.isfinite(original)):
-        return "UNAVAILABLE"
-    gap = proposed - original
-    return "PROPOSAL_SIDE" if gap > tie_tolerance else (
-        "ORIGINAL_SIDE" if gap < -tie_tolerance else "TIE"
-    )
-
-
-def compare_directions(axis_direction, v6_direction):
-    if axis_direction == "UNAVAILABLE":
-        return "CANDIDATE_AXIS_UNAVAILABLE"
-    if v6_direction == "UNAVAILABLE":
-        return "V6_3_UNAVAILABLE"
-    if axis_direction == "TIE" and v6_direction == "TIE":
-        return "BOTH_TIED"
-    if axis_direction == "TIE":
-        return "CANDIDATE_AXIS_TIE"
-    if v6_direction == "TIE":
-        return "V6_3_TIE"
-    return "CONCORDANT" if axis_direction == v6_direction else "DISCORDANT"
-
-
-def retained_probability_row(raw):
-    delta = finite(raw.get(
-        "v6_3_compatible_site_delta_log_likelihood_a_minus_b"
-    ))
-    preferred = "NA" if not math.isfinite(delta) else (
-        clean(raw.get("candidate_a")) if delta >= 0
-        else clean(raw.get("candidate_b"))
-    )
-    return {
-        "comparison_status": clean(raw.get("comparison_status_legacy")),
-        "probability_basis": clean(raw.get("probability_basis_legacy")),
-        "site_delta_log_likelihood_a_minus_b": clean(
-            raw.get("v6_3_compatible_site_delta_log_likelihood_a_minus_b")
-        ),
-        "discriminating_evidence_depth": clean(
-            raw.get("v6_3_compatible_discriminating_evidence_depth")
-        ),
-        "site_candidate_a_probability_pct": clean(
-            raw.get("v6_3_compatible_site_candidate_a_probability_pct")
-        ),
-        "site_candidate_b_probability_pct": clean(
-            raw.get("v6_3_compatible_site_candidate_b_probability_pct")
-        ),
-        "candidate_a_probability_pct": clean(raw.get("site_candidate_a_probability_pct")),
-        "candidate_b_probability_pct": clean(raw.get("site_candidate_b_probability_pct")),
-        "molecule_evidence_status": "MOLECULE_SIDECAR_UNAVAILABLE",
-        "n_independent_molecules": "NA",
-        "absolute_fit_status": clean(raw.get("absolute_fit_status_legacy")),
-        "probability_without_top_site_pct": clean(
-            raw.get("probability_without_top_site_pct_legacy")
-        ),
-        "probability_without_top_five_sites_pct": clean(
-            raw.get("probability_without_top_five_sites_pct_legacy")
-        ),
-        "minimum_error_sensitivity_probability_pct": clean(
-            raw.get("minimum_error_sensitivity_probability_pct_legacy")
-        ),
-        "error_sensitivity_stable": clean(raw.get("error_sensitivity_stable_legacy")),
-        "preferred_assignment": preferred,
-        "n_snps_favor_preferred": (
-            "NA" if not math.isfinite(delta) else (
-                clean(raw.get("n_sites_favor_candidate_a"))
-                if delta >= 0 else clean(raw.get("n_sites_favor_candidate_b"))
-            )
-        ),
-        "n_snps_favor_alternative": (
-            "NA" if not math.isfinite(delta) else (
-                clean(raw.get("n_sites_favor_candidate_b"))
-                if delta >= 0 else clean(raw.get("n_sites_favor_candidate_a"))
-            )
-        ),
-        "preferred_residual_mismatch": (
-            "NA" if not math.isfinite(delta) else (
-                clean(raw.get("candidate_a_residual_mismatch_legacy"))
-                if delta >= 0 else clean(raw.get("candidate_b_residual_mismatch_legacy"))
-            )
-        ),
-        "alternative_residual_mismatch": (
-            "NA" if not math.isfinite(delta) else (
-                clean(raw.get("candidate_b_residual_mismatch_legacy"))
-                if delta >= 0 else clean(raw.get("candidate_a_residual_mismatch_legacy"))
-            )
-        ),
-        "n_discriminating_snps": clean(raw.get("n_candidate_axis_discriminating_sites")),
-        "n_common_observed_snps": clean(raw.get("n_common_observed_nuclear_sites")),
-        "common_evidence_depth": clean(raw.get("total_common_observed_evidence_depth")),
-        "error_ref": clean(raw.get("error_ref")),
-        "error_alt": clean(raw.get("error_alt")),
-        "ambient_sensitivity_status": "NOT_EVALUATED_NO_FROZEN_ALLELE_PROFILE",
-        "warnings": clean(raw.get("warnings"), "NONE"),
-    }
-
-
-def frozen_v3_error_pair(rows):
-    values = {}
-    for field in ("error_ref", "error_alt"):
-        observed = {finite(row.get(field)) for row in rows}
-        if any(not math.isfinite(value) for value in observed):
-            raise ValueError(f"frozen V3 {field} contains a nonfinite value")
-        if len(observed) != 1:
-            raise ValueError(
-                f"frozen V3 {field} must be one unanimous run-level value"
-            )
-        values[field] = next(iter(observed))
-    if not (
-        0 <= values["error_ref"] <= 1
-        and 0 <= values["error_alt"] <= 1
-        and values["error_ref"] + values["error_alt"] < 1
-    ):
-        raise ValueError("frozen V3 error pair is outside the transform domain")
-    return values["error_ref"], values["error_alt"]
-
-
-def v6_fields_from_probability(module, probability):
-    result = module.relative_fit_scores(probability)
-    return {
-        "original_assignment_relative_fit_score_out_of_100": module.fmt(
-            result["original"]
-        ),
-        "proposed_swap_relative_fit_score_out_of_100": module.fmt(
-            result["proposed"]
-        ),
-        "proposed_minus_original_relative_fit_score_points": module.fmt(
-            result["gap"]
-        ),
-        "relative_fit_score_status": result["status"],
-        "relative_fit_score_basis": module.RELATIVE_FIT_BASIS,
-        "relative_fit_score_interpretation": module.RELATIVE_FIT_INTERPRETATION,
-    }
-
-
-def v6_direction_from_probability(module, probability):
-    candidate_a, candidate_b, _, _ = module.primary_site_probabilities(probability)
-    if not (math.isfinite(candidate_a) and math.isfinite(candidate_b)):
-        return "UNAVAILABLE"
-    gap = candidate_b - candidate_a
-    return "PROPOSAL_SIDE" if gap > module.TIE_TOLERANCE_PP else (
-        "ORIGINAL_SIDE" if gap < -module.TIE_TOLERANCE_PP else "TIE"
-    )
-
-
-def reconstruct_established(module, manifest, probability, library, retained):
-    bundle = {
-        "original": manifest["original"],
-        "proposed": manifest["proposed"],
-        "original_identity": canonical_genotype(
-            manifest["original"].get("donor_genotype")
-        ),
-        "proposed_identity": canonical_genotype(
-            manifest["proposed"].get("donor_genotype")
-        ),
-        "score_pair_id": clean(manifest["original"].get("score_pair_id")),
-    }
-    row = module.build_cell_row(
-        int(library[3:]),
-        clean(manifest["original"].get("barcode")),
-        bundle,
-        probability,
-        None,
-        clean(manifest["original"].get("score_population_scope")),
-        clean(manifest["original"].get("supported_event_key")),
-    )
-    row["library"] = library
-    if retained:
-        eligible, reason = module.headline_probability_eligibility(
-            probability,
-            *module.primary_site_probabilities(probability)[:2],
-            module.primary_site_probabilities(probability)[2],
-        )
-        row["legacy_pair_qc_status"] = "ELIGIBLE" if eligible else "UNEVALUABLE"
-        row["legacy_pair_qc_exclusion_reason"] = reason
-        row["computed_component_headline_probability_status"] = (
-            "ELIGIBLE" if eligible else "UNEVALUABLE"
-        )
-        row["computed_component_headline_probability_exclusion_reason"] = reason
-        row["headline_probability_status"] = "UNEVALUABLE"
-        row["headline_probability_exclusion_reason"] = (
-            "NONHEADLINE_RETAINED_ORIGINAL_CONTRAST"
-        )
-        row["reconciliation_nominated_swap"] = "NA"
-    else:
-        row["legacy_pair_qc_status"] = row["headline_probability_status"]
-        row["legacy_pair_qc_exclusion_reason"] = row[
-            "headline_probability_exclusion_reason"
-        ]
-        row["computed_component_headline_probability_status"] = row[
-            "headline_probability_status"
-        ]
-        row["computed_component_headline_probability_exclusion_reason"] = row[
-            "headline_probability_exclusion_reason"
-        ]
-    return row
-
-
-def build_cell(
-    module,
-    library,
-    key,
-    manifest,
-    raw,
-    decision,
-    frozen_v3,
-    frozen_v6,
-):
+def build_cell(library, key, manifest, raw, decision):
     validate_raw_join(manifest, raw, key)
-    retained = manifest["retained"]
     original = canonical_genotype(manifest["original"].get("donor_genotype"))
     proposed = canonical_genotype(manifest["proposed"].get("donor_genotype"))
     if decision is None:
         raise ValueError(f"manifest row is missing from the decision table: {key}")
     if canonical_genotype(decision.get("original_demux_assignment")) != original:
         raise ValueError(f"decision/manifest original identity mismatch: {key}")
-
-    if retained:
-        probability = retained_probability_row(raw)
-        established = reconstruct_established(
-            module, manifest, probability, library, retained=True
-        )
-        relative = v6_fields_from_probability(module, probability)
-        baseline_origin = "RECOMPUTED_FOR_EVENT_CONTRAST_WITH_V6_3"
-        v6_direction = v6_direction_from_probability(module, probability)
-    else:
-        expected_old_pair_id = f"{library}:{clean(raw.get('barcode'))}:RECONCILIATION_SWAP"
-        if frozen_v3 is not None:
-            if canonical_genotype(frozen_v3.get("candidate_a")) != original or \
-                    canonical_genotype(frozen_v3.get("candidate_b")) != proposed:
-                raise ValueError(f"frozen V3 candidate orientation mismatch: {key}")
-            if clean(frozen_v3.get("score_pair_id")) != expected_old_pair_id:
-                raise ValueError(f"frozen V3 score_pair_id mismatch: {key}")
-            new_delta = finite(raw.get("site_delta_log_likelihood_a_minus_b"))
-            old_delta = finite(frozen_v3.get("site_delta_log_likelihood_a_minus_b"))
-            if math.isfinite(new_delta) and math.isfinite(old_delta):
-                if (new_delta > 0) != (old_delta > 0) and \
-                        new_delta != 0 and old_delta != 0:
-                    raise ValueError(
-                        f"new/frozen legacy site-likelihood direction mismatch: {key}"
-                    )
-        if frozen_v6 is not None:
-            for field in (
-                "library", "barcode", "score_pair_id", "score_population_scope",
-                "supported_event_key", "reconciliation_event_id",
-                "original_allowed_demux_assignment", "reconciliation_nominated_swap",
-            ):
-                expected = {
-                    "library": library,
-                    "barcode": clean(raw.get("barcode")),
-                    "score_pair_id": expected_old_pair_id,
-                    "score_population_scope": clean(
-                        manifest["original"].get("score_population_scope")
-                    ),
-                    "supported_event_key": clean(
-                        manifest["original"].get("supported_event_key")
-                    ),
-                    "reconciliation_event_id": clean(
-                        manifest["original"].get("selected_supported_event_id")
-                    ),
-                    "original_allowed_demux_assignment": original,
-                    "reconciliation_nominated_swap": proposed,
-                }[field]
-                observed = frozen_v6.get(field)
-                mismatch = (
-                    canonical_genotype(expected) != canonical_genotype(observed)
-                    if field in {
-                        "original_allowed_demux_assignment",
-                        "reconciliation_nominated_swap",
-                    }
-                    else clean(expected) != clean(observed)
-                )
-                if mismatch:
-                    raise ValueError(f"frozen V6.3 join mismatch: {key} {field}")
-            established = dict(frozen_v6)
-            relative = {field: clean(frozen_v6.get(field)) for field in BASELINE_FIELDS}
-            baseline_origin = "FROZEN_EXISTING"
-            v6_direction = v6_direction_from_row(
-                frozen_v6, module.TIE_TOLERANCE_PP
-            )
-        elif frozen_v3 is not None:
-            established = reconstruct_established(
-                module, manifest, frozen_v3, library, retained=False
-            )
-            relative = v6_fields_from_probability(module, frozen_v3)
-            baseline_origin = (
-                "RECOMPUTED_FROM_FROZEN_V3_FIELDS_WITH_V6_3"
-            )
-            v6_direction = v6_direction_from_probability(module, frozen_v3)
-        else:
-            probability = retained_probability_row(raw)
-            probability["error_ref"] = "0.001"
-            probability["error_alt"] = "0.001"
-            established = reconstruct_established(
-                module, manifest, probability, library, retained=False
-            )
-            relative = v6_fields_from_probability(module, probability)
-            baseline_origin = (
-                "RECOMPUTED_FROM_CANDIDATE_AXIS_SCORE_WITH_V6_3"
-            )
-            v6_direction = v6_direction_from_probability(module, probability)
-
-    axis_direction = clean(raw.get("candidate_axis_direction"), "UNAVAILABLE")
-    cell = dict(established)
-    for field, value in raw.items():
-        if field == "schema_version":
-            cell["raw_score_schema_version"] = value
-        elif field not in ESTABLISHED_FIELDS and field not in BASELINE_FIELDS:
-            cell[field] = value
-    for legacy_alias in (
-        "absolute_fit_status",
-        "comparison_status",
-        "original_residual_mismatch",
-        "proposed_swap_residual_mismatch",
-        "preferred_residual_mismatch",
-        "alternative_residual_mismatch",
-    ):
-        cell.pop(legacy_alias, None)
-    cell.update(relative)
+    cell = {field: value for field, value in raw.items()
+            if field != "schema_version" and active_axis_field(field)}
     cell.update({
         "library": library,
         "barcode": clean(raw.get("barcode")),
         "score_pair_id": clean(raw.get("score_pair_id")),
+        "raw_score_schema_version": clean(raw.get("schema_version")),
         "selected_supported_event_id": clean(
-            manifest["original"].get("selected_supported_event_id")
-        ),
+            manifest["original"].get("selected_supported_event_id")),
         "selected_supported_event_proposal": proposed,
         "candidate_b_fixed_identity": proposed,
+        "original_allowed_demux_assignment": original,
         "source_reconciliation_event_id": clean(
-            manifest["original"].get("source_reconciliation_event_id")
-        ),
+            manifest["original"].get("source_reconciliation_event_id")),
         "source_reconciliation_proposed_identity": canonical_genotype(
-            manifest["original"].get("source_reconciliation_proposed_identity")
-        ) or "NA",
+            manifest["original"].get("source_reconciliation_proposed_identity")) or "NA",
         "population_votes_in_authoritative_event": clean(
-            manifest["original"].get("population_votes_in_authoritative_event")
-        ),
-        "v6_3_baseline_origin": baseline_origin,
-        "candidate_axis_vs_v6_3_direction_status": compare_directions(
-            axis_direction, v6_direction
-        ),
-        "v6_3_categorical_direction": v6_direction,
-        "candidate_axis_probability_interpretation": (
-            "FIXED_PAIR_GEOMETRIC_POSITION_AND_BRIER_DIRECTION_NOT_"
-            "PROBABILITY_IDENTITY_IS_CORRECT"
-        ),
-        "reconciliation_nominated_swap": proposed if not retained else "NA",
+            manifest["original"].get("population_votes_in_authoritative_event")),
+        "candidate_axis_interpretation": (
+            "Fixed-pair Brier projection: 0 original, 50 equal raw fit, "
+            "100 proposal; not probability that an identity is correct"),
+        "assessment_scope": "Historical original/proposal pair; not every-cell final-call assessment",
+        "reconciliation_nominated_swap": proposed if not manifest["retained"] else "NA",
         "reconciliation_final_action": clean(decision.get("final_action")),
-        "reconciliation_reassignment_applied": clean(
-            decision.get("reassignment_applied")
-        ),
+        "reconciliation_reassignment_applied": clean(decision.get("reassignment_applied")),
         "original_demux_assignment": original,
         "schema_version": CELL_SCHEMA,
     })
-    if "legacy_pair_qc_status" not in cell:
-        eligible = clean(cell.get("headline_probability_status"), "") == "ELIGIBLE"
-        cell["legacy_pair_qc_status"] = "ELIGIBLE" if eligible else "UNEVALUABLE"
-        cell["legacy_pair_qc_exclusion_reason"] = (
-            "NONE" if eligible else clean(
-                cell.get("headline_probability_exclusion_reason"), "UNEVALUABLE"
-            )
-        )
-    if retained:
-        cell["snps_favor_original"] = clean(raw.get("n_sites_favor_candidate_a"))
-        cell["snps_favor_proposed_swap"] = clean(
-            raw.get("n_sites_favor_candidate_b")
-        )
     return cell
 
 
 def quantile(values, q):
     numbers = sorted(value for value in (finite(item) for item in values) if math.isfinite(value))
+    return _sorted_quantile(numbers, q)
+
+
+def _sorted_quantile(numbers, q):
     if not numbers:
         return math.nan
     if len(numbers) == 1:
@@ -994,29 +576,15 @@ def is_available(row):
     return clean(row.get("candidate_axis_status"), "") == "AVAILABLE"
 
 
-def is_legacy_eligible(row):
-    return clean(row.get("legacy_pair_qc_status"), "") == "ELIGIBLE"
-
-
 def summary_metrics(rows, include_sampling_adjusted_fit=False):
     available = [row for row in rows if is_available(row)]
-    eligible = [row for row in available if is_legacy_eligible(row)]
     directions = Counter(clean(row.get("candidate_axis_direction")) for row in available)
-    positions = [row.get("candidate_axis_position_raw") for row in available]
-    eligible_positions = [row.get("candidate_axis_position_raw") for row in eligible]
-    v6_available = [
-        row for row in rows
-        if clean(row.get("relative_fit_score_status"), "") == "AVAILABLE"
-    ]
-    v6_directions = Counter(clean(row.get("v6_3_categorical_direction")) for row in rows)
+    positions = sorted(value for value in
+                       (finite(row.get("candidate_axis_position_raw")) for row in available)
+                       if math.isfinite(value))
     result = {
         "n_cells_total": len(rows),
         "n_cells_candidate_axis_available": len(available),
-        "n_cells_legacy_qc_eligible": sum(is_legacy_eligible(row) for row in rows),
-        "n_cells_headline_eligible": sum(
-            clean(row.get("headline_probability_status"), "") == "ELIGIBLE"
-            for row in rows
-        ),
         "n_cells_original_side": directions["ORIGINAL_SIDE"],
         "n_cells_proposal_side": directions["PROPOSAL_SIDE"],
         "n_cells_tied": directions["TIE"],
@@ -1027,11 +595,11 @@ def summary_metrics(rows, include_sampling_adjusted_fit=False):
         "candidate_axis_evidence_basis_counts": counter_text(
             row.get("candidate_axis_evidence_basis") for row in rows
         ),
-        "candidate_axis_position_raw_q10": fmt(quantile(positions, 0.10)),
-        "candidate_axis_position_raw_q25": fmt(quantile(positions, 0.25)),
-        "median_candidate_axis_position_raw": fmt(quantile(positions, 0.50)),
-        "candidate_axis_position_raw_q75": fmt(quantile(positions, 0.75)),
-        "candidate_axis_position_raw_q90": fmt(quantile(positions, 0.90)),
+        "candidate_axis_position_raw_q10": fmt(_sorted_quantile(positions, 0.10)),
+        "candidate_axis_position_raw_q25": fmt(_sorted_quantile(positions, 0.25)),
+        "median_candidate_axis_position_raw": fmt(_sorted_quantile(positions, 0.50)),
+        "candidate_axis_position_raw_q75": fmt(_sorted_quantile(positions, 0.75)),
+        "candidate_axis_position_raw_q90": fmt(_sorted_quantile(positions, 0.90)),
         "n_available_direction_fraction_denominator": len(available),
         "n_original_side_direction_fraction_numerator": directions["ORIGINAL_SIDE"],
         "n_proposal_side_direction_fraction_numerator": directions["PROPOSAL_SIDE"],
@@ -1089,41 +657,6 @@ def summary_metrics(rows, include_sampling_adjusted_fit=False):
         "absolute_fit_status_legacy_counts": counter_text(
             row.get("absolute_fit_status_legacy") for row in rows
         ),
-        "candidate_axis_vs_v6_3_direction_status_counts": counter_text(
-            row.get("candidate_axis_vs_v6_3_direction_status") for row in rows
-        ),
-        "v6_3_baseline_origin_counts": counter_text(
-            row.get("v6_3_baseline_origin") for row in rows
-        ),
-        "n_cells_v6_3_available": len(v6_available),
-        "n_cells_v6_3_original_side": v6_directions["ORIGINAL_SIDE"],
-        "n_cells_v6_3_proposal_side": v6_directions["PROPOSAL_SIDE"],
-        "n_cells_v6_3_tied": v6_directions["TIE"],
-        "n_cells_v6_3_unavailable": v6_directions["UNAVAILABLE"],
-        "v6_3_proposed_relative_fit_score_q10_out_of_100": fmt(quantile(
-            [row.get("proposed_swap_relative_fit_score_out_of_100") for row in v6_available], 0.10
-        )),
-        "v6_3_proposed_relative_fit_score_q25_out_of_100": fmt(quantile(
-            [row.get("proposed_swap_relative_fit_score_out_of_100") for row in v6_available], 0.25
-        )),
-        "median_v6_3_proposed_relative_fit_score_out_of_100": fmt(quantile(
-            [row.get("proposed_swap_relative_fit_score_out_of_100") for row in v6_available], 0.50
-        )),
-        "v6_3_proposed_relative_fit_score_q75_out_of_100": fmt(quantile(
-            [row.get("proposed_swap_relative_fit_score_out_of_100") for row in v6_available], 0.75
-        )),
-        "v6_3_proposed_relative_fit_score_q90_out_of_100": fmt(quantile(
-            [row.get("proposed_swap_relative_fit_score_out_of_100") for row in v6_available], 0.90
-        )),
-        "median_v6_3_original_relative_fit_score_out_of_100": fmt(quantile(
-            [row.get("original_assignment_relative_fit_score_out_of_100") for row in v6_available], 0.50
-        )),
-        "eligible_n_cells_candidate_axis_available": len(eligible),
-        "eligible_candidate_axis_position_raw_q10": fmt(quantile(eligible_positions, 0.10)),
-        "eligible_candidate_axis_position_raw_q25": fmt(quantile(eligible_positions, 0.25)),
-        "eligible_median_candidate_axis_position_raw": fmt(quantile(eligible_positions, 0.50)),
-        "eligible_candidate_axis_position_raw_q75": fmt(quantile(eligible_positions, 0.75)),
-        "eligible_candidate_axis_position_raw_q90": fmt(quantile(eligible_positions, 0.90)),
         "voting_semantics": (
             "CANDIDATE_AXIS_NEVER_VOTES;ONLY_EXISTING_REASSIGNMENT_SCOPES_"
             "DESCRIBE_PRIOR_AUTHORITATIVE_EVENT_VOTING"
@@ -1217,10 +750,6 @@ def contrast_rows(cells):
         "applied_minus_retained_median_candidate_axis_position",
         "fraction_applied_proposal_side",
         "fraction_retained_contrast_original_side",
-        "n_applied_legacy_qc_eligible", "n_retained_legacy_qc_eligible",
-        "legacy_qc_eligible_median_applied_candidate_axis_position",
-        "legacy_qc_eligible_median_retained_contrast_candidate_axis_position",
-        "legacy_qc_eligible_applied_minus_retained_median_candidate_axis_position",
         "n_original_strata_with_applied", "n_original_strata_with_retained",
         "n_original_strata_with_both",
         "median_of_stratum_applied_minus_retained_differences",
@@ -1265,10 +794,6 @@ def contrast_rows(cells):
             ) else math.nan
             if math.isfinite(difference):
                 differences.append(difference)
-            applied_eligible = [row for row in applied_available if is_legacy_eligible(row)]
-            retained_eligible = [row for row in retained_available if is_legacy_eligible(row)]
-            ae = quantile([row.get("candidate_axis_position_raw") for row in applied_eligible], 0.5)
-            re = quantile([row.get("candidate_axis_position_raw") for row in retained_eligible], 0.5)
             rows.append({
                 "row_type": "MATCHED_ORIGINAL_ASSIGNMENT_STRATUM",
                 "library": library, "selected_supported_event_id": event_id,
@@ -1285,13 +810,6 @@ def contrast_rows(cells):
                 "fraction_retained_contrast_original_side": fmt(
                     sum(clean(row.get("candidate_axis_direction")) == "ORIGINAL_SIDE" for row in retained_available) /
                     len(retained_available) if retained_available else math.nan
-                ),
-                "n_applied_legacy_qc_eligible": len(applied_eligible),
-                "n_retained_legacy_qc_eligible": len(retained_eligible),
-                "legacy_qc_eligible_median_applied_candidate_axis_position": fmt(ae),
-                "legacy_qc_eligible_median_retained_contrast_candidate_axis_position": fmt(re),
-                "legacy_qc_eligible_applied_minus_retained_median_candidate_axis_position": fmt(
-                    ae - re if math.isfinite(ae) and math.isfinite(re) else math.nan
                 ),
                 "pooled_contrast_interpretation": "NOT_POOLED_MATCHED_STRATUM",
                 "schema_version": AGGREGATE_SCHEMA,
@@ -1350,8 +868,32 @@ def data_row_count(path):
         return max(0, sum(1 for _ in handle) - 1)
 
 
+AMBIENT_ANNOTATION_FIELDS = (
+    "ambient_sensitivity_status", "ambient_original_c",
+    "ambient_reconciled_c", "ambient_reconciled_minus_original_c",
+    "ambient_stratum", "ambient_assignment_diagnostic",
+)
+
+
+def ambient_rows_by_library(path, libraries, condition):
+    selected = set(libraries)
+    grouped = defaultdict(list)
+    for row in iter_tsv(path):
+        if condition and clean(row.get("condition"), "") != condition:
+            continue
+        library = normalize_library(row.get("library"))
+        if library in selected:
+            grouped[library].append({
+                field: row[field] for field in ("barcode", *AMBIENT_ANNOTATION_FIELDS)
+                if field in row
+            })
+    return grouped
+
+
 def aggregate_main(argv):
     args = parse_args(argv)
+    if args.v6_3_root:
+        print("NOTE: --v6-3-root is retired; probability archives are not read", file=sys.stderr)
     libraries = parse_library(args.libraries)
     event_id = clean(args.event_id, "")
     proposal = canonical_genotype(args.proposed_identity)
@@ -1387,6 +929,8 @@ def aggregate_main(argv):
             provenance_rows = []
             run_summary_rows = []
             raw_field_order = []
+            ambient_record = "NA"
+            ambient_by_library = {}
             for library in libraries:
                 pair_manifest_path = pair_root / f"{library}.candidate_axis_pairs.tsv.gz"
                 pair_summary_path = pair_root / f"{library}.candidate_axis_pair_summary.tsv"
@@ -1395,8 +939,6 @@ def aggregate_main(argv):
                 raw_path = score_root / f"{library}.candidate_axis_scores.tsv.gz"
                 score_provenance_path = score_root / f"{library}.candidate_axis_score_provenance.tsv"
                 decisions_path = identity_root / "decisions" / f"{library}.reconciled_cells.tsv.gz"
-                frozen_v3_path = identity_root / "nuclear" / f"{library}.identity_pair_probabilities.tsv.gz"
-                frozen_v3_provenance_path = identity_root / "nuclear" / f"{library}.identity_pair_probability_provenance.tsv"
                 for path in (
                     pair_manifest_path, pair_summary_path, pair_exclusions_path,
                     pair_audit_path, raw_path, score_provenance_path,
@@ -1469,52 +1011,22 @@ def aggregate_main(argv):
                         raise ValueError(f"{library}: decision table has blank/duplicate barcode: {barcode!r}")
                     decisions[barcode] = row
 
-                module = None
-                frozen_v3 = {}
-                v6_source = None
-                error_ref = error_alt = 0.001
-                if manifest_pairs:
-                    v6_text = clean(pair_summary.get("v6_3_aggregator_path"), "")
-                    if not v6_text:
-                        raise ValueError(f"{library}: pair-bearing summary lacks V6.3 source")
-                    v6_source = Path(v6_text).resolve()
-                    module = import_v6(v6_source)
-                    if frozen_v3_path.is_file():
-                        frozen_v3_rows = read_tsv(frozen_v3_path)
-                        for row in frozen_v3_rows:
-                            if normalize_library(row.get("library")) != library:
-                                raise ValueError(
-                                    f"{library}: frozen V3 table contains a cross-library row"
-                                )
-                            barcode = clean(row.get("barcode"), "")
-                            if not barcode or barcode in frozen_v3:
-                                raise ValueError(
-                                    f"{library}: frozen V3 table has blank/duplicate barcode: {barcode!r}"
-                                )
-                            frozen_v3[barcode] = row
-                        error_ref, error_alt = frozen_v3_error_pair(
-                            frozen_v3_rows
-                        )
-
-                frozen_cell, frozen_review, frozen_v6_records = load_optional_frozen_v6(
-                    args.v6_3_root, library
-                )
-                frozen_v6_by_barcode = {}
-                for source in (frozen_cell, frozen_review):
-                    for (_, barcode), row in source.items():
-                        if barcode in frozen_v6_by_barcode:
-                            raise ValueError(f"{library}: duplicate frozen V6.3 barcode: {barcode}")
-                        frozen_v6_by_barcode[barcode] = row
+                error_ref = finite(score_provenance.get("error_ref"))
+                error_alt = finite(score_provenance.get("error_alt"))
+                if manifest_pairs and (not math.isfinite(error_ref) or
+                                       not math.isfinite(error_alt) or
+                                       min(error_ref, error_alt) < 0 or
+                                       error_ref + error_alt >= 1):
+                    raise ValueError(f"{library}: invalid scorer error parameters")
 
                 ambient_by_barcode = {}
-                ambient_record = "NA"
                 if args.ambient_path:
-                    ambient_record = file_identity(args.ambient_path)
-                    for row in read_tsv(args.ambient_path):
-                        if args.ambient_condition and clean(row.get("condition"), "") != args.ambient_condition:
-                            continue
-                        if normalize_library(row.get("library")) != library:
-                            continue
+                    current_ambient_record = file_identity(args.ambient_path)
+                    if current_ambient_record != ambient_record:
+                        ambient_by_library = ambient_rows_by_library(
+                            args.ambient_path, libraries, args.ambient_condition)
+                        ambient_record = current_ambient_record
+                    for row in ambient_by_library.pop(library, []):
                         barcode = clean(row.get("barcode"), "")
                         if not barcode or barcode in ambient_by_barcode:
                             raise ValueError(f"{library}: ambient annotations have blank/duplicate key: {barcode!r}")
@@ -1538,19 +1050,11 @@ def aggregate_main(argv):
                         if clean(decision.get("event_id"), "") != manifest["event_id"] or \
                                 canonical_genotype(decision.get("proposed_donor_genotype", "")) != manifest["proposal"]:
                             raise ValueError(f"{library}: operational decision no longer matches its pair event: {key}")
-                    v3 = None if retained else frozen_v3.get(barcode)
-                    frozen = None if retained else frozen_v6_by_barcode.get(barcode)
                     cell = build_cell(
-                        module, library, key, manifest, raw_by_key[key],
-                        decision, v3, frozen,
-                    )
+                        library, key, manifest, raw_by_key[key], decision)
                     if barcode in ambient_by_barcode:
                         annotation = ambient_by_barcode[barcode]
-                        for field in (
-                            "ambient_sensitivity_status", "ambient_original_c",
-                            "ambient_reconciled_c", "ambient_reconciled_minus_original_c",
-                            "ambient_stratum", "ambient_assignment_diagnostic",
-                        ):
+                        for field in AMBIENT_ANNOTATION_FIELDS:
                             if field in annotation:
                                 cell[field] = clean(annotation.get(field))
                     library_cells.append(cell)
@@ -1581,21 +1085,10 @@ def aggregate_main(argv):
                     "samples_path": clean(pair_summary.get("samples_path")),
                     "pileup_sites_path": clean(pair_summary.get("pileup_sites_path")),
                     "pileup_observations_path": clean(pair_summary.get("pileup_observations_path")),
-                    "frozen_v3_probability_path": (
-                        str(frozen_v3_path)
-                        if pair_count and frozen_v3_path.is_file() else "NA"
-                    ),
-                    "frozen_v3_provenance_path": (
-                        str(frozen_v3_provenance_path)
-                        if pair_count and frozen_v3_provenance_path.is_file() else "NA"
-                    ),
-                    "frozen_v6_3_cell_path": frozen_v6_records["cell"]["path"] if isinstance(frozen_v6_records["cell"], dict) else "NA",
-                    "frozen_v6_3_review_only_path": frozen_v6_records["review"]["path"] if isinstance(frozen_v6_records["review"], dict) else "NA",
                     "ambient_path": ambient_record["path"] if isinstance(ambient_record, dict) else "NA",
                     "scorer_binary_path": clean(score_provenance.get("scorer_binary_path")),
                     "pair_builder_path": clean(pair_summary.get("pair_builder_path")),
                     "candidate_axis_aggregator_path": str(Path(__file__).resolve()),
-                    "v6_3_aggregator_path": str(v6_source) if v6_source else "NA",
                     "candidate_axis_formula_version": clean(library_cells[0].get("candidate_axis_formula_version")) if library_cells else "WEIGHTED_BRIER_FIXED_PAIR_PROJECTION_UNCLIPPED_V1",
                     "candidate_prediction_transform_version": clean(library_cells[0].get("candidate_prediction_transform_version")) if library_cells else "HARD_GT_DOSAGE_EXISTING_ASYMMETRIC_ERROR_TRANSFORM_V1",
                     "primary_evidence_basis": clean(library_cells[0].get("candidate_axis_evidence_basis")) if library_cells else "NUCLEAR_SITE_BALANCED_FIXED_PRIMARY",
@@ -1659,13 +1152,16 @@ def aggregate_main(argv):
                 clean(row.get("barcode")), clean(row.get("exclusion_reason")),
             ))
             cell_fields = ["schema_version"]
+            cell_field_set = set(cell_fields)
             for field in raw_field_order:
-                if field not in cell_fields:
+                if field not in cell_field_set and active_axis_field(field):
                     cell_fields.append(field)
+                    cell_field_set.add(field)
             for row in all_cells:
                 for field in row:
-                    if field not in cell_fields:
+                    if field not in cell_field_set:
                         cell_fields.append(field)
+                        cell_field_set.add(field)
             cell_path = staging / "candidate_axis_cell_scores.tsv.gz"
             write_tsv(cell_path, all_cells, cell_fields)
 
@@ -1767,10 +1263,6 @@ def self_test():
             raise AssertionError(message)
 
     require(quantile([0, 100], 0.5) == 50, "linear quantile invariant")
-    require(compare_directions("PROPOSAL_SIDE", "PROPOSAL_SIDE") == "CONCORDANT",
-            "direction concordance invariant")
-    require(compare_directions("ORIGINAL_SIDE", "PROPOSAL_SIDE") == "DISCORDANT",
-            "direction discordance invariant")
     try:
         unique_rows([{"k": "x"}, {"k": "x"}], ["k"], "synthetic")
     except ValueError:
@@ -1832,7 +1324,7 @@ def self_test():
             "original_allowed_demux_assignment": "A",
             "score_population_scope": "APPLIED_REASSIGNMENT",
             "candidate_axis_status": "AVAILABLE", "candidate_axis_position_raw": "75",
-            "candidate_axis_direction": "PROPOSAL_SIDE", "legacy_pair_qc_status": "ELIGIBLE",
+            "candidate_axis_direction": "PROPOSAL_SIDE",
             "population_votes_in_authoritative_event": "TRUE",
         },
         {
@@ -1841,7 +1333,7 @@ def self_test():
             "original_allowed_demux_assignment": "A",
             "score_population_scope": "RETAINED_ORIGINAL_CONTRAST_ONLY",
             "candidate_axis_status": "AVAILABLE", "candidate_axis_position_raw": "25",
-            "candidate_axis_direction": "ORIGINAL_SIDE", "legacy_pair_qc_status": "ELIGIBLE",
+            "candidate_axis_direction": "ORIGINAL_SIDE",
             "population_votes_in_authoritative_event": "FALSE",
         },
         {
@@ -1850,7 +1342,7 @@ def self_test():
             "original_allowed_demux_assignment": "C",
             "score_population_scope": "SUPPORTED_EVENT_HELD_CELL",
             "candidate_axis_status": "AVAILABLE", "candidate_axis_position_raw": "60",
-            "candidate_axis_direction": "PROPOSAL_SIDE", "legacy_pair_qc_status": "ELIGIBLE",
+            "candidate_axis_direction": "PROPOSAL_SIDE",
             "population_votes_in_authoritative_event": "FALSE",
         },
     ]

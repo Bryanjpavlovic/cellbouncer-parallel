@@ -62,6 +62,7 @@ struct CountStats {
     uint64_t observations = 0;
     uint64_t molecules = 0;
     uint64_t conflicting_molecules = 0;
+    uint64_t alias_observations = 0;
 };
 
 struct Score {
@@ -71,6 +72,7 @@ struct Score {
     bool scoreable = false;
 };
 
+std::string gem1_alias(const std::string& barcode);
 std::string canonical_pair_key(const std::string& a, const std::string& b);
 std::vector<std::string> split_genotype(const std::string& genotype);
 
@@ -88,7 +90,8 @@ CellCounts count_bam_once(const std::string& bam_path,
                           int min_mapq,
                           int min_baseq,
                           int threads,
-                          CountStats& stats);
+                          CountStats& stats,
+                          bool inspect_aliases_only = false);
 
 double binomial_log_pmf(uint64_t alt, uint64_t ref, double alt_probability);
 double beta_binomial_log_pmf(uint64_t alt, uint64_t ref, double alt_probability, double rho);
