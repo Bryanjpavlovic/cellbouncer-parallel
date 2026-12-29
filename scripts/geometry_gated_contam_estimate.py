@@ -28,13 +28,16 @@ from collections import Counter
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
-WORKER_VERSION = "geometry_gated_contam_estimate_fixed_ambient_V2"
+WORKER_VERSION = "geometry_gated_contam_estimate_selected_profile_V4"
 CONTRACT_VERSION = "geometry_gated_contam_estimate_run_contract_V3"
 CAPABILITY_TOKEN = "identity_ambient_fixed_assignments_fixed_profile_v2"
 
 _ENDPOINT_REQUIRED_SUFFIXES = (
     ".contam_rate",
     ".contam_diagnostics.tsv",
+    ".ambient_endpoint_profile.tsv",
+    ".ambient_selected_state.tsv",
+    ".decontam.assignments",
     ".allele_ratio",
     ".contam_prof",
     ".profile_fit_diagnostics.tsv",
@@ -45,6 +48,9 @@ _FINAL_SELECTED_SUFFIXES = (
     ".contam_rate",
     ".contam_diagnostics.tsv",
     ".geometry_gate_audit.tsv",
+    ".ambient_endpoint_profile.tsv",
+    ".ambient_selected_state.tsv",
+    ".decontam.assignments",
     ".allele_ratio",
     ".contam_prof",
     ".profile_fit_diagnostics.tsv",
@@ -786,7 +792,7 @@ def _evaluate_base_gate(
     base_rows: Sequence[Mapping[str, str]],
     base_rates: Mapping[str, Mapping[str, object]],
     *, alpha_threshold: float, orthogonal_threshold: float,
-    parent_mass_threshold: float,
+    parent_mass_threshold: float, gate_version: str = "CK_GEOMETRY_GATE_SYMMETRIC_V2",
 ) -> dict[str, dict[str, object]]:
     missing = sorted(_GATE_REQUIRED_FIELDS - set(base_fields))
     if missing:
@@ -816,12 +822,13 @@ def _evaluate_base_gate(
                 )
             evaluable = True
 
-        # Preserve V1 behavior: gate formula is evaluated whenever all numeric
-        # geometry is finite. Nonheterotypic rows commonly carry not-applicable
-        # values and therefore remain base-selected.
+        # Alpha is measured toward indexed parent A. Reflect it for the
+        # unordered-parent policy and retain signed alpha in the audit.
+        proximity = max(alpha, 1.0 - alpha) if gate_version == "CK_GEOMETRY_GATE_SYMMETRIC_V2" else alpha
         triggered = bool(
             finite_geometry
-            and alpha >= alpha_threshold
+            and (gate_version != "CK_GEOMETRY_GATE_SYMMETRIC_V2" or is_heterotypic)
+            and proximity >= alpha_threshold
             and orthogonal <= orthogonal_threshold
             and parent_mass >= parent_mass_threshold
         )
@@ -834,7 +841,7 @@ def _evaluate_base_gate(
             v1_reason = _selection_reason_v1_false(
                 finite_geometry=finite_geometry,
                 is_heterotypic=is_heterotypic,
-                alpha=alpha,
+                alpha=proximity,
                 orthogonal=orthogonal,
                 parent_mass=parent_mass,
                 alpha_threshold=alpha_threshold,
@@ -1268,6 +1275,61 @@ def _build_selected_rows(
     return final_fields, selected_rows, audit_rows, selected_endpoint, reason_counts, summary_counts
 
 
+def _write_compact_selected_state(
+    staging_prefix: Path, base_prefix: Path, fallback_prefix: Path | None,
+    order: Sequence[str], selected_endpoint: Mapping[str, str],
+    selected_rows: Mapping[str, Mapping[str, str]],
+) -> None:
+    """Publish endpoint-consistent native doubles, even when assignments evolve."""
+    profiles: list[dict[str, str]] = []
+    endpoints: dict[str, dict[str, dict[str, str]]] = {}
+    profile_fields: list[str] = []
+    state_fields: list[str] = []
+    for endpoint, prefix in (("base", base_prefix), ("fallback", fallback_prefix)):
+        if prefix is None:
+            continue
+        with Path(str(prefix) + ".ambient_endpoint_profile.tsv").open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle, delimiter="\t")
+            pf, pr = list(reader.fieldnames or []), [dict(row) for row in reader]
+        if pf != ["profile_id", "source_index", "source_label", "global_profile_mass"] or not pr:
+            raise GeometryGateError("invalid compact endpoint profile schema")
+        if len({row["source_index"] for row in pr}) != len(pr):
+            raise GeometryGateError("duplicate compact endpoint source index")
+        sf, sr, sb = _read_tsv_rows(Path(str(prefix) + ".ambient_selected_state.tsv"))
+        if profile_fields and (pf != profile_fields or sf != state_fields):
+            raise GeometryGateError("compact endpoint profile/state schemas differ")
+        profile_fields, state_fields = pf, sf
+        if set(sb) != set(order):
+            raise GeometryGateError("compact endpoint state barcode roster differs")
+        for row in pr:
+            row["profile_id"] = endpoint
+            mass = float(row["global_profile_mass"])
+            if not math.isfinite(mass) or mass < 0:
+                raise GeometryGateError("compact endpoint profile has invalid source mass")
+        profiles.extend(pr)
+        endpoints[endpoint] = sb
+    result: list[dict[str, str]] = []
+    for barcode in order:
+        endpoint = selected_endpoint[barcode]
+        selected = selected_rows[barcode]
+        # Failure rows deliberately retain the chosen endpoint's diagnostic
+        # identity, but cannot masquerade as a successful scoring state.
+        row = dict(endpoints[endpoint if endpoint in endpoints else "fallback" if "fallback" in endpoints else "base"][barcode])
+        row["selected_endpoint"] = endpoint
+        row["profile_id"] = endpoint if endpoint in endpoints else "unavailable"
+        row["selected_rate_status"] = selected["selected_rate_status"]
+        row["selection_reason"] = selected.get("geometry_gate_selection_reason", selected.get("selection_reason", ""))
+        if row["selected_rate_status"] != "finite":
+            row.update(selected_c="nan", selected_c_se="nan", selected_r="nan", selected_r_se="nan", fit_status="selected_fit_unavailable")
+        elif row["identity"] != selected["identity"]:
+            raise GeometryGateError(f"compact selected identity mismatch for {barcode!r}")
+        elif not math.isfinite(float(row["selected_c"])) or float(row["selected_c"]) != float(selected["selected_c"]):
+            raise GeometryGateError(f"compact selected rate mismatch for {barcode!r}")
+        result.append(row)
+    _write_tsv(Path(str(staging_prefix) + ".ambient_endpoint_profile.tsv"), profile_fields, profiles)
+    _write_tsv(Path(str(staging_prefix) + ".ambient_selected_state.tsv"), state_fields, result)
+
+
 def _write_selected_rate(
     path: Path, order: Sequence[str], selected_rows_by_barcode: Mapping[str, Mapping[str, str]]
 ) -> None:
@@ -1517,19 +1579,19 @@ def _validate_selected_staging(
     if rate_order != expected or diag_order != expected or audit_order != expected:
         raise GeometryGateError("selected rate/diagnostic/audit roster or order mismatch")
 
+    expected_set = set(expected)
+    _, assignment_rows = _read_assignment_rows(
+        Path(str(staging_prefix) + ".decontam.assignments"), expected_set
+    )
+    selected_identity = {
+        str(row["barcode"]): str(row.get("identity", "")) for row in diag_rows
+    }
+    for barcode, row in assignment_rows.items():
+        if row[1] != selected_identity[barcode]:
+            raise GeometryGateError(
+                f"selected assignment/diagnostic identity mismatch for {barcode!r}"
+            )
     if freeze_requested:
-        expected_set = set(expected)
-        _, assignment_rows = _read_assignment_rows(
-            Path(str(staging_prefix) + ".decontam.assignments"), expected_set
-        )
-        selected_identity = {
-            str(row["barcode"]): str(row.get("identity", "")) for row in diag_rows
-        }
-        for barcode, row in assignment_rows.items():
-            if row[1] != selected_identity[barcode]:
-                raise GeometryGateError(
-                    f"selected assignment/diagnostic identity mismatch for {barcode!r}"
-                )
         profile_path = Path(str(staging_prefix) + ".cell_source_profile.tsv")
         _, profile_fields = _profile_header(profile_path)
         _stream_profile_rows(
@@ -1626,6 +1688,8 @@ def _write_final_contract(
         "run_class": "validation_candidate",
         "panel_mode": "interindividual",
         "geometry_gate_version": gate_version,
+        "parent_axis_proximity_metric": ("max_alpha_one_minus_alpha"
+            if gate_version == "CK_GEOMETRY_GATE_SYMMETRIC_V2" else "oriented_alpha"),
         "base_source_exclusion_strength": base_strength,
         "fallback_source_exclusion_strength": fallback_strength,
         "source_exclusion_strength_selected": "per_cell_geometry_gate",
@@ -1637,11 +1701,9 @@ def _write_final_contract(
             if fixed_ambient_enabled else
             "base_endpoint_fitted_profile"
         ),
-        "published_assignment_basis": (
-            "per_cell_selected_endpoint" if freeze_requested and fallback_evaluated
-            else "base_endpoint_passthrough" if freeze_requested
-            else "base_endpoint_passthrough_if_emitted"
-        ),
+        "published_assignment_basis": "per_cell_selected_endpoint",
+        "selected_profile_schema": "compact_selected_ambient_v1",
+        "published_compact_profile_basis": "per_cell_selected_endpoint_native_full_precision",
         "published_cell_source_profile_basis": (
             "per_cell_selected_endpoint" if freeze_requested and fallback_evaluated
             else "base_endpoint_passthrough" if freeze_requested
@@ -1779,7 +1841,7 @@ def run(args: argparse.Namespace, estimator_arguments: Sequence[str]) -> None:
             Path(str(base_prefix) + ".contam_rate"), base_by, base_order
         )
         decisions = _evaluate_base_gate(
-            base_fields, base_rows, base_rates,
+            base_fields, base_rows, base_rates, gate_version=args.gate_version,
             alpha_threshold=args.parent_axis_alpha_threshold,
             orthogonal_threshold=args.ambient_orthogonal_norm_threshold,
             parent_mass_threshold=args.parent_mass_threshold,
@@ -1879,6 +1941,10 @@ def run(args: argparse.Namespace, estimator_arguments: Sequence[str]) -> None:
             bc: str(selected_by[bc]["selected_rate_status"]) for bc in base_order
         }
 
+        _write_compact_selected_state(
+            staging_prefix, base_prefix, fallback_prefix if fallback_required else None,
+            base_order, selected_endpoint, selected_by,
+        )
         _write_selected_rate(
             Path(str(staging_prefix) + ".contam_rate"), base_order, selected_by
         )
@@ -1898,8 +1964,20 @@ def run(args: argparse.Namespace, estimator_arguments: Sequence[str]) -> None:
         )
         staged_suffixes = [
             ".contam_rate", ".contam_diagnostics.tsv", ".geometry_gate_audit.tsv",
-            ".allele_ratio",
+            ".allele_ratio", ".ambient_endpoint_profile.tsv", ".ambient_selected_state.tsv",
         ]
+        _write_selected_assignments(
+            Path(str(staging_prefix) + ".decontam.assignments"),
+            outer_input=Path(str(input_manifest["assignments"]["path"])),
+            base_path=Path(str(base_prefix) + ".decontam.assignments"),
+            fallback_path=(
+                Path(str(fallback_prefix) + ".decontam.assignments")
+                if fallback_required else None
+            ),
+            selected_endpoint=selected_endpoint,
+            freeze_requested=freeze_requested,
+        )
+        staged_suffixes.append(".decontam.assignments")
         if freeze_requested:
             base_identity = {
                 str(row["barcode"]): str(row.get("identity", "")) for row in base_rows
@@ -1908,17 +1986,6 @@ def run(args: argparse.Namespace, estimator_arguments: Sequence[str]) -> None:
                 str(barcode): str(row.get("identity", ""))
                 for barcode, row in fallback_by.items()
             }
-            _write_selected_assignments(
-                Path(str(staging_prefix) + ".decontam.assignments"),
-                outer_input=Path(str(input_manifest["assignments"]["path"])),
-                base_path=Path(str(base_prefix) + ".decontam.assignments"),
-                fallback_path=(
-                    Path(str(fallback_prefix) + ".decontam.assignments")
-                    if fallback_required else None
-                ),
-                selected_endpoint=selected_endpoint,
-                freeze_requested=freeze_requested,
-            )
             _write_selected_source_profile(
                 Path(str(staging_prefix) + ".cell_source_profile.tsv"),
                 base_path=Path(str(base_prefix) + ".cell_source_profile.tsv"),
@@ -1930,10 +1997,10 @@ def run(args: argparse.Namespace, estimator_arguments: Sequence[str]) -> None:
                 base_identity=base_identity,
                 fallback_identity=fallback_identity,
             )
-            staged_suffixes.extend(_COMPARISON_FINAL_SUFFIXES)
+            staged_suffixes.append(".cell_source_profile.tsv")
         staged_suffixes.extend(_copy_base_outputs_to_staging(
             base_prefix, staging_prefix,
-            skip_suffixes=_COMPARISON_FINAL_SUFFIXES if freeze_requested else (),
+            skip_suffixes=(".decontam.assignments",),
         ))
 
         _write_final_contract(
@@ -2006,6 +2073,7 @@ def parse_args(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace, l
     parser.add_argument("--estimator-binary", required=not capability_only)
     parser.add_argument("--condition-key", required=not capability_only)
     parser.add_argument("--gate-version", required=not capability_only)
+    parser.add_argument("--symmetric-parent-axis", action="store_true", help="Require unordered-parent proximity policy V2")
     parser.add_argument("--base-strength", type=float, required=not capability_only)
     parser.add_argument("--fallback-strength", type=float, required=not capability_only)
     parser.add_argument(
@@ -2022,6 +2090,8 @@ def parse_args(argv: Sequence[str] | None = None) -> tuple[argparse.Namespace, l
         if not capability_only:
             parser.error("--capabilities must be used alone")
         return parsed, []
+    if parsed.symmetric_parent_axis and parsed.gate_version != "CK_GEOMETRY_GATE_SYMMETRIC_V2":
+        parser.error("--symmetric-parent-axis requires CK_GEOMETRY_GATE_SYMMETRIC_V2")
     forwarded = list(parsed.estimator_arguments)
     if forwarded and forwarded[0] == "--":
         forwarded = forwarded[1:]

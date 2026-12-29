@@ -1,3 +1,4 @@
+#include "identity_file_sha256.h"
 #include <limits>
 #include <unistd.h>
 #include <climits>
@@ -31,6 +32,9 @@
 #include <iomanip>
 #include <sstream>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <map>
 #include <unordered_map>
 #include <set>
@@ -45,6 +49,11 @@
 #include <htswrapper/mex.h>
 #include "common.h"
 #include "ambient_rna_three_ap.h"
+#include "ambient_selected_profile.h"
+#include "identity_capture_keys.h"
+#include <htswrapper/gzreader.h>
+#include <memory>
+#include <omp.h>
 #include "ambient_rna_gex.h"
 #include "io.h"
 
@@ -130,7 +139,7 @@ static void write_run_contract_json(
     const string& surface_selector_path,
     const string& surface_output_path,
     const string& export_hyperparameters_path,
-    const string& fixed_hyperparameters_path){
+    const string& fixed_hyperparameters_path, const string& assay){
 
     ofstream out(path.c_str());
     if (!out.is_open()){
@@ -156,6 +165,9 @@ static void write_run_contract_json(
     out << "  \"production_contract_pass\": " << (production_contract_pass ? "true" : "false") << ",\n";
     field("production_contract_reason", production_contract_reason);
     field("panel_mode", use_interspecies ? "interspecies" : "interindividual");
+    field("assay", assay);
+    field("selected_profile_schema", "compact_selected_ambient_v1");
+    field("parental_ratio_mode", assay == "atac" ? "fixed_dna_dosage" : "rna_expression");
     field("output_prefix", output_prefix);
     out << "  \"strict_condf\": " << (strict_condf ? "true" : "false") << ",\n";
     out << "  \"run_once\": " << (run_once ? "true" : "false") << ",\n";
@@ -600,6 +612,9 @@ void help(int code){
     fprintf(stderr, "===== SOLVER OPTIONS =====\n");
     fprintf(stderr, "    --leave_source_out  Diagnostic: exact legacy hard source exclusion (lambda=1)\n");
     fprintf(stderr, "    --loo               Deprecated alias for --leave_source_out\n");
+    fprintf(stderr, "    --fit-selected-candidates TSV[.gz]  Refit cached candidate C/r under each selected fixed scoring profile\n");
+    fprintf(stderr, "    --selected-ambient-profile TSV --selected-ambient-state TSV --candidate-fits-out TSV\n");
+    fprintf(stderr, "    --assay rna|atac       RNA free parental ratio (default), or ATAC fixed DNA dosage\n");
     fprintf(stderr, "    --source_exclusion_strength FLOAT  Continuous source exclusion in [0,1]; 0 is exact global profile, 1 is exact hard exclusion\n");
     fprintf(stderr, "    --profile_holdout_barcodes FILE  Exclude listed receiver cells from ambient-profile training only; all cells remain scored\n");
     fprintf(stderr, "    --profile_holdout_basis BASIS  library, truth, or unspecified; production cross-fitting requires library\n");
@@ -918,7 +933,8 @@ void infer_from_genotypes(string& output_prefix,
     bool candidate_keyed_rows,
     double candidate_keyed_split,
     const string& export_hyperparameters_file,
-    const string& fixed_hyperparameters_file){
+    const string& fixed_hyperparameters_file,
+    const string& assay){
 
     // Hardcoded solver parameters (no longer CLI-configurable)
     int n_mixprop_trials = 10;
@@ -1171,6 +1187,8 @@ void infer_from_genotypes(string& output_prefix,
                     "roster\n", candidate_keyed_split, 1.0 - candidate_keyed_split);
             }
         }
+
+        cf.set_atac_dna_mode(assay == "atac");
 
         // Source exclusion. The explicit strength setter owns both endpoints;
         // --loo/--leave_source_out are resolved to lambda=1 in main().
@@ -1469,8 +1487,8 @@ void infer_from_genotypes(string& output_prefix,
             final_loglik_valid_out = cf.final_loglik_valid;
             contam_rate = cf.contam_rate;
             contam_rate_se = cf.contam_rate_se;
-            allele_ratio = cf.allele_ratio;
-            allele_ratio_se = cf.allele_ratio_se;
+            allele_ratio = cf.selected_allele_ratio_values();
+            allele_ratio_se = cf.selected_allele_ratio_uncertainties();
             species_contam_prof_out = cf.species_contam_prof;
             species_contam_prof_conc_out = cf.species_contam_prof_conc;
             profile_successful_starts_out = cf.profile_successful_starts;
@@ -1498,8 +1516,8 @@ void infer_from_genotypes(string& output_prefix,
                 final_loglik_valid_out = cf.final_loglik_valid;
                 contam_rate = cf.contam_rate;
                 contam_rate_se = cf.contam_rate_se;
-                allele_ratio = cf.allele_ratio;
-                allele_ratio_se = cf.allele_ratio_se;
+                allele_ratio = cf.selected_allele_ratio_values();
+                allele_ratio_se = cf.selected_allele_ratio_uncertainties();
                 species_contam_prof_out = cf.species_contam_prof;
                 species_contam_prof_conc_out = cf.species_contam_prof_conc;
                 profile_successful_starts_out = cf.profile_successful_starts;
@@ -1545,7 +1563,10 @@ void infer_from_genotypes(string& output_prefix,
             }
             cf.write_cell_fit_diagnostics(output_prefix + ".contam_diagnostics.tsv",
                 samples, libname, cellranger, seurat, underscore);
-            cf.write_cell_source_profile(output_prefix + ".cell_source_profile.tsv",
+            cf.write_selected_ambient_state(output_prefix + ".ambient_endpoint_profile.tsv",
+                output_prefix + ".ambient_selected_state.tsv", samples, libname,
+                cellranger, seurat, underscore);
+            if (freeze_assignments) cf.write_cell_source_profile(output_prefix + ".cell_source_profile.tsv",
                 samples, libname, cellranger, seurat, underscore);
             cf.write_class_residual_report(output_prefix + ".class_residuals.tsv", samples);
             if (!surface_output_file.empty()){
@@ -1717,7 +1738,7 @@ void infer_from_genotypes(string& output_prefix,
             if (assn.count(ar->first) > 0){
                 ident = idx2name(assn[ar->first], samples);
             }
-            fprintf(outf, "%s\t%f\t%f\t%f\t%f\t%s\n",
+            fprintf(outf, "%s\t%.17g\t%.17g\t%.17g\t%.17g\t%s\n",
                 bc_out.c_str(), r_val, r_se_val, c_val, c_se_val, ident.c_str());
         }
         fclose(outf);
@@ -1992,6 +2013,237 @@ void process_gex_data(string& output_prefix,
         features, round, libname, cellranger, seurat, underscore);
 }
 
+// Cached candidate refits reuse the selected native background, with the same
+// native likelihood and fit-admission rules for every candidate. The primary
+// called-cell profile is never estimated again in this comparison stage.
+static int fit_selected_candidates(const string& prefix, const string& candidate_path,
+    const string& profile_path, const string& state_path, const string& output_path,
+    const string& condf_override, int threads){
+    using Counts = map<pair<int,int>,map<pair<int,int>,pair<float,float> > >;
+    struct Request {string library,barcode,hypothesis,genotype; unsigned long bc=0; int identity=-1; bool linked=false;};
+    vector<string> samples; string samples_path=prefix+".samples";
+    string condf_path=condf_override.empty()?prefix+".condf":condf_override;
+    string counts_path=prefix+".counts";
+    const string capture_path=IdentityCaptureKeys::sidecar(counts_path);
+    const vector<string> sources={candidate_path,profile_path,state_path,condf_path,samples_path,counts_path};
+    const auto observations_now=[&](){
+        string record;
+        for(const auto& file:sources)record+=identity_file_observation(file)+"\n";
+        return record+identity_file_observation(capture_path)+"\n";
+    };
+    const string observed=observations_now();
+    const auto input_identity=[&]() {
+        ostringstream identity;
+        identity << "candidate_fit_content_v3\n" << identity_sha256("/proc/"+to_string(getpid())+"/exe") << '\n';
+        for(const auto& path:sources)
+            identity << path << '\t' << identity_sha256(path) << '\n';
+        if(IdentityCaptureKeys::supplied(capture_path))identity<<capture_path<<'\t'<<identity_sha256(capture_path)<<'\n';
+        return identity.str();
+    };
+    const string identity=input_identity();
+    load_samples(samples_path,samples);
+    if(samples.empty())throw runtime_error("Candidate fits require a nonempty .samples file");
+    map<string,int> donor; for(size_t i=0;i<samples.size();++i)donor.emplace(samples[i],i);
+    SelectedAmbientProfiles selected; selected.load(profile_path,state_path);
+    vector<Request> requests; set<tuple<string,string,string> > keys; set<string> libraries;
+    set<string> names;
+    gzreader input(candidate_path); if(!input.next())throw runtime_error("Empty candidate manifest");
+    auto cols=SelectedAmbientProfiles::columns(input.line);
+    while(input.next()){
+        if(!input.line || !input.line[0])continue;
+        const auto row=SelectedAmbientProfiles::split(input.line);
+        auto field=[&](const string& name){return SelectedAmbientProfiles::field(row,cols,name);};
+        Request request; request.library=field("library"); request.barcode=field("barcode");
+        request.hypothesis=field("hypothesis_id"); request.genotype=field("donor_genotype");
+        libraries.insert(request.library);
+        if(libraries.size()>1)throw runtime_error("Candidate cache fit requires exactly one library per manifest");
+        names.insert(request.barcode);
+        if(!keys.emplace(request.library,request.barcode,request.hypothesis).second)
+            throw runtime_error("Duplicate candidate fit key");
+        auto parts=SelectedAmbientProfiles::split(request.genotype,'+');
+        if(parts.size()==1 && donor.count(parts[0]))request.identity=donor.at(parts[0]);
+        else if(parts.size()==2 && donor.count(parts[0]) && donor.count(parts[1])){
+            int a=donor.at(parts[0]),b=donor.at(parts[1]);
+            request.identity=a==b?a:hap_comb_to_idx(min(a,b),max(a,b),samples.size());
+        }
+        requests.push_back(request);
+    }
+    const IdentityCaptureKeys capture(names,counts_path,"",bc_ul);
+    for(auto& request:requests){
+        const auto found=capture.linked.find(request.barcode);
+        request.linked=found!=capture.linked.end();
+        if(request.linked)request.bc=found->second;
+    }
+    map<pair<int,int>,map<int,float> > condf; load_exp_fracs(condf_path,condf);
+    if(condf.empty())throw runtime_error("Candidate fits require conditional fractions");
+    const string parts_dir=output_path+".parts";
+    if(mkdir(parts_dir.c_str(),0775)!=0 && errno!=EEXIST)throw runtime_error("Cannot create candidate-fit checkpoint directory");
+    struct CheckpointLock {
+        int descriptor;
+        explicit CheckpointLock(const string& path):descriptor(open(path.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0664)){
+            if(descriptor<0)throw runtime_error("Cannot open candidate-fit lock");
+            if(flock(descriptor,LOCK_EX|LOCK_NB)!=0){close(descriptor);throw runtime_error("Another candidate-fit worker owns this output path");}
+        }
+        ~CheckpointLock(){flock(descriptor,LOCK_UN);close(descriptor);}
+    } lock(parts_dir+"/run.lock");
+    const string checkpoint_identity=parts_dir+"/inputs.tsv";
+    ifstream previous(checkpoint_identity); string old((istreambuf_iterator<char>(previous)),istreambuf_iterator<char>());
+    if(old!=identity){
+        // A changed candidate union/profile/model is a normal refresh. Invalidate
+        // only this stage's generated batches, leaving primary count/profile
+        // caches and the prior published fit untouched. Remove old batches
+        // BEFORE committing the new signature: an interruption cannot relabel
+        // stale results as belonging to the new scientific inputs.
+        DIR* directory=opendir(parts_dir.c_str());
+        if(!directory)throw runtime_error("Cannot inspect candidate-fit checkpoints");
+        vector<string> stale;
+        const regex generated_batch("batch_[0-9]+\\.tsv");
+        while(const auto* entry=readdir(directory))
+            if(regex_match(string(entry->d_name),generated_batch))stale.push_back(parts_dir+"/"+entry->d_name);
+        closedir(directory);
+        for(const auto& path:stale)if(unlink(path.c_str())!=0 && errno!=ENOENT)
+            throw runtime_error("Cannot invalidate candidate-fit checkpoint: "+path);
+        if(!old.empty())fprintf(stderr,"Candidate fits: changed inputs/model; invalidated %lu candidate batches\n",stale.size());
+        const string tmp=checkpoint_identity+".tmp."+to_string(getpid());
+        ofstream meta(tmp);meta<<identity;meta.close();
+        if(!meta || rename(tmp.c_str(),checkpoint_identity.c_str())!=0)
+            throw runtime_error("Cannot write checkpoint identity");
+    }
+    const auto sign=[&](const string& path,const string& text){
+        const string tmp=path+".tmp."+to_string(getpid());
+        ofstream out(tmp);out<<text;out.close();
+        if(!out || rename(tmp.c_str(),path.c_str())!=0)throw runtime_error("Cannot publish candidate-fit receipt");
+    };
+    const size_t batch_size=1000;
+    const string header="library\tbarcode\thypothesis_id\tdonor_genotype\tcontamination_fraction\tparental_fraction\tprofile_id\tfit_status\tcontamination_se\tparental_fraction_se\tlog_likelihood\tmodel_version\tcomparison_profile\tobservation_basis\tambient_native_source_fraction\tambient_nonreceiver_source_fraction\tambient_native_source_burden\tambient_nonreceiver_source_burden\tobservation_category_rows\tobservation_count\tparental_fraction_status\n";
+    vector<string> part_paths;
+    for(size_t start=0;start<requests.size();start+=batch_size)part_paths.push_back(parts_dir+"/batch_"+to_string(start/batch_size)+".tsv");
+    // A nonempty file is not proof of a completed batch. Check its exact
+    // requested keys/schema before reuse so a truncated checkpoint is repaired
+    // rather than silently republished forever as an incomplete fit table.
+    vector<bool> reusable(part_paths.size(),false);
+    bool need_counts=false;
+    set<unsigned long> pending_barcodes;
+    for(size_t batch=0;batch<part_paths.size();++batch){
+        ifstream part(part_paths[batch]);
+        const size_t start=batch*batch_size,end=min(requests.size(),start+batch_size);
+        string line;size_t index=start;bool valid=bool(part);
+        while(valid && std::getline(part,line)){
+            if(index>=end || part.eof()){valid=false;break;}
+            const auto fields=SelectedAmbientProfiles::split(line);
+            const Request& request=requests[index];
+            if(fields.size()!=21 || fields[0]!=request.library || fields[1]!=request.barcode ||
+               fields[2]!=request.hypothesis || fields[3]!=request.genotype || fields[7].empty() ||
+               fields[11]!="native_conditional_common_receiver_basis_v2" ||
+               fields[12]!="shared_selected_scoring_profile" || fields[13]!="shared_selected_receiver_categories"){
+                valid=false;break;
+            }
+            ++index;
+        }
+        string expected;
+        ifstream(part_paths[batch]+".sha256") >> expected;
+        reusable[batch]=valid && !part.bad() && index==end && !expected.empty() && expected==identity_sha256(part_paths[batch]);
+        if(!reusable[batch]){
+            need_counts=true;
+            for(size_t i=start;i<end;++i)if(requests[i].linked)pending_barcodes.insert(requests[i].bc);
+        }
+    }
+    robin_hood::unordered_map<unsigned long,Counts> counts;
+    set<int> allowed;
+    if(need_counts&&!pending_barcodes.empty()){
+        fprintf(stderr,"Candidate fits: loading count cache once for %lu requested candidates; threads=%d\n",requests.size(),max(1,threads));
+        load_counts_from_file(counts,samples,counts_path,allowed,&pending_barcodes);
+    }
+    const int worker_count=max(1,threads);
+    vector<unique_ptr<contamFinder3> > workers;
+    if(need_counts)for(int i=0;i<worker_count;++i){
+        robin_hood::unordered_map<unsigned long,Counts> empty_counts;
+        robin_hood::unordered_map<unsigned long,int> empty_assn;
+        robin_hood::unordered_map<unsigned long,double> empty_llr;
+        workers.emplace_back(new contamFinder3(empty_counts,empty_assn,empty_llr,condf,samples.size(),allowed,allowed));
+        workers.back()->no_reassign(); workers.back()->set_num_threads(1);
+        workers.back()->set_tetraploid_aware(true); workers.back()->set_contam_prior_mode("none");
+    }
+    size_t reused=0,computed=0;
+    for(size_t batch=0;batch<part_paths.size();++batch){
+        const auto& part=part_paths[batch];
+        if(reusable[batch]){++reused;continue;}
+        const size_t start=batch*batch_size,end=min(requests.size(),start+batch_size);
+        vector<string> lines(end-start);
+        #pragma omp parallel for num_threads(worker_count) schedule(dynamic,1)
+        for(size_t i=start;i<end;++i){
+            const Request& request=requests[i];
+            contamFinder3::SelectedCandidateFit result;
+            string profile_id="unavailable";
+            double native_mass=NAN,other_mass=NAN;
+            try{
+                const auto* state=selected.find_capture(request.barcode);
+                if(!request.linked)result.status="capture_key_unresolved";
+                else if(!state || !state->available())result.status="selected_ambient_fit_unavailable";
+                else if(request.identity<0)result.status="candidate_outside_reference_panel";
+                else if(!counts.count(request.bc))result.status="no_observations";
+                else{
+                    profile_id=state->profile_id;
+                    map<int,double> profile;
+                    for(const auto& source:selected.profiles.at(profile_id)){
+                        if(source.first>=0 && (source.first>=(int)samples.size() || samples[source.first]!=source.second.label))
+                            throw runtime_error("profile_sample_order_mismatch");
+                        profile.emplace(source.first,source.second.mass);
+                    }
+                    const auto native_parts=SelectedAmbientProfiles::split(request.genotype,'+');
+                    const set<string> native_sources(native_parts.begin(),native_parts.end());
+                    native_mass=0;other_mass=0;
+                    for(const auto& source:selected.scoring_profile(*state)){
+                        if(native_sources.count(source.first))native_mass+=source.second;
+                        else other_mass+=source.second;
+                    }
+                    const auto selected_parents=SelectedAmbientProfiles::split(state->identity,'+');
+                    int basis_identity=-1;
+                    if(selected_parents.size()==1 && donor.count(selected_parents[0]))basis_identity=donor.at(selected_parents[0]);
+                    else if(selected_parents.size()==2 && donor.count(selected_parents[0]) && donor.count(selected_parents[1])){
+                        int a=donor.at(selected_parents[0]),b=donor.at(selected_parents[1]);
+                        basis_identity=a==b?a:hap_comb_to_idx(min(a,b),max(a,b),samples.size());
+                    }
+                    if(basis_identity<0)throw runtime_error("selected_receiver_outside_reference_panel");
+                    map<int,double> composition;
+                    auto requested_parents=native_parts, fitted_parents=selected_parents;
+                    sort(requested_parents.begin(),requested_parents.end());
+                    sort(fitted_parents.begin(),fitted_parents.end());
+                    if(requested_parents==fitted_parents)composition=state->composition_override;
+                    result=workers[omp_get_thread_num()]->fit_selected_candidate(request.bc,request.identity,
+                        counts.at(request.bc),profile,state->excluded_source_indices,state->source_exclusion_strength,
+                        state->error_ref,state->error_alt,state->assay=="atac",basis_identity,state->composition_override,composition);
+                    // Native r is relative to lower sample index, whereas the
+                    // candidate manifest's first donor owns parental_fraction.
+                    const auto parents=SelectedAmbientProfiles::split(request.genotype,'+');
+                    if(parents.size()==2 && donor.at(parents[0])>donor.at(parents[1]) && std::isfinite(result.r))result.r=1.0-result.r;
+                }
+            }catch(const exception& error){result.status=string("fit_failed:")+error.what();}
+            ostringstream line;line<<setprecision(17)<<request.library<<'\t'<<request.barcode<<'\t'
+                <<request.hypothesis<<'\t'<<request.genotype<<'\t'<<result.c<<'\t'<<result.r<<'\t'
+                <<profile_id<<'\t'<<result.status<<'\t'<<result.c_se<<'\t'<<result.r_se<<'\t'
+                <<result.log_likelihood<<"\tnative_conditional_common_receiver_basis_v2\tshared_selected_scoring_profile\tshared_selected_receiver_categories\t"
+                <<native_mass<<'\t'<<other_mass<<'\t'<<result.c*native_mass<<'\t'<<result.c*other_mass
+                <<'\t'<<result.observation_rows<<'\t'<<result.observation_count<<'\t'<<result.parental_fraction_status<<'\n';
+            lines[i-start]=line.str();
+        }
+        const string tmp=part+".tmp."+to_string(getpid());
+        ofstream out(tmp);for(const auto& line:lines)out<<line;out.close();
+        if(!out || rename(tmp.c_str(),part.c_str())!=0)throw runtime_error("Cannot commit candidate-fit batch");
+        if(observations_now()!=observed)throw runtime_error("Candidate-fit inputs changed during fitting");
+        sign(part+".sha256",identity_sha256(part)+"\n");
+        ++computed;
+        fprintf(stderr,"Candidate fits: %lu/%lu candidates committed; batches reused=%lu computed=%lu\n",end,requests.size(),reused,computed);
+    }
+    const string temporary=output_path+".tmp."+to_string(getpid());ofstream out(temporary);
+    out<<header;
+    for(const auto& part:part_paths){ifstream in(part);if(!in)throw runtime_error("Missing committed candidate-fit batch");out<<in.rdbuf();}
+    if(observations_now()!=observed || identity!=input_identity())throw runtime_error("Candidate-fit inputs changed during scoring");
+    out.close();if(!out || rename(temporary.c_str(),output_path.c_str())!=0)throw runtime_error("Cannot publish candidate fits");
+    sign(parts_dir+"/published.sha256",identity_sha256(checkpoint_identity)+"\n"+identity_sha256(output_path)+"\n");
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
     if (argc==2 && string(argv[1])=="--native-comparison-capabilities"){
         printf("{\"contract\":\"native_train_freeze_v1\",\"hyperparameter_format\":\"native_fitted_hyperparameters_tsv_v1\",\"export_fitted_hyperparameters\":true,\"fixed_hyperparameters\":true,\"evaluation_population_learning\":false,\"source_exclusion_supported\":true,\"receiver_reference_expectations_complete\":true,\"fixed_ambient_profile_invariant\":true}\n");
@@ -2089,6 +2341,11 @@ int main(int argc, char *argv[]) {
        {"freeze_assignments", no_argument, 0, 2042},
        {"export_fitted_hyperparameters", required_argument, 0, 2043},
        {"fixed_hyperparameters", required_argument, 0, 2044},
+       {"assay", required_argument, 0, 2045},
+       {"fit-selected-candidates", required_argument, 0, 2046},
+       {"selected-ambient-profile", required_argument, 0, 2047},
+       {"selected-ambient-state", required_argument, 0, 2048},
+       {"candidate-fits-out", required_argument, 0, 2049},
        {0, 0, 0, 0}
     };
 
@@ -2138,6 +2395,8 @@ int main(int argc, char *argv[]) {
     string warm_start_file = "";
     string fixed_ambient_file = "";
     string export_hyperparameters_file, fixed_hyperparameters_file;
+    string assay = "rna";
+    string candidate_fit_file, selected_profile_file, selected_state_file, candidate_fit_out;
 
     // Species regularization
     bool species_regularize = false;
@@ -2427,6 +2686,13 @@ int main(int argc, char *argv[]) {
             case 2043:
                 export_hyperparameters_file = optarg;
                 break;
+            case 2046: candidate_fit_file = optarg; break;
+            case 2047: selected_profile_file = optarg; break;
+            case 2048: selected_state_file = optarg; break;
+            case 2049: candidate_fit_out = optarg; break;
+            case 2045:
+                assay = optarg;
+                break;
             case 2044:
                 fixed_hyperparameters_file = optarg;
                 break;
@@ -2464,6 +2730,22 @@ int main(int argc, char *argv[]) {
     // Validation
     // ========================================================================
     validate_assignment_update_mode(run_once, freeze_assignments);
+    if(!candidate_fit_file.empty()){
+        if(output_prefix.empty() || selected_profile_file.empty() || selected_state_file.empty() || candidate_fit_out.empty()){
+            fprintf(stderr,"ERROR: candidate refits require -o, --selected-ambient-profile, --selected-ambient-state, --candidate-fits-out.\n");return 1;
+        }
+        try{return fit_selected_candidates(output_prefix,candidate_fit_file,selected_profile_file,selected_state_file,
+            candidate_fit_out,user_condf_file,num_threads);}
+        catch(const exception& error){fprintf(stderr,"ERROR: candidate refits: %s\n",error.what());return 1;}
+    }
+    if (assay != "rna" && assay != "atac"){
+        fprintf(stderr, "ERROR: --assay must be rna or atac.\n");
+        return 1;
+    }
+    if (assay == "atac" && (r_feedback || !fix_r_file.empty())){
+        fprintf(stderr, "ERROR: ATAC uses fixed DNA dosage; --r_feedback and --fix_r are RNA options.\n");
+        return 1;
+    }
     if (!export_hyperparameters_file.empty() || !fixed_hyperparameters_file.empty()){
         if (use_interspecies || species_regularize || !species_counts_file.empty() ||
                 !(run_once || freeze_assignments) || !profile_holdout_barcodes_file.empty()){
@@ -3011,7 +3293,7 @@ int main(int argc, char *argv[]) {
             profile_holdout_basis,
             candidate_keyed_rows,
             candidate_keyed_split,
-            export_hyperparameters_file, fixed_hyperparameters_file);
+            export_hyperparameters_file, fixed_hyperparameters_file, assay);
     }
 
     if (genotype_inference_ran){
@@ -3032,7 +3314,7 @@ int main(int argc, char *argv[]) {
             source_exclusion_explicit, profile_holdout_barcodes_file,
             profile_holdout_basis, (unsigned long)profile_holdout_barcodes.size(),
             r_c_surface_selector_file, r_c_surface_out_file,
-            export_hyperparameters_file, fixed_hyperparameters_file);
+            export_hyperparameters_file, fixed_hyperparameters_file, assay);
     }
     else{
         fprintf(stderr, "Existing contamination estimates reused for GEX processing; "

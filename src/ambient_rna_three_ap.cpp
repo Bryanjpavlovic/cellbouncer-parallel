@@ -603,16 +603,14 @@ static double unpenalized_c_dataset_gradient(double c,
     }
 
     double value = 0.0;
-    map<string,int> data_i;
     for (size_t i = 0; i < n.size(); ++i){
         const double w = weights.empty() ? 1.0 : weights[i];
         if (!(w > 0.0) || !(n[i] > 0.0)) continue;
-        map<string,double> data_d;
-        data_d["n"] = n[i];
-        data_d["k"] = k[i];
-        data_d["p_e"] = p_e[i];
-        data_d["p_c"] = p_c[i];
-        const double term = w*dll_dc(c, data_d, data_i);
+        // Same scalar derivative as dll_dc, without allocating four map nodes
+        // for every observation at every profile-coordinate evaluation.
+        const double p = (1.0 - c)*p_e[i] + c*p_c[i];
+        const double dy_dp = (k[i]-n[i]*p)/(p - p*p);
+        const double term = w*(dy_dp * (p_c[i] - p_e[i]));
         if (!std::isfinite(term)) return std::numeric_limits<double>::quiet_NaN();
         value += term;
     }
@@ -830,7 +828,8 @@ static double eval_three_dataset_objective(double r, double c,
     const vector<double>& n, const vector<double>& k,
     const vector<double>& p_A, const vector<double>& p_B,
     const vector<double>& p_c, const vector<double>& obs_weights,
-    bool apply_prior, double prior_mean, double prior_var){
+    bool apply_prior, double prior_mean, double prior_var,
+    const vector<double>* binomial_constants = nullptr){
 
     r = clamp_closed_unit_interval(r);
     c = clamp_closed_unit_interval(c);
@@ -840,7 +839,13 @@ static double eval_three_dataset_objective(double r, double c,
         double p = (1.0 - c) * p_endo + c * p_c[i];
         p = clamp_unit_interval(p, 1e-6);
         const double w = obs_weights.empty() ? 1.0 : obs_weights[i];
-        value += w * logbinom(n[i], k[i], p);
+        if (binomial_constants){
+            double ll = k[i]*log(p) + (n[i]-k[i])*log(1.0-p);
+            if (k[i] < n[i] && k[i] != 0) ll += (*binomial_constants)[i];
+            value += w * ll;
+        } else {
+            value += w * logbinom(n[i], k[i], p);
+        }
     }
     if (apply_prior){
         value += beta_log_density_no_const(c, prior_mean, prior_var);
@@ -887,12 +892,22 @@ static double maximize_profile_coordinate(bool fix_c, double fixed_value,
     const double lo0 = 0.0;
     const double hi0 = 1.0;
     const double gr = 0.6180339887498948482;
+    // Each coordinate search evaluates the same counts dozens of times.
+    // Match logbinom's coefficient exactly and keep it inside each row term.
+    vector<double> binomial_constants(n.size(),0.0);
+    for (size_t i=0;i<n.size();++i){
+        if (k[i] < n[i] && k[i] != 0){
+            const double logn=log(n[i]), logk=log(k[i]), lognk=log(n[i]-k[i]);
+            binomial_constants[i]=n[i]*logn-k[i]*logk-(n[i]-k[i])*lognk+
+                0.5*(logn-logk-lognk-log(2*M_PI));
+        }
+    }
     auto f = [&](double x){
         return fix_c
             ? eval_three_dataset_objective(x, fixed_value, n, k, p_A, p_B, p_c,
-                obs_weights, apply_prior, prior_mean, prior_var)
+                obs_weights, apply_prior, prior_mean, prior_var, &binomial_constants)
             : eval_three_dataset_objective(fixed_value, x, n, k, p_A, p_B, p_c,
-                obs_weights, apply_prior, prior_mean, prior_var);
+                obs_weights, apply_prior, prior_mean, prior_var, &binomial_constants);
     };
 
     double lo=lo0;
@@ -1815,6 +1830,7 @@ string contamFinder3::fitted_hyperparameter_configuration() const{
         << ";thorough=" << thorough_multistart << ";multistart=" << adaptive_multistart
         << ";start=" << heterotypic_start_mode << ";topk=" << heterotypic_start_top_k
         << ";intervals=" << adaptive_profile_intervals << ";fixedr=" << fix_r_enabled
+        << ";assay=" << (atac_dna_mode ? "atac" : "rna")
         << ";fi=" << use_fi_weight << ";samples=" << n_samples << ";active=";
     for (int id : idx2samp) out << id << ',';
     return out.str();
@@ -4357,8 +4373,15 @@ bool contamFinder3::compile_cell_model_data(unsigned long barcode,
     int cell_ident = -1;
     auto ai = assn.find(barcode);
     if (ai != assn.end()) cell_ident = ai->second;
-    const bool have_cell_excluded = use_loo && amb_mu_loo_cell.count(barcode) > 0;
-    const bool have_identity_excluded = use_loo && cell_ident >= 0 && amb_mu_loo.count(cell_ident) > 0;
+    const auto cell_profile = use_loo ? amb_mu_loo_cell.find(barcode) : amb_mu_loo_cell.end();
+    const auto identity_profile = use_loo && cell_ident >= 0 ?
+        amb_mu_loo.find(cell_ident) : amb_mu_loo.end();
+    const bool use_global_profile = accepted_global_reassignment_cells.count(barcode) > 0;
+    const size_t count = obs_idx.size();
+    n.reserve(count); k.reserve(count); p_e.reserve(count);
+    p_c_scoring.reserve(count); p_c_global.reserve(count);
+    cell_p_A.reserve(count); cell_p_B.reserve(count);
+    if (use_fi_weight) observation_weights.reserve(count);
 
     is_heterotypic = false;
     if (cell_ident >= n_samples){
@@ -4378,32 +4401,27 @@ bool contamFinder3::compile_cell_model_data(unsigned long barcode,
     auto get_global_pc = [&](int obs_index) -> double {
         return profile_value(amb_mu, type1_all[obs_index], type2_all[obs_index], 0.5);
     };
-    auto get_scoring_pc = [&](int obs_index) -> double {
+    auto get_scoring_pc = [&](int obs_index, double global_pc) -> double {
+        if (use_global_profile) return global_pc;
         const pair<int,int>& t1 = type1_all[obs_index];
         const pair<int,int>& t2 = type2_all[obs_index];
-        if (have_cell_excluded){
-            auto cell_it = amb_mu_loo_cell.find(barcode);
-            if (cell_it != amb_mu_loo_cell.end()){
-                const double value = profile_value(cell_it->second, t1, t2,
-                    std::numeric_limits<double>::quiet_NaN());
-                if (std::isfinite(value)) return value;
-            }
+        if (cell_profile != amb_mu_loo_cell.end()){
+            const double value = profile_value(cell_profile->second, t1, t2,
+                std::numeric_limits<double>::quiet_NaN());
+            if (std::isfinite(value)) return value;
         }
-        if (have_identity_excluded){
-            auto ident_it = amb_mu_loo.find(cell_ident);
-            if (ident_it != amb_mu_loo.end()){
-                const double value = profile_value(ident_it->second, t1, t2,
-                    std::numeric_limits<double>::quiet_NaN());
-                if (std::isfinite(value)) return value;
-            }
+        if (identity_profile != amb_mu_loo.end()){
+            const double value = profile_value(identity_profile->second, t1, t2,
+                std::numeric_limits<double>::quiet_NaN());
+            if (std::isfinite(value)) return value;
         }
-        return get_global_pc(obs_index);
+        return global_pc;
     };
 
     for (vector<int>::const_iterator i = obs_idx.begin(); i != obs_idx.end(); ++i){
         const double this_p_e = adjust_p_err(p_e_all[*i], e_r, e_a);
-        const double this_p_c = get_scoring_pc(*i);
         const double global_p_c = get_global_pc(*i);
+        const double this_p_c = get_scoring_pc(*i, global_p_c);
         double this_p_A = -1.0, this_p_B = -1.0;
         if (is_heterotypic && p_A_all[*i] >= 0){
             this_p_A = adjust_p_err(p_A_all[*i], e_r, e_a);
@@ -4434,9 +4452,10 @@ bool contamFinder3::compile_cell_model_data(unsigned long barcode,
         p_c_global.clear(); p_c_scoring.clear(); p_e.clear(); k.clear(); n.clear();
         for (vector<int>::const_iterator i = obs_idx.begin(); i != obs_idx.end(); ++i){
             const double this_p_e = adjust_p_err(p_e_all[*i], e_r, e_a);
-            const double this_p_c = get_scoring_pc(*i);
+            const double global_p_c = get_global_pc(*i);
+            const double this_p_c = get_scoring_pc(*i, global_p_c);
             n.push_back(n_all[*i]); k.push_back(k_all[*i]); p_e.push_back(this_p_e);
-            p_c_scoring.push_back(this_p_c); p_c_global.push_back(get_global_pc(*i));
+            p_c_scoring.push_back(this_p_c); p_c_global.push_back(global_p_c);
             double this_p_A = -1.0, this_p_B = -1.0;
             if (is_heterotypic && p_A_all[*i] >= 0){
                 this_p_A = adjust_p_err(p_A_all[*i], e_r, e_a);
@@ -4589,8 +4608,8 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
         // this cell's own c. A fixed r cannot. Whether that fixes anything
         // depends entirely on the pool the value came from, which is the whole
         // experiment.
-        double r_fixed = -1.0;
-        if (fix_r_enabled){
+        double r_fixed = atac_dna_mode ? 0.5 : -1.0;
+        if (fix_r_enabled && !atac_dna_mode){
             int ident_for_r = -1;
             if (assn.count(barcode) > 0) ident_for_r = assn[barcode];
             map<int, double>::const_iterator fr = fixed_r_by_ident.find(ident_for_r);
@@ -5023,6 +5042,7 @@ contamFinder3::CellContamFitResult contamFinder3::fit_one_contam_cell(
  * serially after the OpenMP loop.
  */
 void contamFinder3::est_contam_cells(){
+    accepted_global_reassignment_cells.clear();
 
     contam_rate.clear();
     contam_rate_se.clear();
@@ -5103,11 +5123,11 @@ void contamFinder3::est_contam_cells(){
         }
     }
 
-    vector<pair<unsigned long, vector<int> > > cells;
+    vector<map<unsigned long, vector<int> >::const_iterator> cells;
     cells.reserve(cell_to_idx.size());
     for (map<unsigned long, vector<int> >::iterator ci = cell_to_idx.begin();
         ci != cell_to_idx.end(); ++ci){
-        cells.push_back(*ci);
+        cells.push_back(ci);
     }
 
     const int nt = (num_threads > 1) ? num_threads : 1;
@@ -5115,7 +5135,7 @@ void contamFinder3::est_contam_cells(){
 
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 8)
     for (int i = 0; i < (int)cells.size(); ++i){
-        mle_results[i] = fit_one_contam_cell(cells[i].first, cells[i].second,
+        mle_results[i] = fit_one_contam_cell(cells[i]->first, cells[i]->second,
             false, -1.0, -1.0, "none");
     }
 
@@ -5141,14 +5161,14 @@ void contamFinder3::est_contam_cells(){
     #pragma omp parallel for num_threads(nt) schedule(dynamic, 8)
     for (int i = 0; i < (int)cells.size(); ++i){
         string group;
-        pair<double,double> pv = prior_for_cell(cells[i].first,
+        pair<double,double> pv = prior_for_cell(cells[i]->first,
             mle_results[i].is_heterotypic, group);
         reg_prior_mean[i] = pv.first;
         reg_prior_var[i] = pv.second;
         reg_prior_group[i] = group;
         if (pv.first > 0.0 && pv.second > 0.0){
-            CellContamFitResult rr = fit_one_contam_cell(cells[i].first,
-                cells[i].second, true, pv.first, pv.second, group);
+            CellContamFitResult rr = fit_one_contam_cell(cells[i]->first,
+                cells[i]->second, true, pv.first, pv.second, group);
             reg_attempt_status[i] = rr.optimizer_status;
             if (rr.fit_success && !regularized_c_candidate_is_selectable(
                     rr.fit_success,rr.c)){
@@ -5189,7 +5209,7 @@ void contamFinder3::est_contam_cells(){
         const CellContamFitResult& mle = mle_results[i];
         const CellContamFitResult& reg = reg_results[i];
         const CellContamFitResult& selected = reg_fit_selected[i] ? reg : mle;
-        const unsigned long bc = cells[i].first;
+        const unsigned long bc = cells[i]->first;
 
         starts_evaluated_by_cell[bc]=mle.starts_evaluated;
         starts_optimized_by_cell[bc]=mle.starts_optimized;
@@ -5508,6 +5528,45 @@ double contamFinder3::update_ambient_profile(bool global_c){
     return solver.log_likelihood;
 }
 
+// Mixture columns depend on the dosage category and the current reference/error
+// model, not on the receiver cell. Keep this small cache local to compilation so
+// changed error rates or candidate rosters cannot reuse stale columns.
+using AmbientMixtureRows = map<pair<pair<int,int>,pair<int,int> >, vector<double> >;
+static const vector<double>& ambient_mixture_row(AmbientMixtureRows& cache,
+    const pair<int,int>& first, const pair<int,int>& second,
+    const map<pair<int,int>,map<int,float> >& expfracs,
+    const vector<int>& sources, bool exact_parent, bool inter_species,
+    double error_ref, double error_alt){
+
+    const auto key = make_pair(first,second);
+    auto found = cache.find(key);
+    if (found != cache.end()) return found->second;
+    vector<double> row;
+    row.reserve(sources.size() + (inter_species ? 1 : 0));
+    const auto first_values = expfracs.find(first);
+    const auto second_values = expfracs.find(second);
+    auto conditional = [&](decltype(first_values) values, int source){
+        if (values == expfracs.end()) return 0.5;
+        const auto value = values->second.find(source);
+        return value == values->second.end() ? 0.5 : double(value->second);
+    };
+    for (int source : sources){
+        if (second.first == -1){
+            row.push_back(conditional(first_values,source));
+        } else if (exact_parent && first.first == source){
+            row.push_back(adjust_p_err(first.second / 2.0,error_ref,error_alt));
+        } else if (exact_parent && second.first == source){
+            row.push_back(adjust_p_err(second.second / 2.0,error_ref,error_alt));
+        } else {
+            const double ef1 = conditional(first_values,source);
+            const double ef2 = conditional(second_values,source);
+            row.push_back(0.5 * ef1 + 0.5 * ef2);
+        }
+    }
+    if (inter_species) row.push_back(adjust_p_err(0.0,error_ref,error_alt));
+    return cache.emplace(key,std::move(row)).first->second;
+}
+
 /**
  * Compiles data for update_amb_prof_mixture(). Puts necessary values
  * in vectors, which can then be bootstrapped.
@@ -5555,6 +5614,7 @@ void contamFinder3::compile_amb_prof_dat(bool solve_for_c,
     // carries them into normalization and they poison the fit rather than
     // vanishing. Skipping them makes split = 1.0 an exact no-op, which is the
     // control that proves the weight plumbing is correct.
+    AmbientMixtureRows mixture_rows;
     const bool ck_enabled = candidate_keyed_rows && !idx2samp.empty() &&
         candidate_keyed_split < 1.0;
     set<int> ck_candidates;
@@ -5704,19 +5764,9 @@ void contamFinder3::compile_amb_prof_dat(bool solve_for_c,
                 // Mixture columns are the candidate-conditioned expectation for
                 // every modelled ambient source, matching the singlet branch of
                 // the historical block.
-                vector<double> mixfrac_row;
-                for (int i = 0; i < (int)idx2samp.size(); ++i){
-                    int samp = idx2samp[i];
-                    double ef_val = 0.5;
-                    if (cf.count(samp) > 0){
-                        ef_val = cf[samp];
-                    }
-                    mixfrac_row.push_back(ef_val);
-                }
-                if (inter_species){
-                    mixfrac_row.push_back(adjust_p_err(0.0, e_r, e_a));
-                }
-                mixfracs.push_back(mixfrac_row);
+                mixfracs.push_back(ambient_mixture_row(mixture_rows,
+                    ac1->first,make_pair(-1,-1),expfracs,idx2samp,
+                    ef_all_avg,inter_species,e_r,e_a));
             }
         };
 
@@ -5773,41 +5823,9 @@ void contamFinder3::compile_amb_prof_dat(bool solve_for_c,
                 if (!solve_for_c) c.push_back(this_c);
                 p_e.push_back(expected);
 
-                vector<double> mixfrac_row;
-                for (int i = 0; i < idx2samp.size(); ++i){
-                    int samp = idx2samp[i];
-                    if (ac2->first.first == -1){
-                        double ef_val = 0.5;
-                        if (expfracs.count(ac1->first) > 0 &&
-                            expfracs[ac1->first].count(samp) > 0){
-                            ef_val = expfracs[ac1->first][samp];
-                        }
-                        mixfrac_row.push_back(ef_val);
-                    } else {
-                        if (ef_all_avg && ac1->first.first == samp){
-                            mixfrac_row.push_back(adjust_p_err(
-                                ac1->first.second / 2.0,e_r,e_a));
-                        } else if (ef_all_avg && ac2->first.first == samp){
-                            mixfrac_row.push_back(adjust_p_err(
-                                ac2->first.second / 2.0,e_r,e_a));
-                        } else {
-                            double ef1 = 0.5, ef2 = 0.5;
-                            if (expfracs.count(ac1->first) > 0 &&
-                                expfracs[ac1->first].count(samp) > 0){
-                                ef1 = expfracs[ac1->first][samp];
-                            }
-                            if (expfracs.count(ac2->first) > 0 &&
-                                expfracs[ac2->first].count(samp) > 0){
-                                ef2 = expfracs[ac2->first][samp];
-                            }
-                            mixfrac_row.push_back(0.5*ef1+0.5*ef2);
-                        }
-                    }
-                }
-                if (inter_species){
-                    mixfrac_row.push_back(adjust_p_err(0.0,e_r,e_a));
-                }
-                mixfracs.push_back(mixfrac_row);
+                mixfracs.push_back(ambient_mixture_row(mixture_rows,
+                    ac1->first,ac2->first,expfracs,idx2samp,
+                    ef_all_avg,inter_species,e_r,e_a));
             }
             emit_candidate_keyed_rows();
             continue;
@@ -5872,52 +5890,9 @@ void contamFinder3::compile_amb_prof_dat(bool solve_for_c,
                             c.push_back(this_c);
                         }
                         p_e.push_back(expected);
-                        vector<double> mixfrac_row;
-                        for (int i = 0; i < idx2samp.size(); ++i){
-                            int samp = idx2samp[i];
-                            if (ac2->first.first == -1){
-                                // Safe lookup: use 0.5 default if key missing from .condf
-                                double ef_val = 0.5;
-                                if (expfracs.count(ac1->first) > 0 && 
-                                    expfracs[ac1->first].count(samp) > 0){
-                                    ef_val = expfracs[ac1->first][samp];
-                                }
-                                mixfrac_row.push_back(ef_val);
-                            }
-                            else{
-                                if (ef_all_avg && ac1->first.first == samp){
-                                    mixfrac_row.push_back(adjust_p_err(
-                                        ac1->first.second / 2.0, e_r, e_a));
-                                }
-                                else if (ef_all_avg && ac2->first.first == samp){
-                                    mixfrac_row.push_back(adjust_p_err(
-                                        ac2->first.second / 2.0, e_r, e_a));
-                                }
-                                else{
-                                    // Safe lookup for doublet conditional fracs
-                                    double ef1 = 0.5, ef2 = 0.5;
-                                    if (expfracs.count(ac1->first) > 0 &&
-                                        expfracs[ac1->first].count(samp) > 0){
-                                        ef1 = expfracs[ac1->first][samp];
-                                    }
-                                    if (expfracs.count(ac2->first) > 0 &&
-                                        expfracs[ac2->first].count(samp) > 0){
-                                        ef2 = expfracs[ac2->first][samp];
-                                    }
-                                    // Ambient-source genotype expectations must not depend
-                                    // on the receiver cell's endogenous parental RNA ratio.
-                                    // The compressed pair-category representation retains the
-                                    // symmetric approximation until the site-level artifact is
-                                    // available.
-                                    mixfrac_row.push_back(0.5 * ef1 + 0.5 * ef2);
-                                }
-                            }
-                        }
-                        if (inter_species){
-                            // Reference alleles
-                            mixfrac_row.push_back(adjust_p_err(0.0, e_r, e_a));
-                        }
-                        mixfracs.push_back(mixfrac_row);
+                        mixfracs.push_back(ambient_mixture_row(mixture_rows,
+                            ac1->first,ac2->first,expfracs,idx2samp,
+                            ef_all_avg,inter_species,e_r,e_a));
                     }
                 }
             }
@@ -5944,6 +5919,7 @@ void contamFinder3::compile_bulk_amb_prof_dat(
     vector<double>& p_e,
     vector<double>& c){
 
+    AmbientMixtureRows mixture_rows;
     for (robin_hood::unordered_map<unsigned long, int>::iterator a = assn.begin();
         a != assn.end(); ++a){
 
@@ -5971,31 +5947,9 @@ void contamFinder3::compile_bulk_amb_prof_dat(
                 // Mirror the non-bulk logic for paired categories: when
                 // ac2->first.first != -1, the count row represents a paired
                 // genotype category and needs a 50/50 blend of both sides.
-                bool is_paired = (ac2->first.first != -1);
-                vector<double> mixfrac_row;
-                for (int i = 0; i < (int)idx2samp.size(); ++i){
-                    int samp = idx2samp[i];
-                    double ef1 = 0.5;
-                    if (expfracs.count(ac1->first) > 0 &&
-                        expfracs[ac1->first].count(samp) > 0){
-                        ef1 = expfracs[ac1->first][samp];
-                    }
-
-                    if (!is_paired){
-                        mixfrac_row.push_back(ef1);
-                    } else {
-                        double ef2 = 0.5;
-                        if (expfracs.count(ac2->first) > 0 &&
-                            expfracs[ac2->first].count(samp) > 0){
-                            ef2 = expfracs[ac2->first][samp];
-                        }
-                        mixfrac_row.push_back(0.5 * ef1 + 0.5 * ef2);
-                    }
-                }
-                if (inter_species){
-                    mixfrac_row.push_back(adjust_p_err(0.0, e_r, e_a));
-                }
-                mixfracs.push_back(mixfrac_row);
+                mixfracs.push_back(ambient_mixture_row(mixture_rows,
+                    ac1->first,ac2->first,expfracs,idx2samp,
+                    false,inter_species,e_r,e_a));
             }
         }
     }
@@ -8060,6 +8014,7 @@ bool contamFinder3::reclassify_cells(){
 
 
                         changed = true;
+                        accepted_global_reassignment_cells.insert(a->first);
                         a->second = a_new;
                         assn_llr[a->first] = llr_new;
                         contam_rate[a->first] = c_cell_map;
@@ -8175,6 +8130,260 @@ pair<double, double> contamFinder3::est_error_rates(bool init){
     return make_pair(this_e_r, this_e_a);
 }
 
+// Compact authoritative selected state: O(sources + cells), with round-trip
+// doubles. No cell-by-source expansion is needed to reproduce native SX behavior.
+contamFinder3::SelectedCandidateFit contamFinder3::fit_selected_candidate(
+    unsigned long barcode, int identity,
+    const map<pair<int,int>, map<pair<int,int>, pair<float,float> > >& counts,
+    const map<int,double>& global_profile, const set<int>& exclusions,
+    double exclusion_strength, double error_ref, double error_alt, bool dna,
+    int observation_basis_identity, const map<int,double>& basis_composition,
+    const map<int,double>& composition){
+    SelectedCandidateFit out;
+    assn.clear(); assn.emplace(barcode,observation_basis_identity);
+    assn_llr.clear(); assn_llr.emplace(barcode,1.0);
+    // Retain only the declared common receiver basis. Copying every donor-pair
+    // count map once per alternative would dominate both allocation and CPU.
+    map<pair<int,int>,map<pair<int,int>,pair<float,float> > > basis_counts;
+    if(!basis_composition.empty())basis_counts=counts;
+    else{
+        int first=observation_basis_identity,second=-1;
+        if(observation_basis_identity>=n_samples){
+            const auto parents=idx_to_hap_comb(observation_basis_identity,n_samples);
+            first=parents.first;second=parents.second;
+        }
+        for(int g=0;g<=2;++g){
+            const pair<int,int> key(first,g);const auto row=counts.find(key);
+            if(row==counts.end())continue;
+            if(second<0){
+                const auto value=row->second.find(make_pair(-1,-1));
+                if(value!=row->second.end())basis_counts[key].emplace(value->first,value->second);
+            }else for(int h=0;h<=2;++h){
+                const auto value=row->second.find(make_pair(second,h));
+                if(value!=row->second.end())basis_counts[key].emplace(value->first,value->second);
+            }
+        }
+    }
+    indv_allelecounts.clear(); indv_allelecounts.emplace(barcode,std::move(basis_counts));
+    cell_composition_overrides.clear();
+    if(!basis_composition.empty())cell_composition_overrides.emplace(barcode,basis_composition);
+    clear_data(); compile_data(assn,indv_allelecounts);
+    if(cell_to_idx.count(barcode)==0){out.status="no_observations";return out;}
+    out.observation_rows=cell_to_idx.at(barcode).size();
+    for(int index:cell_to_idx.at(barcode))out.observation_count+=n_all[index];
+    // Every competing receiver uses these same observed category counts.
+    // Conditional reference fractions supply only its endogenous expectation;
+    // they never change the observations or selected background between fits.
+    assn[barcode]=identity;
+    cell_composition_overrides.clear();
+    if(!composition.empty())cell_composition_overrides.emplace(barcode,composition);
+    map<int,double> endogenous=composition;
+    pair<int,int> parents(-1,-1);
+    if(identity>=n_samples)parents=idx_to_hap_comb(identity,n_samples);
+    if(endogenous.empty()){
+        if(identity<n_samples)endogenous[identity]=1.0;
+        else{endogenous[parents.first]+=0.5;endogenous[parents.second]+=0.5;}
+    }
+    const map<int,double> parent_a{{parents.first,1.0}}, parent_b{{parents.second,1.0}};
+    for(int index:cell_to_idx.at(barcode)){
+        const auto& first=type1_all[index]; const auto& second=type2_all[index];
+        if(!weighted_composition_expected_from_row_complete(endogenous,first,second,expfracs,p_e_all[index])){
+            out.status="missing_conditional_receiver_support";return out;
+        }
+        p_A_all[index]=-1.0;p_B_all[index]=-1.0;
+        if(composition.empty() && identity>=n_samples){
+            if(parents.first!=parents.second &&
+               (!weighted_composition_expected_from_row_complete(parent_a,first,second,expfracs,p_A_all[index]) ||
+                !weighted_composition_expected_from_row_complete(parent_b,first,second,expfracs,p_B_all[index]))){
+                out.status="missing_conditional_receiver_support";return out;
+            }
+        }
+    }
+    // Candidate-dependent signal-gap filtering would change the comparison's
+    // observations. The native selected receiver basis is retained in full.
+    tetraploid_aware=false;use_fi_weight=false;
+    e_r=error_ref; e_a=error_alt; atac_dna_mode=dna;
+    contam_prof=global_profile; contam_prof_initialized=true;
+    // Validate before using the legacy reference expectation builder: a missing
+    // conditional source fraction must never become an implicit neutral 0.5.
+    for(int index:cell_to_idx.at(barcode)){
+        const auto& first=type1_all[index]; const auto& second=type2_all[index];
+        for(const auto& source:contam_prof){
+            if(source.first<0 || !(source.second>0))continue;
+            for(const auto& key:std::vector<pair<int,int> >{first,second}){
+                if(key.first<0 || source.first==key.first)continue;
+                auto row=expfracs.find(key);
+                if(row==expfracs.end() || !row->second.count(source.first) ||
+                    !std::isfinite(row->second.at(source.first))){
+                    out.status="missing_conditional_source_support";return out;
+                }
+            }
+        }
+    }
+    // Exact observed-row slice of rebuild_amb_mu_from_contam_prof. Building
+    // every sample-pair category for every candidate would multiply this small
+    // per-cell fit by the full panel squared; only its shared rows are consumed.
+    amb_mu.clear();
+    for(int index:cell_to_idx.at(barcode)){
+        const auto& first=type1_all[index]; const auto& second=type2_all[index];
+        double value=0;
+        for(const auto& source:contam_prof){
+            if(source.second==0)continue;
+            double expected=0;
+            if(second.first<0){
+                if(source.first>=0)expected=source.first==first.first ? first.second/2.0 : expfracs.at(first).at(source.first);
+            }else{
+                if(source.first<0)expected=adjust_p_err(0.0,e_r,e_a);
+                else if(source.first==first.first)expected=adjust_p_err(first.second/2.0,e_r,e_a);
+                else if(source.first==second.first)expected=adjust_p_err(second.second/2.0,e_r,e_a);
+                else expected=0.5*expfracs.at(first).at(source.first)+0.5*expfracs.at(second).at(source.first);
+            }
+            value+=source.second*expected;
+        }
+        amb_mu[first][second]=value;
+    }
+    amb_mu_available=true;
+    amb_mu_loo.clear(); amb_mu_loo_cell.clear();
+    const auto assessment=apply_source_exclusion_profile(contam_prof,exclusions,exclusion_strength);
+    use_loo=exclusion_strength>0;
+    if(use_loo){
+        // Match compute_loo_profiles exactly: nondegenerate positive SX uses
+        // the first-key conditional source fraction. SX0 and degenerate SX
+        // use rebuild_amb_mu_from_contam_prof (direct/pair-averaged references).
+        // Replacing either branch with the other would change the native model.
+        auto profile=amb_mu;
+        if(assessment.status!="degenerate_all_mass_excluded_fallback_global" && !exclusions.empty()){
+            for(int index:cell_to_idx.at(barcode)){
+                double value=0;
+                const auto& first=type1_all[index]; const auto& second=type2_all[index];
+                const auto conditional=expfracs.find(first);
+                for(const auto& source:assessment.scoring_profile){
+                    if(source.first<0 || !(source.second>0))continue;
+                    if(conditional==expfracs.end() || !conditional->second.count(source.first)){
+                        out.status="missing_conditional_source_support";return out;
+                    }
+                    value+=source.second*conditional->second.at(source.first);
+                }
+                profile[first][second]=std::min(1.0,std::max(0.0,value));
+            }
+        }
+        amb_mu_loo_cell.emplace(barcode,std::move(profile));
+    }
+    const auto fit=fit_one_contam_cell(barcode,cell_to_idx.at(barcode),false,0,0,"none");
+    out.status=fit.fit_success?"PASS":fit.optimizer_status;
+    if(fit.fit_success){
+        out.c=fit.c;
+        // A singlet has no parental mixture. A heterotypic fit can identify c
+        // while leaving r unidentifiable; that is not evidence for r=1. Keep
+        // the likelihood and c as diagnostics, but do not publish an invented
+        // parental endpoint for the ambient-adjusted site model.
+        out.r=!composition.empty()?NAN:fit.has_allele_ratio?fit.r:(fit.is_heterotypic?NAN:1.0);
+        out.c_se=fit.c_se;out.r_se=fit.r_se;out.log_likelihood=fit.ll;
+        out.parental_fraction_status=!composition.empty()?"fixed_composition":fit.is_heterotypic ?
+            (fit.has_allele_ratio?"estimated":"unidentifiable") : "not_applicable";
+        if(!std::isfinite(out.c) || out.c<0 || out.c>1 || !std::isfinite(out.log_likelihood) ||
+           (fit.has_allele_ratio && (!std::isfinite(out.r) || out.r<0 || out.r>1)))
+            out.status="nuisance_parameter_unavailable";
+    }
+    return out;
+}
+
+double contamFinder3::selected_allele_ratio_value(unsigned long barcode) const{
+    const auto assignment=assn.find(barcode);
+    if(assignment==assn.end() || assignment->second<n_samples)return NAN;
+    const auto parents=idx_to_hap_comb(assignment->second,n_samples);
+    if(parents.first==parents.second)return NAN;
+    if(accepted_global_reassignment_cells.count(barcode))return 0.5;
+    const auto ratio=allele_ratio.find(barcode);
+    return ratio==allele_ratio.end()?NAN:ratio->second;
+}
+robin_hood::unordered_map<unsigned long,double> contamFinder3::selected_allele_ratio_values() const{
+    auto out=allele_ratio;
+    for(unsigned long barcode:accepted_global_reassignment_cells){
+        const double ratio=selected_allele_ratio_value(barcode);
+        if(std::isfinite(ratio))out[barcode]=ratio;else out.erase(barcode);
+    }
+    return out;
+}
+robin_hood::unordered_map<unsigned long,double> contamFinder3::selected_allele_ratio_uncertainties() const{
+    auto out=allele_ratio_se;
+    for(unsigned long barcode:accepted_global_reassignment_cells){
+        if(std::isfinite(selected_allele_ratio_value(barcode)))out[barcode]=NAN;
+        else out.erase(barcode);
+    }
+    return out;
+}
+
+void contamFinder3::write_selected_ambient_state(const string& profile_filename,
+    const string& state_filename, const vector<string>& samples,
+    const string& libname, bool cellranger, bool seurat, bool underscore) const{
+    ofstream profile(profile_filename.c_str()), state(state_filename.c_str());
+    if (!profile || !state) throw runtime_error("Cannot write compact ambient state");
+    profile << std::setprecision(17);
+    state << std::setprecision(17);
+    profile << "profile_id\tsource_index\tsource_label\tglobal_profile_mass\n";
+    for (const auto& source : contam_prof){
+        profile << "native\t" << source.first << '\t'
+            << (source.first < 0 ? "other_species" : samples.at(source.first))
+            << '\t' << source.second << '\n';
+    }
+    state << "barcode\tprofile_id\tselected_endpoint\tidentity\tidentity_index"
+        << "\tcomposition_override\texcluded_source_indices\tsource_exclusion_strength"
+        << "\tglobal_profile_mass_sum\tscoring_profile_mass_sum"
+        << "\tscoring_profile_renormalization_denominator\tscoring_profile_status"
+        << "\tselected_c\tselected_c_se\tselected_r\tselected_r_se"
+        << "\tselected_rate_status\tfit_status\tselection_reason\tprofile_variant"
+        << "\terror_ref\terror_alt\tassay\tparental_ratio_mode"
+        << "\tcandidate_keyed_rows\tcandidate_keyed_split\tprofile_training_holdout\trequested_source_exclusion_strength\n";
+    vector<string> sample_copy = samples;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    for (const auto& assignment : assn){
+        const unsigned long bc = assignment.first;
+        string barcode = bc2str(bc);
+        if (seurat && !libname.empty()) barcode = libname + "_" + barcode;
+        else if (cellranger) barcode += "-1";
+        else if (!libname.empty()) barcode += (underscore ? "_" : "-") + libname;
+        const set<int> excluded = source_exclusions_for_cell(bc);
+        const auto assessment = apply_source_exclusion_profile(contam_prof, excluded, selected_source_exclusion_strength(bc));
+        ostringstream composition, exclusions;
+        composition << std::setprecision(17);
+        const auto override_it = cell_composition_overrides.find(bc);
+        if (override_it != cell_composition_overrides.end()){
+            for (const auto& component : override_it->second){
+                if (composition.tellp() > 0) composition << ';';
+                composition << component.first << ':' << component.second;
+            }
+        }
+        for (int source : excluded){
+            if (exclusions.tellp() > 0) exclusions << ';';
+            exclusions << source;
+        }
+        const auto c = contam_rate.find(bc), c_se = contam_rate_se.find(bc);
+        const auto r = allele_ratio.find(bc), r_se = allele_ratio_se.find(bc);
+        const bool finite = c != contam_rate.end() && std::isfinite(c->second);
+        const auto fit = profile_validation_status_by_cell.find(bc);
+        state << barcode << "\tnative\tnative\t" << idx2name(assignment.second, sample_copy)
+            << '\t' << assignment.second << '\t' << composition.str() << '\t' << exclusions.str()
+            << '\t' << selected_source_exclusion_strength(bc) << '\t' << assessment.global_profile_mass_sum
+            << '\t' << assessment.scoring_profile_mass_sum
+            << '\t' << assessment.scoring_profile_renormalization_denominator
+            << '\t' << assessment.status << '\t' << (finite ? c->second : missing)
+            << '\t' << (c_se == contam_rate_se.end() ? missing : c_se->second)
+            << '\t' << selected_allele_ratio_value(bc)
+            << '\t' << (accepted_global_reassignment_cells.count(bc) || r_se == allele_ratio_se.end() ? missing : r_se->second)
+            << '\t' << (finite ? "finite" : "na")
+            << '\t' << (accepted_global_reassignment_cells.count(bc) ? "reassignment_global_profile_brent_accepted" : fit == profile_validation_status_by_cell.end() ? (finite ? "accepted" : "fit_failed") : fit->second)
+            << "\tnative_endpoint\t" << profile_variant_label << '\t' << e_r << '\t' << e_a
+            << '\t' << (atac_dna_mode ? "atac" : "rna")
+            << '\t' << (override_it != cell_composition_overrides.end() ? "composition_override" :
+                accepted_global_reassignment_cells.count(bc) ? "reassignment_fixed_dosage" : atac_dna_mode ? "fixed_dna_dosage" : fix_r_enabled ? "fixed_r" : "free_rna_ratio")
+            << '\t' << (candidate_keyed_rows ? 1 : 0) << '\t' << candidate_keyed_split
+            << '\t' << (profile_holdout_barcodes.count(bc) ? 1 : 0) << '\t' << source_exclusion_strength << '\n';
+    }
+    profile.close(); state.close();
+    if (!profile || !state) throw runtime_error("Failed writing compact ambient state");
+}
+
 void contamFinder3::write_cell_source_profile(const string& filename,
     const vector<string>& samples, const string& libname,
     bool cellranger, bool seurat, bool underscore) const{
@@ -8206,9 +8415,9 @@ void contamFinder3::write_cell_source_profile(const string& filename,
         const set<int> exclusions = source_exclusions_for_cell(bc);
         const SourceExclusionProfileAssessment assessment =
             apply_source_exclusion_profile(contam_prof, exclusions,
-                source_exclusion_strength);
+                selected_source_exclusion_strength(bc));
         const bool held_out = profile_holdout_barcodes.count(bc) > 0;
-        const bool all_columns_retained = source_exclusion_strength <= 1e-12;
+        const bool all_columns_retained = selected_source_exclusion_strength(bc) <= 1e-12;
 
         // contam_prof is the complete active source simplex. Iterate its keys,
         // not just positive values, so an explicit zero source column cannot
@@ -8225,9 +8434,9 @@ void contamFinder3::write_cell_source_profile(const string& filename,
             if (sp != assessment.scoring_profile.end()) scoring = sp->second;
             out << bc_out << '\t' << ident << '\t' << source << '\t' << label
                 << '\t' << cp->second << '\t' << scoring
-                << '\t' << ((source_exclusion_strength > 1e-12 &&
+                << '\t' << ((selected_source_exclusion_strength(bc) > 1e-12 &&
                     exclusions.count(source) > 0) ? 1 : 0)
-                << '\t' << source_exclusion_strength
+                << '\t' << selected_source_exclusion_strength(bc)
                 << '\t' << profile_variant_label
                 << '\t' << (held_out ? 1 : 0)
                 << '\t' << profile_holdout_basis_label
@@ -8389,14 +8598,14 @@ void contamFinder3::write_cell_fit_diagnostics(const string& filename,
 
         const set<int> exclusions=source_exclusions_for_cell(bc);
         SourceExclusionProfileAssessment exclusion=apply_source_exclusion_profile(
-            contam_prof,exclusions,source_exclusion_strength);
+            contam_prof,exclusions,selected_source_exclusion_strength(bc));
         const double raw_a=(parent_a>=0 && exclusions.count(parent_a)>0)
             ? profile_mass(parent_a) : 0.0;
         const double raw_b=(parent_b>=0 && exclusions.count(parent_b)>0)
             ? profile_mass(parent_b) : 0.0;
         const double applied_strength =
             exclusion.status == "degenerate_all_mass_excluded_fallback_global" ?
-            0.0 : source_exclusion_strength;
+            0.0 : selected_source_exclusion_strength(bc);
         const double effective_a=exclusions.count(parent_a)>0?applied_strength*raw_a:0.0;
         const double effective_b=exclusions.count(parent_b)>0?applied_strength*raw_b:0.0;
 
@@ -8449,7 +8658,7 @@ void contamFinder3::write_cell_fit_diagnostics(const string& filename,
             << '\t' << dget(validated_candidate_c_by_cell)
             << '\t' << dget(validated_candidate_ll_by_cell)
             << '\t' << dispersion_phi
-            << '\t' << profile_variant_label << '\t' << source_exclusion_strength
+            << '\t' << profile_variant_label << '\t' << selected_source_exclusion_strength(bc)
             << '\t' << (fix_r_enabled?1:0) << '\t' << fixed_r_basis_label
             << '\t' << (fixed_amb_prof?1:0) << '\t' << fixed_ambient_basis_label
             << '\t' << (truth_assisted_condition?1:0)
@@ -8876,6 +9085,7 @@ void contamFinder3::fit(){
     if (r_feedback_enabled && !allele_ratio.empty()){
         this->report_r_feedback_stats();
 
+        const auto old_accepted_global_reassignment_cells = accepted_global_reassignment_cells;
         map<int, double> old_contam_prof = this->contam_prof;
         map<string, double> old_species_contam_prof = this->species_contam_prof;
         map<string, double> old_species_contam_prof_conc = this->species_contam_prof_conc;
@@ -9003,6 +9213,7 @@ void contamFinder3::fit(){
                 "(old=%f, new=%f, delta=%f; profile_solver_ll=%f). Restoring previous state.\n",
                 old_obj, new_obj, new_obj - old_obj, proposed_profile_ll);
 
+            accepted_global_reassignment_cells = old_accepted_global_reassignment_cells;
             this->contam_prof = old_contam_prof;
             this->species_contam_prof = old_species_contam_prof;
             this->species_contam_prof_conc = old_species_contam_prof_conc;

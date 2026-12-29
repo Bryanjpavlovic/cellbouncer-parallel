@@ -520,7 +520,6 @@ def run_preflight(
         "receiver_classes": _fingerprint(Path(receiver_classes) if receiver_classes else None),
         "species_map": _fingerprint(species_map), "weights": _fingerprint(weights),
         "species_condf": _fingerprint(species_condf), "species_samples": _fingerprint(species_samples),
-        "script": _fingerprint(Path(__file__).resolve()),
     }
     summary: Dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
@@ -590,6 +589,9 @@ def validate_summary(path: Path) -> Tuple[bool, str, Dict[str, object]]:
     if not saved or saved != calc:
         return False, "contract_signature_mismatch", summary
     for name, record in dict(summary.get("inputs", {})).items():
+        # Older summaries included the Python file among the assay inputs.
+        if name == "script":
+            continue
         if not isinstance(record, Mapping) or not record.get("path"):
             continue
         p = Path(str(record["path"]))

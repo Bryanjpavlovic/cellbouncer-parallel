@@ -263,7 +263,8 @@ void load_counts_from_file(
         map<pair<int, int>, pair<float, float> > > >& indv_allelecounts,
     vector<string>& indvs,   
     string& filename,
-    set<int>& allowed_ids){
+    set<int>& allowed_ids,
+    const set<unsigned long>* selected_barcodes){
    
     gzreader reader(filename);
     while(reader.next()){
@@ -286,6 +287,7 @@ void load_counts_from_file(
             if (idx == 0){
                 // cell
                 cell = atol(field.c_str());
+                if (selected_barcodes && selected_barcodes->count(cell) == 0) break;
                 if (indv_allelecounts.count(cell) == 0){
                     map<pair<int, int>, map<pair<int, int>, pair<float, float> > > m;
                     indv_allelecounts.emplace(cell, m);

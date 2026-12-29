@@ -604,6 +604,12 @@ class contamFinder3{
 
         bool use_loo;
         double source_exclusion_strength;
+        // The legacy reassignment acceptance fit uses the global profile and
+        // fixed 1:1 pair dosage. Track that accepted fit without changing it.
+        std::set<unsigned long> accepted_global_reassignment_cells;
+        double selected_source_exclusion_strength(unsigned long bc) const {
+            return accepted_global_reassignment_cells.count(bc) ? 0.0 : source_exclusion_strength;
+        }
         // Receiver-data cross-fitting: barcodes in this set are scored by the
         // estimator but are excluded from ambient-profile sufficient statistics.
         // This preserves every source column and total-C semantics while
@@ -645,6 +651,7 @@ class contamFinder3{
         // ---- Fixed allele ratio (pooled-r experiment) --------------------
 
         bool fix_r_enabled;
+        bool atac_dna_mode = false;
         std::map<int, double> fixed_r_by_ident;
 
         // ---- Adaptive prior: empirical Bayes -> fixed prior fallback ----
@@ -1008,6 +1015,8 @@ class contamFinder3{
         // The pooling policy lives entirely in whoever builds the table. The
         // estimator does not know or care how the value was derived.
         void set_fixed_r(const std::map<int, double>& fr);
+        // DNA uses genomic dosage, never the free RNA parental-expression ratio.
+        void set_atac_dna_mode(bool enabled) { atac_dna_mode = enabled; }
         void report_r_feedback_stats();
 
         // Adaptive prior
@@ -1071,6 +1080,20 @@ class contamFinder3{
         void bootstrap_amb_prof(int n_boots,
             std::map<int, double>& contam_prof_cont);
 
+        struct SelectedCandidateFit {
+            double c = NAN, r = NAN, c_se = NAN, r_se = NAN, log_likelihood = NAN;
+            size_t observation_rows = 0;
+            double observation_count = 0;
+            std::string status = "not_run";
+            std::string parental_fraction_status = "unavailable";
+        };
+        SelectedCandidateFit fit_selected_candidate(unsigned long barcode, int identity,
+            const std::map<std::pair<int,int>, std::map<std::pair<int,int>, std::pair<float,float> > >& counts,
+            const std::map<int,double>& global_profile, const std::set<int>& exclusions,
+            double exclusion_strength, double error_ref, double error_alt, bool dna,
+            int observation_basis_identity, const std::map<int,double>& basis_composition,
+            const std::map<int,double>& composition = std::map<int,double>());
+
         // Compute total log likelihood
         double compute_ll();
 
@@ -1082,6 +1105,12 @@ class contamFinder3{
         // This is required to audit source allocation, gate-selected profiles,
         // and cross-fitted total-C semantics without reconstructing estimator
         // state from aggregate .contam_prof files.
+        double selected_allele_ratio_value(unsigned long barcode) const;
+        robin_hood::unordered_map<unsigned long,double> selected_allele_ratio_values() const;
+        robin_hood::unordered_map<unsigned long,double> selected_allele_ratio_uncertainties() const;
+        void write_selected_ambient_state(const std::string& profile_filename,
+            const std::string& state_filename, const std::vector<std::string>& samples,
+            const std::string& libname, bool cellranger, bool seurat, bool underscore) const;
         void write_cell_source_profile(const std::string& filename,
             const std::vector<std::string>& samples, const std::string& libname,
             bool cellranger, bool seurat, bool underscore) const;
