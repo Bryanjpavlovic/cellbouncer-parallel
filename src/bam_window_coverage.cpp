@@ -1,3 +1,4 @@
+#include "atac_template.hpp"
 #include <htslib/bgzf.h>
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
@@ -34,6 +35,11 @@
 #include <vector>
 
 #include <unistd.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <sys/stat.h>
 
 #ifndef CELLBOUNCER_SOURCE_REVISION
 #define CELLBOUNCER_SOURCE_REVISION "archive"
@@ -44,8 +50,9 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kProgram = "bam_window_coverage";
-constexpr const char* kVersion = "1.0.0";
+constexpr const char* kVersion = "1.1.0";
 constexpr const char* kSchema = "bam_window_coverage_v1";
+constexpr const char* kAtacSchema = "bam_window_coverage_atac_template_v3";
 constexpr uint64_t kDefaultWindowSize = 100;
 constexpr uint32_t kDefaultExcludeFlags = 0x0F04U;
 constexpr int kDefaultThreads = 4;
@@ -81,6 +88,8 @@ std::string build_help() {
         "  --threads INT            HTSlib BGZF reader threads [4]\n"
         "  --no-normalize-10x       Do not strip terminal -<digits> suffixes\n"
         "  --normalize-10x          Explicitly retain the default normalization\n"
+        "  --atac-templates         Resolve the ATAC barcode across the entire template before read filters\n"
+        "                           (uses samtools collate on this exact BAM; default ATAC alias is bare/-1)\n"
         "  --force                  Atomically replace existing outputs\n"
         "  -h, --help               Show this help\n\n"
         "Counts are aligned reference bases from CIGAR M, =, and X operations.\n"
@@ -353,9 +362,9 @@ void write_metadata(const std::string& temporary,
 }
 
 void checked_add(uint64_t& destination, uint64_t value,
-                 const std::string& context) {
+                 std::string_view context) {
     if (value > std::numeric_limits<uint64_t>::max() - destination) {
-        throw UserError("64-bit count overflow while " + context);
+        throw UserError("64-bit count overflow while " + std::string(context));
     }
     destination += value;
 }
@@ -463,7 +472,7 @@ struct BarcodeRoster {
     uint64_t normalization_collisions = 0;
 };
 
-BarcodeRoster load_roster(const std::string& path, bool normalize) {
+BarcodeRoster load_roster(const std::string& path, bool normalize, bool atac) {
     BarcodeRoster roster;
     bool saw_data = false;
     read_gzip_transparent_lines(path, [&](const std::string& raw, uint64_t line_number) {
@@ -481,9 +490,12 @@ BarcodeRoster load_roster(const std::string& path, bool normalize) {
             throw UserError("invalid barcode at " + path + ":" +
                             std::to_string(line_number));
         }
+        if (atac && !atac_template::valid_evidence_barcode(barcode))
+            throw UserError("invalid ATAC roster entry at " + path + ":" + std::to_string(line_number));
         ++roster.data_lines;
         if (!roster.exact.insert(barcode).second) ++roster.duplicate_exact;
-        const std::string key = normalize ? normalize_10x(barcode) : barcode;
+        const std::string key = atac ? atac_template::normalize(barcode, normalize)
+                                     : normalize ? normalize_10x(barcode) : barcode;
         if (!roster.normalized.insert(key).second && roster.exact.count(barcode) == 1) {
             // This includes exact duplicates as well; the final collision count is
             // recomputed below from unique exact and normalized cardinalities.
@@ -536,13 +548,13 @@ enum class BarcodeClass {
 BarcodeClass classify_barcode(const std::string& barcode,
                               const BarcodeRoster& cells,
                               const BarcodeRoster* empties,
-                              bool normalize) {
+                              bool normalize, bool atac = false) {
     if (cells.exact.count(barcode) != 0) return BarcodeClass::CellExact;
     if (empties != nullptr && empties->exact.count(barcode) != 0) {
         return BarcodeClass::EmptyExact;
     }
     if (normalize) {
-        const std::string key = normalize_10x(barcode);
+        const std::string key = atac ? atac_template::normalize(barcode, true) : normalize_10x(barcode);
         if (cells.normalized.count(key) != 0) return BarcodeClass::CellNormalized;
         if (empties != nullptr && empties->normalized.count(key) != 0) {
             return BarcodeClass::EmptyNormalized;
@@ -591,6 +603,7 @@ struct BuildOptions {
     std::string tag = "CB";
     int threads = kDefaultThreads;
     bool normalize = true;
+    bool atac = false;
     bool force = false;
 };
 
@@ -656,6 +669,8 @@ BuildOptions parse_build_options(int argc, char** argv) {
             const uint64_t value = parse_u64(text, arg, hexadecimal ? 16 : 10);
             if (value > 0xFFFFU) throw UserError("--exclude-flags must fit in 16 bits");
             options.exclude_flags = static_cast<uint32_t>(value);
+        } else if (arg == "--atac-templates") {
+            mark_once(seen, arg); options.atac = true;
         } else if (arg == "--tag") {
             mark_once(seen, arg); options.tag = take_option_value(i, argc, argv, arg);
         } else if (arg == "--threads") {
@@ -767,6 +782,8 @@ MergeOptions parse_merge_options(int argc, char** argv) {
 }
 
 struct BuildStats {
+    uint64_t templates = 0;
+    uint64_t conflicting_templates = 0;
     uint64_t records_total = 0;
     uint64_t records_filtered_flags = 0;
     uint64_t records_filtered_mapq = 0;
@@ -783,6 +800,21 @@ struct BuildStats {
     uint64_t windows_written = 0;
     Counts aligned_bases;
 };
+
+void write_window(BgzfWriter& writer, const Contig& contig, uint64_t window_size,
+                  uint64_t index, const Counts& counts, BuildStats& stats) {
+    if (counts.any()) {
+        const uint64_t start = index * window_size;
+        const uint64_t end = std::min(start + window_size,
+                                      contig.length);
+        std::string line = contig.name + "\t" +
+            std::to_string(start) + "\t" + std::to_string(end);
+        for (const uint64_t value : counts.value) line += "\t" + std::to_string(value);
+        line.push_back('\n');
+        writer.write(line);
+        ++stats.windows_written;
+    }
+}
 
 class WindowAccumulator {
 public:
@@ -822,21 +854,9 @@ public:
 
 private:
     void write_first() {
-        const auto iterator = windows_.begin();
-        const uint64_t index = iterator->first;
-        const Counts& counts = iterator->second;
-        if (counts.any()) {
-            const uint64_t start = index * window_size_;
-            const uint64_t end = std::min(start + window_size_,
-                                          contigs_.at(current_tid_).length);
-            std::string line = contigs_.at(current_tid_).name + "\t" +
-                std::to_string(start) + "\t" + std::to_string(end);
-            for (const uint64_t value : counts.value) line += "\t" + std::to_string(value);
-            line.push_back('\n');
-            writer_.write(line);
-            ++stats_.windows_written;
-        }
-        windows_.erase(iterator);
+        const auto it = windows_.begin();
+        write_window(writer_, contigs_.at(current_tid_), window_size_, it->first, it->second, stats_);
+        windows_.erase(it);
     }
 
     void flush_all() {
@@ -885,7 +905,7 @@ std::vector<Contig> extract_contigs(const sam_hdr_t* header) {
 std::string coverage_header(const std::vector<Contig>& contigs,
                             const BuildOptions& options) {
     std::string header;
-    header += "##schema\t" + std::string(kSchema) + "\n";
+    header += "##schema\t" + std::string(options.atac ? kAtacSchema : kSchema) + "\n";
     header += "##tool_version\t" + version_string() + "\n";
     header += "##window_size\t" + std::to_string(options.window_size) + "\n";
     header += "##coordinate_system\t0-based-half-open\n";
@@ -918,6 +938,37 @@ void increment_class_stat(BuildStats& stats, BarcodeClass barcode_class) {
     }
 }
 
+std::string file_stamp(const std::string& path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) throw UserError("cannot stat coverage input " + path);
+    return std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+           std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec);
+}
+
+// Older submitted panel jobs read binary_md5 when validating metadata. Keep that
+// optional field for those jobs without using it to accept or reject coverage.
+std::string legacy_executable_md5() {
+    std::ifstream in("/proc/self/exe", std::ios::binary);
+    if (!in) return {};
+    std::unique_ptr<hts_md5_context, decltype(&hts_md5_destroy)> hash(hts_md5_init(), hts_md5_destroy);
+    if (!hash) return {};
+    std::array<char, 65536> block;
+    while (in.read(block.data(), block.size()) || in.gcount()) hts_md5_update(hash.get(), block.data(), in.gcount());
+    if (in.bad() || !in.eof()) return {};
+    unsigned char value[16]; char hex[33];
+    hts_md5_final(value, hash.get()); hts_md5_hex(hex, value);
+    return hex;
+}
+
+using Stamps = std::vector<std::pair<std::string, std::string>>;
+Stamps coverage_input_stamps(const BuildOptions& options) {
+    if (!options.atac) return {};
+    Stamps stamps{{"bam_stamp", file_stamp(options.bam)},
+                  {"cell_barcodes_stamp", file_stamp(options.cell_barcodes)}};
+    if (!options.empty_barcodes.empty()) stamps.emplace_back("empty_barcodes_stamp", file_stamp(options.empty_barcodes));
+    return stamps;
+}
+
 std::vector<std::pair<std::string, std::string>> build_metadata_values(
         const BuildOptions& options, const BarcodeRoster& cells,
         const BarcodeRoster* empties, const std::vector<Contig>& contigs,
@@ -926,7 +977,7 @@ std::vector<std::pair<std::string, std::string>> build_metadata_values(
         stats.records_cell_normalized + stats.records_empty_exact +
         stats.records_empty_normalized + stats.records_noncell;
     std::vector<std::pair<std::string, std::string>> values = {
-        {"schema", kSchema}, {"tool_version", version_string()}, {"command", "build"},
+        {"schema", options.atac ? kAtacSchema : kSchema}, {"tool_version", version_string()}, {"command", "build"},
         {"status", "complete"}, {"bam", options.bam},
         {"cell_barcodes", options.cell_barcodes},
         {"empty_barcodes", options.empty_barcodes.empty() ? "NONE" : options.empty_barcodes},
@@ -968,25 +1019,202 @@ std::vector<std::pair<std::string, std::string>> build_metadata_values(
         values.push_back({"aligned_bases_" + std::string(kPopulations[i]),
                           std::to_string(stats.aligned_bases.value[i])});
     }
+    if (options.atac) {
+        values.emplace_back("templates", std::to_string(stats.templates));
+        values.emplace_back("conflicting_templates", std::to_string(stats.conflicting_templates));
+    }
     return values;
 }
 
+// Collate this exact input. Even when a sibling name BAM has the same dictionary
+// and totals, it may contain different CBs. The complete stream is needed here
+// to resolve background, empty and called templates before applying read filters.
+class CollatedInput {
+public:
+    explicit CollatedInput(const BuildOptions& options) {
+        const auto source = fs::canonical(options.bam);
+        const auto name = source.filename().string();
+        std::unique_ptr<samFile, decltype(&hts_close)> original(sam_open(options.bam.c_str(), "rb"), hts_close);
+        if (!original || original->format.format != bam || hts_check_EOF(original.get()) != 1)
+            throw UserError("ATAC coverage needs a complete full input BAM: " + options.bam);
+        std::unique_ptr<sam_hdr_t, decltype(&sam_hdr_destroy)> header(sam_hdr_read(original.get()), sam_hdr_destroy);
+        if (!header) throw UserError("cannot read ATAC source header: " + options.bam);
+        const char* header_text = sam_hdr_str(header.get());
+        if (header_text && std::strstr(header_text, "@CO\tCellBouncer ATAC template scoring"))
+            throw UserError("A scoring view has lost off-roster barcode identities; use the original full ATAC BAM");
+        original.reset();
+        if (name == "atac.rna_cells.bam" || name == "atac.remainder.bam" ||
+            name == "atac.rna_cells.namesort.bam" || name == "atac.remainder.namesort.bam" ||
+            name == "atac.background.sampled.namesort.bam" || name == "atac.rna_cells.scoring.bam" ||
+            name == "atac.full.scoring.bam")
+            throw UserError("ATAC population coverage requires the original full BAM: " + options.bam);
+        auto temp_parent = fs::path(options.output).parent_path();
+        const char* local = std::getenv("SLURM_TMPDIR");
+        if (local && *local) temp_parent = local;
+        std::string pattern = (temp_parent / "atac-coverage.XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw UserError("cannot create ATAC collation directory: " + pattern);
+        dir_ = pattern;
+        const std::string prefix = (dir_ / "collate").string();
+        const std::string threads = std::to_string(std::max(0, options.threads - 2));
+        int fds[2];
+        if (pipe(fds) != 0) { cleanup(); throw UserError("cannot open samtools collate pipe"); }
+        pid_ = fork();
+        if (pid_ == 0) {
+            close(fds[0]);
+            if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(126);
+            close(fds[1]);
+            execlp("samtools", "samtools", "collate", "--no-PG", "-@", threads.c_str(), "-u", "-O",
+                   options.bam.c_str(), prefix.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        close(fds[1]);
+        if (pid_ < 0) { close(fds[0]); cleanup(); throw UserError("cannot start samtools collate"); }
+        fd_ = fds[0];
+    }
+    CollatedInput(const CollatedInput&) = delete;
+    std::string path() const { return "/proc/self/fd/" + std::to_string(fd_); }
+    const fs::path& directory() const { return dir_; }
+    void close_read_fd() { if (fd_ >= 0) { close(fd_); fd_ = -1; } }
+    void finish() {
+        int status = 0;
+        pid_t result;
+        do { result = waitpid(pid_, &status, 0); } while (result < 0 && errno == EINTR);
+        pid_ = -1;
+        if (result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            throw UserError("samtools collate failed for the input BAM; coverage was not published");
+    }
+    ~CollatedInput() {
+        close_read_fd();
+        if (pid_ > 0) { kill(pid_, SIGTERM); while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {} }
+        cleanup();
+    }
+private:
+    void cleanup() { std::error_code ec; fs::remove_all(dir_, ec); }
+    fs::path dir_;
+    int fd_ = -1;
+    pid_t pid_ = -1;
+};
+
+// Four disjoint classes suffice. Sum them only when emitting one sparse row.
+// A 3-Gb reference with the default 100-bp windows takes 0.96 GB. Small
+// windows can use much more, so back large arrays with a private scratch file.
+class TemplateWindows {
+public:
+    TemplateWindows(const std::vector<Contig>& contigs, uint64_t window_size,
+                    const fs::path& scratch, BuildStats& stats)
+        : contigs_(contigs), window_(window_size), stats_(stats) {
+        offsets_.push_back(0);
+        for (const auto& c : contigs) {
+            uint64_t count = offsets_.back();
+            checked_add(count, 1 + (c.length - 1) / window_, "sizing ATAC windows");
+            offsets_.push_back(count);
+        }
+        if (offsets_.back() > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) / 32 ||
+            offsets_.back() > std::numeric_limits<size_t>::max() / 32)
+            throw UserError("ATAC coverage array exceeds addressable space");
+        bytes_ = offsets_.back() * 32;
+        int fd = -1, flags = MAP_ANONYMOUS | MAP_PRIVATE;
+        if (bytes_ > (2ULL << 30)) {
+            auto path = scratch / "coverage.windows";
+            fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+            if (fd < 0) throw UserError("cannot create ATAC coverage scratch file");
+            int err = posix_fallocate(fd, 0, bytes_);
+            if (err == EOPNOTSUPP || err == ENOSYS) {
+                // Some shared filesystems support sparse sizing but not fallocate.
+                err = ftruncate(fd, bytes_) < 0 ? errno : 0;
+            }
+            if (err != 0) { close(fd); throw UserError("cannot allocate " + std::to_string(bytes_) +
+                " bytes for ATAC coverage windows: " + std::strerror(err)); }
+            flags = MAP_SHARED;
+        }
+        void* data = mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, flags, fd, 0);
+        if (fd >= 0) close(fd);
+        if (data == MAP_FAILED) throw UserError("cannot map ATAC window counters");
+        counters_ = static_cast<uint64_t*>(data);
+    }
+    TemplateWindows(const TemplateWindows&) = delete;
+    ~TemplateWindows() { munmap(counters_, bytes_); }
+    void add(int32_t tid, uint64_t start, uint64_t end, BarcodeClass klass) {
+        stats_.aligned_bases.add(end - start, klass);
+        const size_t col = klass == BarcodeClass::Missing ? 0 :
+            (klass == BarcodeClass::CellExact || klass == BarcodeClass::CellNormalized) ? 1 :
+            klass == BarcodeClass::Noncell ? 2 : 3;
+        while (start < end) {
+            const uint64_t bin = start / window_;
+            const uint64_t n = std::min(end - start, window_ - start % window_);
+            checked_add(counters_[(offsets_[tid] + bin) * 4 + col], n, "counting per-template coverage");
+            start += n;
+        }
+    }
+    void write(BgzfWriter& writer, BuildStats& stats) const {
+        for (size_t tid = 0; tid < contigs_.size(); ++tid) {
+            for (uint64_t i = offsets_[tid]; i < offsets_[tid+1]; ++i) {
+                const uint64_t* v = counters_ + i * 4;
+                if (!(v[0] | v[1] | v[2] | v[3])) continue;
+                Counts counts;
+                counts.add(v[0], BarcodeClass::Missing); counts.add(v[1], BarcodeClass::CellExact);
+                counts.add(v[2], BarcodeClass::Noncell); counts.add(v[3], BarcodeClass::EmptyExact);
+                write_window(writer, contigs_[tid], window_, i - offsets_[tid], counts, stats);
+            }
+        }
+    }
+private:
+    const std::vector<Contig>& contigs_;
+    uint64_t window_;
+    BuildStats& stats_;
+    std::vector<uint64_t> offsets_;
+    size_t bytes_ = 0;
+    uint64_t* counters_ = nullptr;
+};
+
+template<class Visit>
+void process_groups(samFile* input, sam_hdr_t* header, Visit visit) {
+    using Record = std::unique_ptr<bam1_t, decltype(&bam_destroy1)>;
+    std::vector<Record> pool;
+    std::vector<bam1_t*> group;
+    Record next(bam_init1(), bam_destroy1);
+    if (!next) throw std::bad_alloc();
+    size_t bytes = 0;
+    int ret;
+    while ((ret = sam_read1(input, header, next.get())) >= 0) {
+        const char* qname = bam_get_qname(next.get());
+        if (!group.empty() && std::strcmp(qname, bam_get_qname(group.front())) != 0) {
+            visit(group); group.clear(); bytes = 0;
+        }
+        bytes += next->m_data + sizeof(bam1_t);
+        if (group.size() >= 262144 || bytes > 256U*1024*1024)
+            throw UserError("oversize ATAC template group for QNAME " + std::string(qname));
+        if (group.size() == pool.size()) {
+            pool.emplace_back(bam_init1(), bam_destroy1);
+            if (!pool.back()) throw std::bad_alloc();
+        }
+        next.swap(pool[group.size()]);
+        group.push_back(pool[group.size()].get());
+    }
+    if (ret < -1) throw UserError("truncated ATAC collation stream");
+    if (!group.empty()) visit(group);
+}
+
 int run_build(const BuildOptions& options) {
-    BarcodeRoster cells = load_roster(options.cell_barcodes, options.normalize);
+    const Stamps stamps = coverage_input_stamps(options);
+    BarcodeRoster cells = load_roster(options.cell_barcodes, options.normalize, options.atac);
     std::unique_ptr<BarcodeRoster> empties;
     if (!options.empty_barcodes.empty()) {
         empties = std::make_unique<BarcodeRoster>(
-            load_roster(options.empty_barcodes, options.normalize));
+            load_roster(options.empty_barcodes, options.normalize, options.atac));
         ensure_rosters_disjoint(cells, *empties, options.normalize);
     }
 
-    samFile* raw_input = sam_open(options.bam.c_str(), "r");
+    std::unique_ptr<CollatedInput> collated;
+    if (options.atac) collated.reset(new CollatedInput(options));
+    samFile* raw_input = sam_open(collated ? collated->path().c_str() : options.bam.c_str(), "r");
+    if (collated) collated->close_read_fd();
     if (raw_input == nullptr) throw UserError("cannot open BAM input: " + options.bam);
     struct SamCloser {
         void operator()(samFile* input) const { if (input != nullptr) sam_close(input); }
     };
     std::unique_ptr<samFile, SamCloser> input(raw_input);
-    if (options.threads > 1 && hts_set_threads(input.get(), options.threads) != 0) {
+    if (!options.atac && options.threads > 1 && hts_set_threads(input.get(), options.threads) != 0) {
         throw UserError("cannot enable HTSlib reader threads for " + options.bam);
     }
     sam_hdr_t* raw_header = sam_hdr_read(input.get());
@@ -1008,6 +1236,8 @@ int run_build(const BuildOptions& options) {
 
     BuildStats stats;
     WindowAccumulator accumulator(output, contigs, options.window_size, stats);
+    std::unique_ptr<TemplateWindows> template_windows;
+    if (options.atac) template_windows.reset(new TemplateWindows(contigs, options.window_size, collated->directory(), stats));
     bam1_t* raw_record = bam_init1();
     if (raw_record == nullptr) throw UserError("cannot allocate BAM record");
     struct RecordCloser {
@@ -1018,8 +1248,7 @@ int run_build(const BuildOptions& options) {
     int32_t last_tid = -1;
     hts_pos_t last_position = -1;
     bool saw_unplaced = false;
-    int read_status = 0;
-    while ((read_status = sam_read1(input.get(), header.get(), record.get())) >= 0) {
+    auto count_record = [&](bam1_t *record, BarcodeClass barcode_class) {
         ++stats.records_total;
         const int32_t tid = record->core.tid;
         const hts_pos_t position = record->core.pos;
@@ -1028,12 +1257,12 @@ int run_build(const BuildOptions& options) {
         } else {
             if (tid >= static_cast<int32_t>(contigs.size()) || position < 0) {
                 throw UserError("invalid reference coordinate at " +
-                                bam_record_label(record.get(), stats.records_total));
+                                bam_record_label(record, stats.records_total));
             }
-            if (saw_unplaced || tid < last_tid ||
-                (tid == last_tid && position < last_position)) {
+            if (!options.atac && (saw_unplaced || tid < last_tid ||
+                (tid == last_tid && position < last_position))) {
                 throw UserError("BAM is not coordinate sorted at " +
-                                bam_record_label(record.get(), stats.records_total));
+                                bam_record_label(record, stats.records_total));
             }
             last_tid = tid;
             last_position = position;
@@ -1041,46 +1270,49 @@ int run_build(const BuildOptions& options) {
 
         if ((static_cast<uint32_t>(record->core.flag) & options.exclude_flags) != 0) {
             ++stats.records_filtered_flags;
-            continue;
+            return;
         }
         if (record->core.qual < options.min_mapq) {
             ++stats.records_filtered_mapq;
-            continue;
+            return;
         }
         ++stats.records_passing_filters;
         if (tid < 0) {
             ++stats.records_no_reference;
-            continue;
+            return;
         }
         if (static_cast<uint64_t>(position) >= contigs[tid].length) {
             throw UserError("alignment starts beyond contig " + contigs[tid].name +
-                            " at " + bam_record_label(record.get(), stats.records_total));
+                            " at " + bam_record_label(record, stats.records_total));
         }
 
-        BarcodeClass barcode_class = BarcodeClass::Missing;
-        uint8_t* auxiliary = bam_aux_get(record.get(), options.tag.c_str());
-        if (auxiliary != nullptr) {
-            if (*auxiliary != 'Z') {
-                throw UserError("barcode tag " + options.tag + " is type '" +
-                                std::string(1, static_cast<char>(*auxiliary)) +
-                                "', expected 'Z', at " +
-                                bam_record_label(record.get(), stats.records_total));
+        if (!options.atac) {
+            uint8_t* auxiliary = bam_aux_get(record, options.tag.c_str());
+            if (auxiliary != nullptr) {
+                if (*auxiliary != 'Z') {
+                    throw UserError("barcode tag " + options.tag + " is type '" +
+                                    std::string(1, static_cast<char>(*auxiliary)) +
+                                    "', expected 'Z', at " +
+                                    bam_record_label(record, stats.records_total));
+                }
+                const char* barcode_pointer = bam_aux2Z(auxiliary);
+                if (barcode_pointer == nullptr || *barcode_pointer == '\0') {
+                    throw UserError("barcode tag " + options.tag + " is empty or malformed at " +
+                                    bam_record_label(record, stats.records_total));
+                }
+                barcode_class = classify_barcode(barcode_pointer, cells, empties.get(),
+                                                 options.normalize);
             }
-            const char* barcode_pointer = bam_aux2Z(auxiliary);
-            if (barcode_pointer == nullptr || *barcode_pointer == '\0') {
-                throw UserError("barcode tag " + options.tag + " is empty or malformed at " +
-                                bam_record_label(record.get(), stats.records_total));
-            }
-            barcode_class = classify_barcode(barcode_pointer, cells, empties.get(),
-                                             options.normalize);
         }
         increment_class_stat(stats, barcode_class);
 
-        accumulator.switch_contig(tid);
-        accumulator.flush_before(static_cast<uint64_t>(position));
+        if (!options.atac) {
+            accumulator.switch_contig(tid);
+            accumulator.flush_before(static_cast<uint64_t>(position));
+        }
         uint64_t reference_position = static_cast<uint64_t>(position);
         uint64_t aligned_bases_this_record = 0;
-        const uint32_t* cigar = bam_get_cigar(record.get());
+        const uint32_t* cigar = bam_get_cigar(record);
         for (uint32_t cigar_index = 0; cigar_index < record->core.n_cigar; ++cigar_index) {
             const uint32_t operation = bam_cigar_op(cigar[cigar_index]);
             const uint64_t length = bam_cigar_oplen(cigar[cigar_index]);
@@ -1090,10 +1322,10 @@ int run_build(const BuildOptions& options) {
                 case BAM_CDIFF: {
                     if (length > contigs[tid].length - reference_position) {
                         throw UserError("CIGAR extends beyond contig " + contigs[tid].name +
-                                        " at " + bam_record_label(record.get(), stats.records_total));
+                                        " at " + bam_record_label(record, stats.records_total));
                     }
-                    accumulator.add_segment(reference_position,
-                                            reference_position + length, barcode_class);
+                    if (template_windows) template_windows->add(tid, reference_position, reference_position + length, barcode_class);
+                    else accumulator.add_segment(reference_position, reference_position + length, barcode_class);
                     checked_add(aligned_bases_this_record, length,
                                 "counting bases in one BAM record");
                     reference_position += length;
@@ -1103,7 +1335,7 @@ int run_build(const BuildOptions& options) {
                 case BAM_CREF_SKIP:
                     if (length > contigs[tid].length - reference_position) {
                         throw UserError("CIGAR extends beyond contig " + contigs[tid].name +
-                                        " at " + bam_record_label(record.get(), stats.records_total));
+                                        " at " + bam_record_label(record, stats.records_total));
                     }
                     reference_position += length;
                     break;
@@ -1114,15 +1346,31 @@ int run_build(const BuildOptions& options) {
                     break;
                 default:
                     throw UserError("unsupported or malformed CIGAR operation at " +
-                                    bam_record_label(record.get(), stats.records_total));
+                                    bam_record_label(record, stats.records_total));
             }
         }
         if (aligned_bases_this_record == 0) ++stats.records_without_aligned_bases;
         else ++stats.records_with_aligned_bases;
-    }
-    if (read_status < -1) {
-        throw UserError("HTSlib reported a truncated or malformed BAM while reading " +
-                        options.bam);
+    };
+    if (options.atac) {
+        process_groups(input.get(), header.get(), [&](const std::vector<bam1_t*>& group) {
+            atac_template::for_each_template(group, [&](const std::vector<bam1_t*>& members) {
+                ++stats.templates;
+                const auto resolution = atac_template::resolve(members, options.normalize, true, options.tag.c_str());
+                if (resolution.conflict) ++stats.conflicting_templates;
+                BarcodeClass pop = resolution.barcode.empty() ? BarcodeClass::Missing
+                    : classify_barcode(resolution.barcode, cells, empties.get(), options.normalize, true);
+                for (bam1_t *member : members) count_record(member, pop);
+            });
+        });
+        input.reset();
+        collated->finish();
+        template_windows->write(output, stats);
+    } else {
+        int status;
+        while ((status = sam_read1(input.get(), header.get(), record.get())) >= 0)
+            count_record(record.get(), BarcodeClass::Missing);
+        if (status < -1) throw UserError("HTSlib reported a truncated or malformed BAM while reading " + options.bam);
     }
     if (stats.aligned_bases.value[2] == 0) {
         throw UserError("zero accepted aligned bases matched --cell-barcodes; verify the "
@@ -1136,8 +1384,14 @@ int run_build(const BuildOptions& options) {
     accumulator.finish();
     output.close();
 
-    write_metadata(metadata_temporary,
-                   build_metadata_values(options, cells, empties.get(), contigs, stats));
+    if (stamps != coverage_input_stamps(options)) throw UserError("ATAC input changed during coverage");
+    auto metadata = build_metadata_values(options, cells, empties.get(), contigs, stats);
+    metadata.insert(metadata.end(), stamps.begin(), stamps.end());
+    if (options.atac) {
+        const std::string md5 = legacy_executable_md5();
+        if (!md5.empty()) metadata.emplace_back("binary_md5", md5);
+    }
+    write_metadata(metadata_temporary, metadata);
     invalidate_old_metadata(options.metadata, options.force);
     atomic_publish(output_temporary, options.output);
     atomic_publish(metadata_temporary, options.metadata);
@@ -1464,7 +1718,7 @@ private:
                 throw UserError("unknown coverage header field in " + path_ + ": " + fields[0]);
             }
         }
-        if (!saw_schema || schema_ != kSchema || !saw_window || !saw_coordinate ||
+        if (!saw_schema || (schema_ != kSchema && schema_ != kAtacSchema) || !saw_window || !saw_coordinate ||
             !saw_unit || !saw_populations || !saw_partition || !saw_min_mapq ||
             !saw_exclude_flags || !saw_barcode_tag || !saw_normalize ||
             !saw_empty_roster || contigs_.empty()) {
@@ -1547,6 +1801,8 @@ struct HeapLater {
 
 int run_merge(const MergeOptions& options) {
     const std::vector<InputSpec> specs = read_input_list(options.input_list);
+    std::vector<std::string> coverage_stamps;
+    for (const auto& spec : specs) coverage_stamps.push_back(file_stamp(spec.path));
     hts_tpool* pool = nullptr;
     if (options.threads > 1) {
         pool = hts_tpool_init(options.threads);
@@ -1677,7 +1933,7 @@ int run_merge(const MergeOptions& options) {
         checked_add(input_rows, reader->rows_read(), "summing input row counts");
     }
     std::vector<std::pair<std::string, std::string>> metadata = {
-        {"schema", kSchema}, {"tool_version", version_string()}, {"command", "merge"},
+        {"schema", readers.front()->schema()}, {"tool_version", version_string()}, {"command", "merge"},
         {"status", "complete"}, {"input_list", options.input_list},
         {"output_prefix", options.output_prefix}, {"window_size", std::to_string(window_size)},
         {"contigs", std::to_string(contigs.size())},
@@ -1693,6 +1949,10 @@ int run_merge(const MergeOptions& options) {
         {"union_windows", std::to_string(union_windows)}
     };
     for (size_t i = 0; i < readers.size(); ++i) {
+        if (readers.front()->schema() == kAtacSchema) {
+            if (file_stamp(readers[i]->path()) != coverage_stamps[i]) throw UserError("ATAC input changed during merge");
+            metadata.emplace_back("library_stamp_" + std::to_string(i + 1), coverage_stamps[i]);
+        }
         metadata.push_back({"library_" + std::to_string(i + 1),
                             readers[i]->library_id() + "\t" + readers[i]->path()});
     }

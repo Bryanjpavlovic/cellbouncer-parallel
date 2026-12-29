@@ -46,8 +46,8 @@
 #include "vcf_hts.h"
 
 #ifndef CELLBOUNCER_VCF_HTS_INTERFACE_REVISION
-#error "vcf_hts.cpp requires the matching src/vcf_hts.h (interface revision 21901)"
-#elif CELLBOUNCER_VCF_HTS_INTERFACE_REVISION != 21901
+#error "vcf_hts.cpp requires the matching src/vcf_hts.h (interface revision 21903)"
+#elif CELLBOUNCER_VCF_HTS_INTERFACE_REVISION != 21903
 #error "vcf_hts.cpp and src/vcf_hts.h are from different CellBouncer source revisions"
 #else
 
@@ -527,39 +527,10 @@ bool validate_identity_and_allocation_request(
 
 namespace {
 
-template <typename Policy>
-auto set_policy_min_mapq(Policy& policy, uint8_t min_mapq, int)
-    -> decltype(policy.min_mapq = min_mapq, void()) {
-    policy.min_mapq = min_mapq;
-}
-
-template <typename Policy>
-void set_policy_min_mapq(Policy&, uint8_t, long) {}
-
-template <typename Policy>
-auto get_policy_min_mapq(const Policy& policy, int)
-    -> decltype(static_cast<uint8_t>(policy.min_mapq)) {
-    return static_cast<uint8_t>(policy.min_mapq);
-}
-
-template <typename Policy>
-uint8_t get_policy_min_mapq(const Policy&, long) {
-    return 0;
-}
-
 ReadFilterPolicy& mutable_production_read_filter() {
-    // Construct with defaults and assign the fields shared by both the older
-    // two-argument policy and the current policy that also accepts min_mapq.
-    // The small SFINAE helpers preserve source compatibility with both header
-    // revisions while using min_mapq whenever the current field is available.
-    static ReadFilterPolicy policy = []() {
-        ReadFilterPolicy configured;
-        configured.excluded_flags =
-            BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP;
-        configured.supplementary = SupplementaryReadHandling::INCLUDE;
-        set_policy_min_mapq(configured, 0, 0);
-        return configured;
-    }();
+    static ReadFilterPolicy policy(
+        BAM_FUNMAP | BAM_FSECONDARY | BAM_FQCFAIL | BAM_FDUP,
+        0, SupplementaryReadHandling::INCLUDE);
     return policy;
 }
 
@@ -575,7 +546,7 @@ void configure_read_filter(uint8_t min_mapq, uint16_t excluded_flags) {
     // default_production_read_filter(), which is consumed by every BAM path.
     ReadFilterPolicy& policy = mutable_production_read_filter();
     policy.excluded_flags = excluded_flags;
-    set_policy_min_mapq(policy, min_mapq, 0);
+    policy.minimum_mapping_quality = min_mapq;
 }
 
 bool read_passes_filter(const bam1_t* record, const ReadFilterPolicy& policy) {
@@ -585,7 +556,7 @@ bool read_passes_filter(const bam1_t* record, const ReadFilterPolicy& policy) {
         excluded |= BAM_FSUPPLEMENTARY;
     }
     return (record->core.flag & excluded) == 0 &&
-           record->core.qual >= get_policy_min_mapq(policy, 0);
+           record->core.qual >= policy.minimum_mapping_quality;
 }
 
 // ============================================================================
@@ -1750,6 +1721,294 @@ static inline bool accumulate_species_native_targets(
     return true;
 }
 
+namespace {
+
+// Only live SNPs are buffered. Once the next read starts past a SNP, neither
+// mate can cover it again in this coordinate iterator. Work units own disjoint
+// SNP ranges, including when alignments straddle a work-unit boundary.
+struct AtacCellSite {
+    uint64_t ref = 0, alt = 0;
+    int64_t ref_scaled = 0, alt_scaled = 0;
+
+    void add(bool is_ref, int64_t weight) {
+        if (is_ref) { ++ref; ref_scaled += weight; }
+        else { ++alt; alt_scaled += weight; }
+    }
+};
+
+struct AtacOverlap {
+    unsigned long barcode;
+    char allele;
+    int64_t weight;
+};
+
+struct AtacPendingSite {
+    std::unordered_map<unsigned long, AtacCellSite> cells;
+    // Tags identify overlapping mates and repeated primaries of one template.
+    std::unordered_map<uint64_t, AtacOverlap> overlapping;
+};
+
+bool has_atac_scoring_marker(bam_hdr_t* header) {
+    const char* text = sam_hdr_str(header);
+    if (!text) return false;
+    std::istringstream lines(text);
+    string line;
+    while (std::getline(lines, line))
+        if (line == "@CO\tCellBouncer ATAC template scoring v3") return true;
+    return false;
+}
+
+bool atac_overlap_serial(const uint8_t* tag, uint64_t& serial) {
+    if (*tag != 'Z') return false;
+    const char* digits = bam_aux2Z(tag);
+    serial = 0;
+    for (const char* p = digits; *p; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        unsigned digit = static_cast<unsigned>(*p - '0');
+        if (serial > (std::numeric_limits<uint64_t>::max() - digit) / 10) return false;
+        serial = serial * 10 + digit;
+    }
+    return serial != 0;
+}
+
+struct AtacPileupWriter {
+    gzFile observations, molecules;
+    long &observation_rows, &molecule_rows;
+    bool molecule(unsigned long barcode, uint64_t serial, int tid, int pos, bool ref, int64_t weight) {
+        if (!molecules) return true;
+        const double value = static_cast<double>(weight) / FIXED_POINT_SCALE;
+        if (gzprintf(molecules, "%lu\t%llu\tATAC_FRAGMENT\t%d\t%d\t%f\t%f\n",
+                barcode, static_cast<unsigned long long>(serial), tid, pos, ref ? value : 0.0,
+                ref ? 0.0 : value) <= 0) return false;
+        ++molecule_rows;
+        return true;
+    }
+    bool site(unsigned long barcode, int tid, int pos, const AtacCellSite &votes) {
+        if (!observations) return true;
+        if (gzprintf(observations, "%lu\t%d\t%d\t%f\t%f\n", barcode, tid, pos,
+                static_cast<double>(votes.ref_scaled) / FIXED_POINT_SCALE,
+                static_cast<double>(votes.alt_scaled) / FIXED_POINT_SCALE) <= 0) return false;
+        ++observation_rows;
+        return true;
+    }
+};
+
+struct AtacRemapTracker {
+    const BarcodeRemap *remap;
+    bool track;
+    std::set<unsigned long> &raw, &direct, &mapped, &used;
+};
+
+// Heterozygous-site depth and balance use one aggregate per cell/site.
+struct AtacHetAccumulator {
+    robin_hood::unordered_map<unsigned long, CellHetData> &cells;
+    const map<pair<int, int>, int32_t> &indices;
+    HetBalanceMethod method;
+    int n_samples;
+    long &observations;
+
+    void add(unsigned long key, int tid, const SNPData &snp, const AtacCellSite &votes) {
+        observations += votes.ref + votes.alt;
+        const float ref = static_cast<float>(votes.ref_scaled) / FIXED_POINT_SCALE;
+        const float alt = static_cast<float>(votes.alt_scaled) / FIXED_POINT_SCALE;
+        auto &cell = cells.at(key);
+        if (method == HetBalanceMethod::PERSITE) {
+            cell.persite_data.add_site(indices.at({tid, snp.pos}), ref, alt);
+        } else {
+            for (int sample = 0; sample < n_samples; ++sample) {
+                if (snp.data.is_het(sample))
+                    cell.welford_stats.add(sample, alt / (ref + alt), ref + alt);
+            }
+        }
+    }
+};
+
+bool count_atac_template_unit(htsFile* fp, hts_itr_t* iter, bam1_t* record,
+        const char* chrom, int tid, const ChromSNPs& panel, size_t start, size_t end,
+        const std::unordered_map<unsigned long, AlignedCellCounts*>& counts,
+        AcceptedSiteWeightMap* weights, gzFile report, const AtacTemplateCountOptions &options,
+        AtacPileupWriter &pileup, AtacRemapTracker &tracking, long& reads, string& error,
+        AtacHetAccumulator *het = nullptr) {
+    std::map<size_t, AtacPendingSite> active;
+    auto flush = [&](int64_t next_read_start) {
+        while (!active.empty() && panel.snps[active.begin()->first].pos < next_read_start) {
+            auto first = active.begin();
+            const SNPData& snp = panel.snps[first->first];
+            AtacPendingSite& site = first->second;
+            for (const auto& p : site.overlapping) {
+                const AtacOverlap& fragment = p.second;
+                if (fragment.allele != snp.data.ref && fragment.allele != snp.data.alt) continue;
+                const bool ref = fragment.allele == snp.data.ref;
+                site.cells[fragment.barcode].add(ref, fragment.weight);
+                if (!pileup.molecule(fragment.barcode, p.first, tid, snp.pos, ref, fragment.weight)) {
+                    error = "writing ATAC fragment pileup failed"; return false;
+                }
+            }
+            for (const auto& p : site.cells) {
+                const AtacCellSite& seen = p.second;
+                if (het) {
+                    het->add(p.first, tid, snp, seen);
+                    continue;
+                }
+                if (!pileup.site(p.first, tid, snp.pos, seen)) {
+                    error = "writing ATAC site pileup failed"; return false;
+                }
+                AlignedCellCounts& shared = *counts.at(p.first);
+                {
+                    std::lock_guard<std::mutex> guard(shared.lock);
+                    for (const auto& target : snp.total_targets) {
+                        shared.counts.total_ref[target.total_idx] += seen.ref_scaled;
+                        shared.counts.total_alt[target.total_idx] += seen.alt_scaled;
+                    }
+                    for (const auto& target : snp.pair_targets) {
+                        shared.counts.ref_counts[target.pair_idx] += seen.ref_scaled;
+                        shared.counts.alt_counts[target.pair_idx] += seen.alt_scaled;
+                    }
+                }
+                if (weights)
+                    (*weights)[accepted_site_weight_key(tid, snp.pos)] += seen.ref_scaled + seen.alt_scaled;
+                if (report && gzprintf(report, "%s\t%s\t%lld\t%llu\t%llu\n",
+                    bc2str(p.first).c_str(), chrom, static_cast<long long>(snp.pos) + 1,
+                    (unsigned long long)seen.ref, (unsigned long long)seen.alt) <= 0) {
+                    error = "writing ATAC cell/site counts failed"; return false;
+                }
+            }
+            active.erase(first);
+        }
+        return true;
+    };
+
+    // The zi fast path is sufficient when only primaries can contribute.
+    // If a caller also counts secondary/supplementary records, arbitrate every
+    // template at a locus so an extra alignment cannot cast another vote.
+    const int multi = BAM_FSECONDARY | BAM_FSUPPLEMENTARY;
+    const bool arbitrate_all = (default_production_read_filter().excluded_flags & multi) != multi;
+    std::size_t next = start;
+    int ret = 0;
+    while ((ret = sam_itr_next(fp, iter, record)) >= 0) {
+        if (record->core.qual < options.minimum_mapq ||
+            !read_passes_filter(record, default_production_read_filter())) continue;
+        ++reads;
+        const int64_t pos = record->core.pos;
+        if (!active.empty() && !flush(pos)) return false;
+        while (next < end && panel.snps[next].pos < pos) ++next;
+        if (next == end) continue;
+        const int64_t read_end = bam_endpos(record);
+        if (panel.snps[next].pos >= read_end) continue;
+        const uint8_t* cb = bam_aux_get(record, "CB");
+        if (!cb) continue;  // The scoring view omits ambiguous and noncell CBs.
+        bc barcode;
+        if (*cb != 'Z' || strlen(bam_aux2Z(cb)) < 16 || !str2bc(bam_aux2Z(cb), barcode)) {
+            error = "resolved ATAC CB cannot be encoded as a CellBouncer cell barcode"; return false;
+        }
+        unsigned long key = barcode.to_ulong();
+        const unsigned long raw = key;
+        const char *label = bam_aux2Z(cb);
+        const char *suffix = label + 16;
+        const bool group_one = (!*suffix || strcmp(suffix, "-1") == 0);
+        const auto own = options.roster.find(raw);
+        const bool direct = own != options.roster.end() &&
+            (own->second.size() == 16 ? group_one : own->second == label);
+        if (tracking.track) {
+            tracking.raw.insert(raw);
+            if (direct) tracking.direct.insert(raw);
+        }
+        bool use_mapping = false;
+        if (tracking.remap && group_one) {
+            auto translated = tracking.remap->find(raw);
+            if (translated != tracking.remap->end()) {
+                key = translated->second;
+                if (direct && key != raw) {
+                    error = "ATAC barcode map redirects a called barcode"; return false;
+                }
+                auto target = options.roster.find(key);
+                use_mapping = target != options.roster.end() && target->second.size() == 16;
+                if (use_mapping && tracking.track) tracking.used.insert(raw);
+            }
+        }
+        if (!direct && !use_mapping) continue;
+        if (tracking.track) tracking.mapped.insert(key);
+        int64_t weight = mapq_probability_scaled(record->core.qual);
+        if (!weight) continue;
+
+        // zi in the scoring view is assigned at name-group resolution. This
+        // distinguishes physically separate fragments with the same query name.
+        const uint8_t* zi = bam_aux_get(record, "zi");
+        uint64_t serial = 0;
+        if (zi || pileup.molecules || arbitrate_all) {
+            const uint8_t *id = zi ? zi : bam_aux_get(record, "zf");
+            if (!id || !atac_overlap_serial(id, serial)) {
+                error = "missing or malformed fragment ID in resolved ATAC scoring BAM"; return false;
+            }
+        }
+        for (size_t i = next; i < end && panel.snps[i].pos < read_end; ++i) {
+            const SNPData& snp = panel.snps[i];
+            char allele = get_base_at_pos(record, snp.pos);
+            if (allele != snp.data.ref && allele != snp.data.alt &&
+                ((!zi && !arbitrate_all) || (allele != 'A' && allele != 'C' && allele != 'G' && allele != 'T'))) continue;
+            AtacPendingSite& site = active[i];
+            if (!zi && !arbitrate_all) {
+                const bool ref = allele == snp.data.ref;
+                site.cells[key].add(ref, weight);
+                if (!pileup.molecule(key, serial, tid, snp.pos, ref, weight)) {
+                    error = "writing ATAC fragment pileup failed"; return false;
+                }
+                continue;
+            }
+            auto inserted = site.overlapping.emplace(serial, AtacOverlap{key, allele, weight});
+            if (!inserted.second) {
+                AtacOverlap& previous = inserted.first->second;
+                if (previous.barcode != key) {
+                    error = "overlapping ATAC mates have different resolved barcodes"; return false;
+                }
+                if (previous.allele != allele) previous.allele = '\0';
+                previous.weight = std::max(previous.weight, weight);
+            }
+        }
+    }
+    if (ret < -1) { error = "reading ATAC scoring iterator failed"; return false; }
+    return flush(std::numeric_limits<int64_t>::max());
+}
+
+// Compressed private worker files avoid lock contention during the optional
+// exact cell-by-site audit. The complete report publishes after every unit.
+class AtacSiteReport {
+    vector<string> paths;
+    vector<gzFile> files;
+public:
+    bool open(const string& path, int workers) {
+        for (int i = 0; i < workers; ++i) {
+            paths.push_back(pileup_part_path(path, "atac_sites", i));
+            files.push_back(gzopen(paths.back().c_str(), "wb1"));
+            if (!files.back()) return false;
+            if (i == 0 && gzputs(files.back(), "barcode\tcontig\tpos\tref\talt\n") <= 0) return false;
+        }
+        return true;
+    }
+    gzFile file(int worker) const { return files.empty() ? nullptr : files[worker]; }
+    bool finish(const string& final_path, string& error) {
+        if (files.empty()) return true;
+        if (!close_parallel_pileup_parts(files, error)) return false;
+        return publish_concatenated_gzip_members(paths, final_path, error);
+    }
+    ~AtacSiteReport() {
+        for (gzFile f : files) if (f) gzclose(f);
+        remove_files(paths);
+    }
+};
+
+}  // namespace
+
+bool is_atac_template_scoring_bam(const std::string &path) {
+    htsFile *fp = sam_open(path.c_str(), "r");
+    if (!fp) return false;
+    bam_hdr_t *header = sam_hdr_read(fp);
+    const bool valid = header && has_atac_scoring_marker(header);
+    if (header) sam_hdr_destroy(header);
+    sam_close(fp);
+    return valid;
+}
+
 bool count_alleles_parallel(
     const string& bamfile,
     robin_hood::unordered_map<int, ChromSNPs>& snpdat_all,
@@ -1765,7 +2024,8 @@ bool count_alleles_parallel(
     robin_hood::unordered_map<unsigned long, AlignedCellCounts>* species_native_counts,
     int species_native_n_samples,
     const BarcodeRemap* barcode_remap,
-    BarcodeRemapStats* barcode_remap_stats){
+    BarcodeRemapStats* barcode_remap_stats,
+    const AtacTemplateCountOptions* atac_templates){
     size_t n_identity_states = 0;
     size_t bytes_per_cell = 0;
     string request_error;
@@ -1827,6 +2087,13 @@ bool count_alleles_parallel(
     bam_hdr_t* hdr_tmp = sam_hdr_read(bam_tmp);
     if (!hdr_tmp){
         fprintf(stderr, "ERROR: Could not read BAM header: %s\n", bamfile.c_str());
+        hts_close(bam_tmp);
+        return false;
+    }
+    if (atac_templates && !has_atac_scoring_marker(hdr_tmp)) {
+        fprintf(stderr, "ERROR: --atac-templates requires a v3 resolved scoring BAM; "
+                        "the physical-tag BAM cannot supply mate barcodes\n");
+        bam_hdr_destroy(hdr_tmp);
         hts_close(bam_tmp);
         return false;
     }
@@ -2133,6 +2400,12 @@ bool count_alleles_parallel(
     vector<set<unsigned long>> thread_direct_target_barcodes(n_threads);
     vector<set<unsigned long>> thread_mapped_target_barcodes(n_threads);
     vector<set<unsigned long>> thread_map_entries_used(n_threads);
+    AtacSiteReport atac_report;
+    if (atac_templates && !atac_templates->site_report.empty() &&
+        !atac_report.open(atac_templates->site_report, n_threads)) {
+        fprintf(stderr, "ERROR: could not open temporary ATAC site-count report\n");
+        return false;
+    }
     ParallelOperationStatus operation_status;
     std::atomic<bool> hts_thread_warning_emitted(false);
     
@@ -2233,6 +2506,27 @@ bool count_alleles_parallel(
                         }
                     }
                     
+                    if (atac_templates) {
+                        string error;
+                        AtacRemapTracker tracking{barcode_remap, barcode_remap_stats != nullptr,
+                            local_raw_barcodes, local_direct_barcodes, local_mapped_barcodes, local_map_entries};
+                        AtacPileupWriter writer{
+                            dump_pileup ? pileup_observation_part_files[thread_id] : nullptr,
+                            dump_pileup ? pileup_molecule_part_files[thread_id] : nullptr,
+                            thread_pileup_rows[thread_id], thread_molecule_rows[thread_id]};
+                        if (!count_atac_template_unit(bam_fp, iter, record, header->target_name[tid],
+                                tid, chrom_snps, wu.snp_start, wu.snp_end, shared_count_lookup,
+                                accepted_site_weights ? &local_site_weights : nullptr,
+                                atac_report.file(thread_id), *atac_templates, writer, tracking, local_all_reads, error)) {
+                            operation_status.fail(error);
+                        }
+                        snps_processed += wu.snp_end - wu.snp_start;
+                        reads_processed += local_all_reads;
+                        ++units_done;
+                        hts_itr_destroy(iter);
+                        continue;
+                    }
+
                     // Get iterators for just our chunk of SNPs
                     auto snp_iter = chrom_snps.snps.begin() + wu.snp_start;
                     auto snp_chunk_end = chrom_snps.snps.begin() + wu.snp_end;
@@ -2532,6 +2826,10 @@ bool count_alleles_parallel(
         return false;
     }
     
+    if (atac_templates && !atac_report.finish(atac_templates->site_report, request_error)) {
+        fprintf(stderr, "ERROR: %s\n", request_error.c_str());
+        return false;
+    }
     if (!has_bc_list) {
         fprintf(stderr, "\nMoving sharded raw-barcode counts...\n");
         move_sharded_counts(raw_count_shards, 0, cell_counts);
@@ -3613,7 +3911,7 @@ static bool append_pileup_molecule_row(
     return writer.append(line);
 }
 
-static bool derive_fused_pileup_outputs(
+static bool derive_fused_pileup_outputs_serial(
         const vector<string>& spool_paths,
         const string& observation_path,
         const string& molecule_path) {
@@ -3702,6 +4000,56 @@ static bool derive_fused_pileup_outputs(
     if (!molecule_writer.close()) ok = false;
     remove_files(spool_paths);
     if (!ok) {
+        unlink(observation_path.c_str());
+        unlink(molecule_path.c_str());
+    }
+    return ok;
+}
+
+// Each worker spool was already reduced independently. Process those same
+// chunks in parallel, then concatenate members in the original spool order.
+static bool derive_fused_pileup_outputs(
+        const vector<string>& spool_paths,
+        const string& observation_path,
+        const string& molecule_path,
+        int n_threads) {
+    const int workers = std::max(1, std::min(n_threads,
+        (int)std::min(spool_paths.size(), (size_t)8)));
+    if (workers == 1)
+        return derive_fused_pileup_outputs_serial(
+            spool_paths, observation_path, molecule_path);
+
+    vector<string> observation_members(spool_paths.size());
+    vector<string> molecule_members(spool_paths.size());
+    vector<int> succeeded(spool_paths.size(), 0);
+    for (size_t i = 0; i < spool_paths.size(); ++i) {
+        const string suffix = ".part." + std::to_string((long long)getpid()) +
+            "." + std::to_string(i);
+        observation_members[i] = observation_path + suffix;
+        molecule_members[i] = molecule_path + suffix;
+    }
+    // At most eight existing sort buffers (about 160 MiB total), within the
+    // requested CPU budget; never start additional BAM readers here.
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(workers)
+    for (size_t i = 0; i < spool_paths.size(); ++i) {
+        try {
+            succeeded[i] = derive_fused_pileup_outputs_serial(
+                {spool_paths[i]}, observation_members[i], molecule_members[i]);
+        } catch (const std::exception&) {
+            succeeded[i] = 0;
+        }
+    }
+    bool ok = std::all_of(succeeded.begin(), succeeded.end(),
+        [](int value) { return value != 0; });
+    string error;
+    if (ok) ok = publish_concatenated_gzip_members(
+        observation_members, observation_path, error) &&
+        publish_concatenated_gzip_members(molecule_members, molecule_path, error);
+    remove_files(observation_members);
+    remove_files(molecule_members);
+    remove_files(spool_paths);
+    if (!ok) {
+        if (!error.empty()) fprintf(stderr, "ERROR: %s\n", error.c_str());
         unlink(observation_path.c_str());
         unlink(molecule_path.c_str());
     }
@@ -4981,7 +5329,7 @@ bool count_alleles_parallel_fused(
         const string observation_path = pileup_prefix + ".pileup_obs.tsv.gz";
         const string molecule_path = pileup_prefix + ".pileup_molecules.tsv.gz";
         if (!derive_fused_pileup_outputs(
-                spool_paths, observation_path, molecule_path)) {
+                spool_paths, observation_path, molecule_path, n_threads)) {
             fprintf(stderr, "ERROR: failed deriving public pileup views from spool\n");
             return false;
         }
@@ -7143,7 +7491,8 @@ bool count_het_alleles_extended(
     int n_samples,
     int n_threads,
     int htslib_threads,
-    HetBalanceMethod method) {
+    HetBalanceMethod method,
+    const AtacTemplateCountOptions* atac_templates, const BarcodeRemap* barcode_remap) {
     size_t ignored_bytes = 0;
     string request_error;
     if (!validate_identity_and_allocation_request(
@@ -7307,6 +7656,22 @@ bool count_het_alleles_extended(
 
             long local_records = 0;
             long local_sites = 0;
+            if (atac_templates) {
+                AtacHetAccumulator acc{local_het_data, site_to_idx, method, n_samples, local_sites};
+                std::set<unsigned long> unused;
+                AtacRemapTracker tracking{barcode_remap, false, unused, unused, unused, unused};
+                AtacPileupWriter output{nullptr, nullptr, local_sites, local_sites};
+                string error;
+                if (!count_atac_template_unit(bam_fp, iter, record, header->target_name[tid], tid,
+                        chrom_snps, 0, chrom_snps.snps.size(), {}, nullptr, nullptr, *atac_templates,
+                        output, tracking, local_records, error, &acc))
+                    operation_status.fail(error);
+                hts_itr_destroy(iter);
+                records_processed += local_records;
+                sites_hit += local_sites;
+                ++chroms_done;
+                continue;
+            }
             auto snp_iter = chrom_snps.snps.begin();
             auto snp_end = chrom_snps.snps.end();
             int iterator_result = 0;
@@ -7555,4 +7920,4 @@ void process_bam_record_bysnp(bam_reader& reader,
     }
 }
 
-#endif  // CELLBOUNCER_VCF_HTS_INTERFACE_REVISION == 21901
+#endif  // CELLBOUNCER_VCF_HTS_INTERFACE_REVISION == 21903

@@ -21,6 +21,7 @@
 #include <utility>
 #include <math.h>
 #include <limits>
+#include <cfloat>
 #include <omp.h>
 #include <mixtureDist/functions.h>
 #include <htswrapper/robin_hood/robin_hood.h>
@@ -379,30 +380,29 @@ bool get_conditional_llr(
 
 void get_kcomps_cond(
     map<int, map<int, double> >& kcomps,
-    const map<int, map<int, double> >& llrs,
+    int anchor,
+    const map<int, double>& llrs,
     int n_samples) {
 
-    for (const auto& llr : llrs) {
-        vector<int> component_ids;
-        vector<double> component_scores;
-        for (const auto& llr2 : llr.second) {
-            if (llr2.first < n_samples || !std::isfinite(llr2.second)) continue;
-            const pair<int, int> comb = idx_to_hap_comb(llr2.first, n_samples);
-            const int other = comb.first == llr.first ? comb.second : comb.first;
-            component_ids.push_back(other);
-            component_scores.push_back(-llr2.second);
-        }
+    vector<int> component_ids;
+    vector<double> component_scores;
+    for (const auto& llr2 : llrs) {
+        if (llr2.first < n_samples || !std::isfinite(llr2.second)) continue;
+        const pair<int, int> comb = idx_to_hap_comb(llr2.first, n_samples);
+        const int other = comb.first == anchor ? comb.second : comb.first;
+        component_ids.push_back(other);
+        component_scores.push_back(-llr2.second);
+    }
 
-        for (size_t i = 0; i + 1 < component_scores.size(); ++i) {
-            for (size_t j = i + 1; j < component_scores.size(); ++j) {
-                const int first = component_ids[i];
-                const int second = component_ids[j];
-                if (first == second) continue;
-                const int low = std::min(first, second);
-                const int high = std::max(first, second);
-                const double directed = component_scores[i] - component_scores[j];
-                kcomps[low][high] += first < second ? directed : -directed;
-            }
+    for (size_t i = 0; i + 1 < component_scores.size(); ++i) {
+        for (size_t j = i + 1; j < component_scores.size(); ++j) {
+            const int first = component_ids[i];
+            const int second = component_ids[j];
+            if (first == second) continue;
+            const int low = std::min(first, second);
+            const int high = std::max(first, second);
+            const double directed = component_scores[i] - component_scores[j];
+            kcomps[low][high] += first < second ? directed : -directed;
         }
     }
 }
@@ -425,13 +425,15 @@ void compute_k_comps(
             continue;
         }
         map<int, map<int, double> > conditional_for_anchor;
-        map<int, map<int, double> > one_anchor;
-        one_anchor.emplace(sample.first, sample.second);
-        get_kcomps_cond(conditional_for_anchor, one_anchor, n_samples);
+        get_kcomps_cond(conditional_for_anchor, sample.first, sample.second, n_samples);
         if (!conditional_for_anchor.empty()) {
             kcomp_cond.emplace(sample.first, std::move(conditional_for_anchor));
         }
     }
+
+    vector<pair<int, int> > components;
+    components.reserve(ks.size());
+    for (int k : ks) components.push_back(idx_to_hap_comb(k, n_samples));
 
     // Compute singlet-versus-doublet comparisons. The established complete-data
     // equation is retained exactly: a related singlet uses its one direct path;
@@ -444,8 +446,9 @@ void compute_k_comps(
             continue;
         }
 
-        for (int k : ks) {
-            const pair<int, int> comb = idx_to_hap_comb(k, n_samples);
+        for (size_t ki = 0; ki < ks.size(); ++ki) {
+            const int k = ks[ki];
+            const pair<int, int>& comb = components[ki];
             if (comb.first == i || comb.second == i) {
                 double direct = 0.0;
                 if (get_directed_llr(llrs, i, k, direct)) {
@@ -460,10 +463,10 @@ void compute_k_comps(
                 continue;
             }
 
-            vector<double> complete_paths;
-            size_t atomic_support = 0;
-            const int components[2] = {comb.first, comb.second};
-            for (int component : components) {
+            double complete_paths[2];
+            size_t complete_path_count = 0, atomic_support = 0;
+            const int pair_components[2] = {comb.first, comb.second};
+            for (int component : pair_components) {
                 double component_vs_doublet = 0.0;
                 double singlet_vs_component = 0.0;
                 const bool have_component_vs_doublet =
@@ -473,12 +476,12 @@ void compute_k_comps(
                 atomic_support += have_component_vs_doublet ? 1U : 0U;
                 atomic_support += have_singlet_vs_component ? 1U : 0U;
                 if (have_component_vs_doublet && have_singlet_vs_component) {
-                    complete_paths.push_back(
-                        component_vs_doublet + singlet_vs_component);
+                    complete_paths[complete_path_count++] =
+                        component_vs_doublet + singlet_vs_component;
                 }
             }
 
-            if (complete_paths.size() != 2U) {
+            if (complete_path_count != 2U) {
                 if (atomic_support > 0U) tab.mark_partial_support(i, k);
                 continue;
             }
@@ -500,10 +503,10 @@ void compute_k_comps(
     // be present. A proper subset is represented explicitly as partial support.
     for (size_t ki = 0; ki + 1 < ks.size(); ++ki) {
         const int k1 = ks[ki];
-        const pair<int, int> comb1 = idx_to_hap_comb(k1, n_samples);
+        const pair<int, int>& comb1 = components[ki];
         for (size_t kj = ki + 1; kj < ks.size(); ++kj) {
             const int k2 = ks[kj];
-            const pair<int, int> comb2 = idx_to_hap_comb(k2, n_samples);
+            const pair<int, int>& comb2 = components[kj];
             const int a = comb1.first;
             const int b = comb1.second;
             const int c = comb2.first;
@@ -529,39 +532,48 @@ void compute_k_comps(
                 continue;
             }
 
-            vector<double> llr_parts;
-            size_t atomic_support = 0;
-            auto append_two_path = [&](int anchor1, int lhs1, int rhs1,
-                                       int anchor2, int lhs2, int rhs2,
+            // The reciprocal half uses the same eight conditional paths.
+            // Keep the original term order and support accounting while avoiding
+            // repeated nested-map lookups and per-comparison vector allocation.
+            double paths[8] = {};
+            const bool present[8] = {
+                get_conditional_llr(kcomp_cond,a,b,c,paths[0]),
+                get_conditional_llr(kcomp_cond,b,a,c,paths[1]),
+                get_conditional_llr(kcomp_cond,a,b,d,paths[2]),
+                get_conditional_llr(kcomp_cond,b,a,d,paths[3]),
+                get_conditional_llr(kcomp_cond,c,a,d,paths[4]),
+                get_conditional_llr(kcomp_cond,c,b,d,paths[5]),
+                get_conditional_llr(kcomp_cond,d,a,c,paths[6]),
+                get_conditional_llr(kcomp_cond,d,b,c,paths[7])
+            };
+            double llr_parts[8];
+            size_t part_count = 0, atomic_support = 0;
+            auto append_two_path = [&](int first, int second, bool reciprocal,
                                        double multiplier) {
-                double first = 0.0;
-                double second = 0.0;
-                const bool have_first =
-                    get_conditional_llr(kcomp_cond, anchor1, lhs1, rhs1, first);
-                const bool have_second =
-                    get_conditional_llr(kcomp_cond, anchor2, lhs2, rhs2, second);
-                atomic_support += have_first ? 1U : 0U;
-                atomic_support += have_second ? 1U : 0U;
-                if (have_first && have_second) {
-                    llr_parts.push_back(multiplier * (first + second));
+                atomic_support += present[first] ? 1U : 0U;
+                atomic_support += present[second] ? 1U : 0U;
+                if (present[first] && present[second]) {
+                    const double lhs = reciprocal ? -paths[first] : paths[first];
+                    const double rhs = reciprocal ? -paths[second] : paths[second];
+                    llr_parts[part_count++] = multiplier * (lhs + rhs);
                 }
             };
-            append_two_path(a, b, c, c, a, d, 1.0);
-            append_two_path(b, a, c, c, b, d, 1.0);
-            append_two_path(a, b, d, d, a, c, 1.0);
-            append_two_path(b, a, d, d, b, c, 1.0);
-            append_two_path(c, d, a, a, c, b, -1.0);
-            append_two_path(d, c, a, a, d, b, -1.0);
-            append_two_path(c, d, b, b, c, a, -1.0);
-            append_two_path(d, c, b, b, d, a, -1.0);
+            append_two_path(0,4,false,1.0);
+            append_two_path(1,5,false,1.0);
+            append_two_path(2,6,false,1.0);
+            append_two_path(3,7,false,1.0);
+            append_two_path(4,0,true,-1.0);
+            append_two_path(6,2,true,-1.0);
+            append_two_path(5,1,true,-1.0);
+            append_two_path(7,3,true,-1.0);
 
-            if (llr_parts.size() != 8U) {
+            if (part_count != 8U) {
                 if (atomic_support > 0U) tab.mark_partial_support(k1, k2);
                 continue;
             }
 
             double llr = 0.0;
-            for (double part : llr_parts) llr += part;
+            for (size_t part = 0; part < part_count; ++part) llr += llr_parts[part];
             llr /= 8.0;
             if (prior_weights != NULL &&
                 prior_weights->count(k1) > 0 && prior_weights->count(k2) > 0) {
@@ -816,6 +828,20 @@ bool populate_llr_table_optimized(
     map<pair<int, int>, map<pair<int, int>, double> >* amb_fracs,
     int n_target){
     
+    // The five dosage probabilities are shared by every pair in this cell.
+    // Preserve dbinom's clamps and operation order; only its invariant logs and
+    // the common binomial coefficient are reused.
+    double log_alt[5], log_ref[5];
+    if (!incl_contam){
+        for (int dosage = 0; dosage <= 4; ++dosage){
+            double p = adjust_p_err(dosage / 4.0, error_rate_ref, error_rate_alt);
+            if (p <= 0) p = DBL_MIN*1e6;
+            else if (p >= 1) p = 1.0-DBL_MIN*1e6;
+            log_alt[dosage] = log2(p);
+            log_ref[dosage] = log2(1-p);
+        }
+    }
+
     // Iterate over all individual pairs and genotype combinations
     for (int i = 0; i < n_samples; ++i){
         for (int nalt_i = 0; nalt_i < 3; ++nalt_i){
@@ -873,9 +899,24 @@ bool populate_llr_table_optimized(
                     int alt = (int)round(alt_count);
                     int n = ref + alt;
                     
-                    double ll1 = dbinom(n, alt, exp1);
-                    double ll2 = dbinom(n, alt, exp2);
-                    double ll3 = dbinom(n, alt, exp3);
+                    double ll1, ll2, ll3;
+                    if (!incl_contam){
+                        const double coefficient = binom_coef_log(n, alt);
+                        auto likelihood = [&](int dosage){
+                            // The vendored dbinom evaluates these products
+                            // separately; do not fuse them into the additions.
+                            const volatile double alt_term = alt*log_alt[dosage];
+                            const volatile double ref_term = (n-alt)*log_ref[dosage];
+                            return coefficient + alt_term + ref_term;
+                        };
+                        ll1 = likelihood(2*nalt_i);
+                        ll2 = likelihood(2*nalt_j);
+                        ll3 = likelihood(nalt_i+nalt_j);
+                    } else {
+                        ll1 = dbinom(n, alt, exp1);
+                        ll2 = dbinom(n, alt, exp2);
+                        ll3 = dbinom(n, alt, exp3);
+                    }
                     
                     // Apply beta-binomial if variance is provided
                     if (incl_contam && contam_rate_var > 0){
@@ -904,26 +945,12 @@ bool populate_llr_table_optimized(
                     // Accumulate LLRs
                     int k = hap_comb_to_idx(i, j, n_samples);
                     
-                    if (llrs.count(i) == 0){
-                        llrs[i] = map<int, double>();
-                    }
-                    if (llrs.count(j) == 0){
-                        llrs[j] = map<int, double>();
-                    }
-                    if (llrs[i].count(j) == 0){
-                        llrs[i][j] = 0.0;
-                    }
-                    llrs[i][j] += (ll1 - ll2);
-                    
+                    auto& comparisons_i = llrs[i];
+                    auto& comparisons_j = llrs[j];
+                    comparisons_i[j] += (ll1 - ll2);
                     if (doublet_rate > 0.0){
-                        if (llrs[i].count(k) == 0){
-                            llrs[i][k] = 0.0;
-                        }
-                        if (llrs[j].count(k) == 0){
-                            llrs[j][k] = 0.0;
-                        }
-                        llrs[i][k] += (ll1 - ll3);
-                        llrs[j][k] += (ll2 - ll3);
+                        comparisons_i[k] += (ll1 - ll3);
+                        comparisons_j[k] += (ll2 - ll3);
                     }
                 }
             }
@@ -1666,7 +1693,7 @@ bool assign_ids_parallel_with_diagnostics(
 
     vector<int> result_assn(barcodes.size(), -1);
     vector<double> result_llr(barcodes.size(), std::numeric_limits<double>::quiet_NaN());
-    vector<bool> result_has_diag(barcodes.size(), false);
+    vector<unsigned char> result_has_diag(barcodes.size(), false);
     vector<CellDiagnostics> result_diag(barcodes.size());
     vector<vector<RunnerUp> > result_runners(barcodes.size());
 
@@ -1791,7 +1818,7 @@ bool assign_ids_parallel_with_diagnostics_extended(
 
     vector<int> result_assn(barcodes.size(), -1);
     vector<double> result_llr(barcodes.size(), std::numeric_limits<double>::quiet_NaN());
-    vector<bool> result_has_diag(barcodes.size(), false);
+    vector<unsigned char> result_has_diag(barcodes.size(), false);
     vector<CellDiagnostics> result_diag(barcodes.size());
     vector<vector<RunnerUp> > result_runners(barcodes.size());
     atomic<int> cells_done(0);

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import inspect
 import datetime as dt
 import gzip
 import hashlib
@@ -24,7 +25,7 @@ import sys
 from typing import Iterable, Sequence
 
 
-VERSION = "1.9.0-central-figures"
+VERSION = "1.10.0-atac-template-coverage"
 
 STAGES = (
     "ALL",
@@ -514,11 +515,31 @@ def parse_roster_library(value: str) -> int | None:
     return None
 
 
+ATAC_COVERAGE_SCHEMA = "bam_window_coverage_atac_template_v3"
+
+
+def coverage_schema(modality: str) -> str:
+    return ATAC_COVERAGE_SCHEMA if modality == "atac" else "bam_window_coverage_v1"
+
+
+def file_stamp(path):
+    st = Path(path).stat()
+    seconds, nanos = divmod(st.st_mtime_ns, 1_000_000_000)
+    return f"{st.st_ino}:{st.st_size}:{seconds}:{nanos}"
+
+
+def atac_input_stamps(bam, cells, empty):
+    stamps = {"bam_stamp": file_stamp(bam), "cell_barcodes_stamp": file_stamp(cells)}
+    if empty != "NONE":
+        stamps["empty_barcodes_stamp"] = file_stamp(empty)
+    return stamps
+
+
 def normalize_10x_barcode(value: str) -> str:
     value = value.strip().split()[0] if value.strip() else ""
     if value in {"", "-", "*", "."}:
         return ""
-    return re.sub(r"-\d+$", "", value)
+    return value  # Native workers apply the requested modality-specific matching policy.
 
 
 def split_empty_drop_roster(
@@ -618,8 +639,6 @@ def render_coverage_script(
 ) -> Path:
     if task_count <= 0:
         raise PipelineError("cannot render an empty coverage array")
-    concurrency = f"%{args.coverage_concurrency}" if args.coverage_concurrency else ""
-    array_spec = f"0-{task_count - 1}{concurrency}"
     script = run_dir / "control" / "slurm" / "coverage_array.sbatch"
     logs = run_dir / "logs"
     force_line = 'BUILD_ARGS+=(--force)' if args.force else ":"
@@ -632,7 +651,7 @@ def render_coverage_script(
         walltime=args.coverage_time,
         stdout_path=logs / "coverage_%A_%a.out",
         stderr_path=logs / "coverage_%A_%a.err",
-        array_spec=array_spec,
+        array_spec=f"0-{task_count - 1}",
     )
     body = f"""{header}
 
@@ -643,7 +662,6 @@ set -euo pipefail
 for executable in samtools python3; do
     command -v "$executable" >/dev/null 2>&1 || {{ echo "ERROR: missing command: $executable" >&2; exit 1; }}
 done
-[[ -x {shlex.quote(args.bam_window_coverage)} ]] || {{ echo "ERROR: coverage binary is not executable: {args.bam_window_coverage}" >&2; exit 1; }}
 
 TASK_FILE={shlex.quote(str(task_file))}
 [[ -s "$TASK_FILE" ]] || {{ echo "ERROR: missing task list: $TASK_FILE" >&2; exit 1; }}
@@ -718,13 +736,16 @@ PY
 EXPECTED_EMPTY="$EMPTY_BARCODES"
 [[ "$EXPECTED_EMPTY" == "NA" ]] && EXPECTED_EMPTY="NONE"
 validate_task_metadata() {{
-    python3 - "$METADATA" "$BAM" "$CELL_BARCODES" "$EXPECTED_EMPTY" "$OUTPUT" "$MIN_MAPQ" <<'PY'
+    python3 - "$METADATA" "$BAM" "$CELL_BARCODES" "$EXPECTED_EMPTY" "$OUTPUT" "$MIN_MAPQ" "$MODALITY" <<'PY'
 import csv
 import sys
 
-path, bam, cells, empty, output, min_mapq = sys.argv[1:]
+from pathlib import Path
+{inspect.getsource(file_stamp)}
+{inspect.getsource(atac_input_stamps)}
+path, bam, cells, empty, output, min_mapq, modality = sys.argv[1:]
 expected = {{
-    "schema": "bam_window_coverage_v1",
+    "schema": {ATAC_COVERAGE_SCHEMA!r} if modality == "atac" else "bam_window_coverage_v1",
     "command": "build",
     "status": "complete",
     "bam": bam,
@@ -737,6 +758,8 @@ expected = {{
     "barcode_tag": {args.barcode_tag!r},
     "normalize_10x": {('false' if args.no_normalize_10x else 'true')!r},
 }}
+if modality == "atac":
+    expected.update(atac_input_stamps(bam, cells, empty))
 with open(path, "r", encoding="utf-8", newline="") as handle:
     reader = csv.reader(handle, delimiter="\t")
     header = next(reader, None)
@@ -771,6 +794,7 @@ if [[ -s "$OUTPUT" && -s "$METADATA" && {str(not args.force).lower()} == true ]]
     validate_task_metadata
     echo "SKIP BUILD: nonempty coverage and metadata outputs already exist"
 else
+    [[ -x {shlex.quote(args.bam_window_coverage)} ]] || {{ echo "ERROR: coverage binary is not executable: {args.bam_window_coverage}" >&2; exit 1; }}
     BUILD_ARGS=(
         {shlex.quote(args.bam_window_coverage)} build
         --bam "$BAM"
@@ -783,6 +807,7 @@ else
         --tag {shlex.quote(args.barcode_tag)}
         --threads "$SLURM_CPUS_PER_TASK"
     )
+    if [[ "$MODALITY" == "atac" ]]; then BUILD_ARGS+=(--atac-templates); fi
     if [[ "$EMPTY_BARCODES" != "NA" ]]; then
         BUILD_ARGS+=(--empty-barcodes "$EMPTY_BARCODES")
     fi
@@ -851,7 +876,7 @@ def metadata_contract_for_task(
     min_mapq = args.rna_min_mapq if modality == "rna" else args.atac_min_mapq
     empty = values["empty_barcodes"]
     return {
-        "schema": "bam_window_coverage_v1",
+        "schema": coverage_schema(modality),
         "command": "build",
         "status": "complete",
         "bam": values["bam"],
@@ -914,9 +939,13 @@ def validate_per_library_products(
         metadata = Path(str(values["metadata_output"]))
         require_nonempty(coverage, f"library {lib} {modality} coverage output")
         require_nonempty(metadata, f"library {lib} {modality} coverage metadata")
+        contract = metadata_contract_for_task(args, row)
+        if modality == "atac":
+            contract.update(atac_input_stamps(contract["bam"], contract["cell_barcodes"],
+                                              contract["empty_barcodes"]))
         validate_metadata_contract(
             metadata,
-            metadata_contract_for_task(args, row),
+            contract,
             f"library {lib} {modality}",
         )
         try:
@@ -1154,16 +1183,39 @@ def aggregate_coverage_contract_rows(
             )
             continue
         track = resolved_aggregate_track(args, coverage_run_dir, modality)
-        track_stat = track.stat()
+        # In ALL/INCREMENTAL_ALL the merge job produces the tracks after submission.
+        staged = args.stage in ("ALL", "INCREMENTAL_ALL") and not aggregate_coverage_override(args, modality)
+        track_stat = None if staged else track.stat()
         rows.extend(
             (
                 (f"{modality}_coverage", track),
                 (f"{modality}_coverage_source", aggregate_coverage_source(args, modality)),
-                (f"{modality}_coverage_size", track_stat.st_size),
-                (f"{modality}_coverage_mtime_ns", track_stat.st_mtime_ns),
+                (f"{modality}_coverage_size", track_stat.st_size if track_stat else "AFTER_MERGE"),
+                (f"{modality}_coverage_mtime_ns", track_stat.st_mtime_ns if track_stat else "AFTER_MERGE"),
             )
         )
     return rows
+
+
+def resolve_selector_request(path, output):
+    with open(path, newline="", encoding="utf-8") as handle:
+        reader = csv.reader(handle, delimiter="\t")
+        if next(reader, None) != ["key", "value"]:
+            raise ValueError("Invalid selector request header")
+        fields = dict(reader)
+    for modality in ("atac", "rna"):
+        key = modality + "_coverage"
+        if fields[key] == "NONE":
+            continue
+        st = Path(fields[key]).stat()
+        for suffix, number in (("_size", st.st_size), ("_mtime_ns", st.st_mtime_ns)):
+            name = key + suffix
+            if fields[name] not in ("AFTER_MERGE", str(number)):
+                raise ValueError(f"Coverage track changed after selection was requested: {fields[key]}")
+            fields[name] = str(number)
+    writer = csv.writer(output, delimiter="\t", lineterminator="\n")
+    writer.writerow(("key", "value"))
+    writer.writerows(fields.items())
 
 
 def render_aggregate_script(
@@ -1217,7 +1269,6 @@ set -euo pipefail
 for executable in bgzip tabix python3; do
     command -v "$executable" >/dev/null 2>&1 || {{ echo "ERROR: missing command: $executable" >&2; exit 1; }}
 done
-[[ -x {shlex.quote(args.bam_window_coverage)} ]] || {{ echo "ERROR: coverage binary is not executable: {args.bam_window_coverage}" >&2; exit 1; }}
 [[ -s {shlex.quote(str(input_list))} ]] || {{ echo "ERROR: missing merge input list: {input_list}" >&2; exit 1; }}
 [[ -s {shlex.quote(str(contract_list))} ]] || {{ echo "ERROR: missing merge contract list: {contract_list}" >&2; exit 1; }}
 
@@ -1226,6 +1277,8 @@ import csv
 from pathlib import Path
 import sys
 
+{inspect.getsource(file_stamp)}
+{inspect.getsource(atac_input_stamps)}
 contract_path = Path(sys.argv[1])
 with contract_path.open("r", encoding="utf-8", newline="") as handle:
     rows = list(csv.DictReader(handle, delimiter="\t"))
@@ -1239,7 +1292,7 @@ for row in rows:
         if not path.is_file() or path.stat().st_size == 0:
             raise SystemExit(f"ERROR: {{label}} input is missing or empty: {{path}}")
     expected = {{
-        "schema": "bam_window_coverage_v1",
+        "schema": {coverage_schema(modality)!r},
         "command": "build",
         "status": "complete",
         "bam": row["bam"],
@@ -1252,6 +1305,8 @@ for row in rows:
         "barcode_tag": row["barcode_tag"],
         "normalize_10x": row["normalize_10x"],
     }}
+    if {modality!r} == "atac":
+        expected.update(atac_input_stamps(row["bam"], row["cell_barcodes"], row["empty_barcodes"]))
     with metadata.open("r", encoding="utf-8", newline="") as handle:
         reader = csv.reader(handle, delimiter="\t")
         header = next(reader, None)
@@ -1281,6 +1336,7 @@ elif [[ {str(not args.force).lower()} == true ]] && {{ {any_existing_checks}; }}
     echo "ERROR: partial {modality} aggregate outputs exist; use a new run label or rerun with --force" >&2
     exit 1
 else
+    [[ -x {shlex.quote(args.bam_window_coverage)} ]] || {{ echo "ERROR: coverage binary is not executable: {args.bam_window_coverage}" >&2; exit 1; }}
     MERGE_ARGS=(
         {shlex.quote(args.bam_window_coverage)} merge
         --input-list {shlex.quote(str(input_list))}
@@ -1302,11 +1358,12 @@ import csv
 from pathlib import Path
 import sys
 
+{inspect.getsource(file_stamp)}
 metadata_path, input_list_path, contract_path, output_prefix = map(Path, sys.argv[1:])
 with input_list_path.open("r", encoding="utf-8", newline="") as handle:
     input_rows = list(csv.DictReader(handle, delimiter="\t"))
 expected = {{
-    "schema": "bam_window_coverage_v1",
+    "schema": {coverage_schema(modality)!r},
     "command": "merge",
     "status": "complete",
     "input_list": str(input_list_path),
@@ -1321,6 +1378,8 @@ expected = {{
     "empty_roster": {('present' if has_empty_barcode_source(args) else 'absent')!r},
 }}
 for index, row in enumerate(input_rows, 1):
+    if {modality!r} == "atac":
+        expected[f"library_stamp_{{index}}"] = file_stamp(row["coverage_path"])
     expected[f"library_{{index}}"] = row["library_id"] + r"\\t" + row["coverage_path"]
 with metadata_path.open("r", encoding="utf-8", newline="") as handle:
     reader = csv.reader(handle, delimiter="\t")
@@ -1473,6 +1532,24 @@ def target_label(value: int) -> str:
 def atac_candidate_pool_path(args: argparse.Namespace, run_dir: Path) -> Path:
     atac_label = panel_label("atac", selected_population(args, "atac"))
     return run_dir / "panels" / f"tet.vars.{atac_label}.candidates_all.bcf"
+
+
+def validate_candidate_coverage_generation(pool: Path) -> None:
+    # A candidate subset cannot recover sites excluded by a record-wise coverage pass.
+    candidates = []
+    for name in ("atac_candidates.request.tsv", "downsample.request.tsv"):
+        path = pool.parent / name
+        if path.is_file():
+            contract = read_key_value_metadata(path)
+            if contract.get("output_atac_candidates") == str(pool):
+                candidates.append((path.stat().st_mtime_ns, contract))
+    if candidates:
+        newest, contract = max(candidates, key=lambda pair: pair[0])
+        if newest >= pool.stat().st_mtime_ns and contract.get("atac_coverage_classification") in (
+                ATAC_COVERAGE_SCHEMA, "explicit_external_track"):
+            return
+    raise PipelineError(f"ATAC candidate pool lacks current template-coverage provenance: {pool}. "
+                        "Rebuild candidates from the full variant source with the template-aware coverage.")
 
 
 def atac_audit_prefix(args: argparse.Namespace, run_dir: Path) -> Path:
@@ -1682,7 +1759,7 @@ def validate_aggregate_products(
             ) from exc
         min_mapq = args.rna_min_mapq if modality == "rna" else args.atac_min_mapq
         expected = {
-            "schema": "bam_window_coverage_v1",
+            "schema": coverage_schema(modality),
             "command": "merge",
             "status": "complete",
             "input_list": str(input_list_path),
@@ -1734,6 +1811,8 @@ def validate_aggregate_products(
                     f"observed {coverage_path!r}"
                 )
                 continue
+            if modality == "atac" and observed.get(f"library_stamp_{index}") != file_stamp(coverage_path):
+                mismatches.append(f"Library {library} ATAC coverage changed after this merge")
             value = observed.get(f"library_{index}")
             expected_value = f"{library}\\t{coverage_path}"
             if value != expected_value:
@@ -1808,6 +1887,7 @@ cp -f {shlex.quote(args.atac_regulatory_bed)} "$STAGED_ATAC_REGULATORY_BED"
     final_request = run_dir / "panels" / "atac_candidates.request.tsv"
     request_rows: list[tuple[object, object]] = [
         ("schema", "cellbouncer_atac_candidate_request_v2"),
+        ("atac_coverage_classification", ATAC_COVERAGE_SCHEMA),
         ("libraries", ",".join(str(lib) for lib in libraries)),
         ("downsample_vcf_parallel", args.downsample_vcf_parallel),
         ("source_bcf", args.source_bcf),
@@ -2376,6 +2456,8 @@ done
         ("species_modality", species_modality),
         ("rna_population", selected_population(args, "rna") if "rna" in modalities else "NONE"),
         ("atac_population", selected_population(args, "atac") if "atac" in modalities else "NONE"),
+        ("atac_coverage_classification", "explicit_external_track" if args.atac_aggregate_coverage else
+         ATAC_COVERAGE_SCHEMA if "atac" in modalities else "NONE"),
         *aggregate_coverage_contract_rows(
             args, coverage_run_dir, modalities
         ),
@@ -2440,6 +2522,18 @@ done
     write_tsv(request_file, ("key", "value"), request_rows)
 
     pre_skip_validation = f"""
+resolve_request() {{
+    python3 - {shlex.quote(str(request_file))} <<'PY_REQUEST'
+import csv
+from pathlib import Path
+import sys
+{inspect.getsource(resolve_selector_request)}
+resolve_selector_request(sys.argv[1], sys.stdout)
+PY_REQUEST
+}}
+RUN_REQUEST="$(mktemp {shlex.quote(str(request_file))}.XXXXXXXX)"
+trap 'rm -f -- "$RUN_REQUEST"' EXIT
+resolve_request > "$RUN_REQUEST"
 REQUESTED_BCFS=({final_output_array})
 REQUESTED_ALLOW_EMPTY=({allow_empty_output_array})
 REQUESTED_SIDECARS=({final_sidecar_array})
@@ -2479,7 +2573,7 @@ if [[ {str(not args.force).lower()} == true ]]; then
     done
     if [[ "$ALL_COMPLETE" == true ]]; then
         [[ -s {shlex.quote(str(final_request_file))} ]] || {{ echo "ERROR: completed panels lack their request contract; use a new run label or --force" >&2; exit 1; }}
-        cmp -s {shlex.quote(str(request_file))} {shlex.quote(str(final_request_file))} || {{ echo "ERROR: completed panels were built for a different selector request; use a new run label or --force" >&2; exit 1; }}
+        cmp -s "$RUN_REQUEST" {shlex.quote(str(final_request_file))} || {{ echo "ERROR: completed panels were built for a different selector request; use a new run label or --force" >&2; exit 1; }}
         UPSTREAM_COVERAGE_ARTIFACTS=({upstream_freshness_array})
         for UPSTREAM in "${{UPSTREAM_COVERAGE_ARTIFACTS[@]}}"; do
             for BCF in "${{REQUESTED_BCFS[@]}}"; do
@@ -2572,7 +2666,7 @@ case "$RAMDIR" in
     /dev/shm/vcf_panel_[0-9]*) ;;
     *) echo "ERROR: refusing unsafe RAM-work path: $RAMDIR" >&2; exit 1 ;;
 esac
-cleanup_ramdir() {{ rm -rf -- "$RAMDIR"; }}
+cleanup_ramdir() {{ rm -f -- "$RUN_REQUEST"; rm -rf -- "$RAMDIR"; }}
 trap cleanup_ramdir EXIT
 mkdir -p "$RAMDIR"
 
@@ -2693,8 +2787,8 @@ done
 {sidecar_publish_block}
 
 TEMP_REQUEST={shlex.quote(str(final_request_file))}.partial.${{SLURM_JOB_ID}}
-cp -f {shlex.quote(str(request_file))} "$TEMP_REQUEST"
-cmp -s {shlex.quote(str(request_file))} "$TEMP_REQUEST" || {{ echo "ERROR: temporary panel request contract differs after copy" >&2; exit 1; }}
+resolve_request > "$TEMP_REQUEST"
+cmp -s "$RUN_REQUEST" "$TEMP_REQUEST" || {{ echo "ERROR: temporary panel request contract differs after copy" >&2; exit 1; }}
 mv -f "$TEMP_REQUEST" {shlex.quote(str(final_request_file))}
 
 echo "PASS: VCF downsampling completed"
@@ -3057,9 +3151,9 @@ def build_parser() -> argparse.ArgumentParser:
             "aggregate selected libraries, and create VCF panels with one selector pass."
         ),
         epilog=(
-            "Population meanings: cells = CB values in the RNA filtered-barcode list; "
-            "all_barcoded = every alignment with the configured tag; noncell = tagged "
-            "alignments not in the cell list; bam_all = all accepted alignments. empty is "
+            "ATAC inherits the unique valid barcode of each complete template. RNA uses each alignment’s own tag. "
+            "Cells match the RNA filtered list. Noncell contains other resolved barcodes outside the explicit empty list. "
+            "BAM-wide coverage includes unassigned and conflicting ATAC templates. The empty track is "
             "created only from --empty-barcodes-template or --empty-drop-roster with an "
             "explicit true-empty list."
         ),
@@ -3252,10 +3346,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--coverage-concurrency",
         type=nonnegative_int,
         default=0,
-        help=(
-            "Optional maximum concurrent full-BAM scans; 0 leaves scheduling to SLURM. "
-            "Set a cap only after measuring BeeGFS throughput in the pilot"
-        ),
+        help="Legacy option. Slurm controls array concurrency.",
     )
     coverage.add_argument("--coverage-threads", type=positive_int, default=8)
     coverage.add_argument("--coverage-memory", default="32G")
@@ -3559,6 +3650,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             candidate_source = atac_candidate_pool_path(
                 args, candidate_source_run_dir
             )
+            require_nonempty(candidate_source, "ATAC candidate pool")
+            validate_candidate_coverage_generation(candidate_source)
             args.source_bcf = str(candidate_source)
             args.source_bcf_index = str(candidate_source) + ".csi"
         if args.coverage_run_label:

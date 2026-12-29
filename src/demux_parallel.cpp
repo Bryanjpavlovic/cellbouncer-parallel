@@ -98,12 +98,13 @@
 #include <htswrapper/robin_hood/robin_hood.h>
 #include "common.h"
 #include "io.h"
+#include "atac_template.hpp"
 #include "vcf_hts.h"
 #include "genotype_llr.h"
 
 #ifndef CELLBOUNCER_VCF_HTS_INTERFACE_REVISION
-#error "demux_parallel.cpp requires the matching src/vcf_hts.h (interface revision 21901)"
-#elif CELLBOUNCER_VCF_HTS_INTERFACE_REVISION != 21901
+#error "demux_parallel.cpp requires the matching src/vcf_hts.h (interface revision 21903)"
+#elif CELLBOUNCER_VCF_HTS_INTERFACE_REVISION != 21903
 #error "demux_parallel.cpp and src/vcf_hts.h are from different CellBouncer source revisions"
 #else
 
@@ -986,45 +987,40 @@ int load_cellcounts_optimized(const string& filename,
     int n_lines = 0;
     
     while(reader.next()){
-        istringstream splitter(reader.line);
-        string field;
-        int idx = 0;
-        
-        unsigned long bc = 0;
-        int indv1 = 0, nalt1 = 0, indv2 = 0, nalt2 = 0;
-        float ref_val = 0.0f, alt_val = 0.0f;
-        
-        while(getline(splitter, field, '\t')){
-            switch(idx){
-                case 0: bc = strtoul(field.c_str(), NULL, 10); break;
-                case 1: indv1 = atoi(field.c_str()); break;
-                case 2: nalt1 = atoi(field.c_str()); break;
-                case 3: indv2 = atoi(field.c_str()); break;
-                case 4: nalt2 = atoi(field.c_str()); break;
-                case 5: ref_val = atof(field.c_str()); break;
-                case 6: alt_val = atof(field.c_str()); break;
-            }
-            idx++;
+        // Split the reader's reusable buffer in place. Keep empty fields and
+        // the existing numeric conversions, including the float round trip.
+        char* fields[7];
+        int n_fields = 0;
+        char* field = reader.line;
+        while (*field && n_fields < 7){
+            fields[n_fields++] = field;
+            char* end = strchr(field, '\t');
+            if (!end) break;
+            *end = '\0';
+            field = end + 1;
         }
-        
-        if (idx < 7) continue;
-        
-        // Initialize CellCounts for this barcode if needed
-        if (cell_counts.count(bc) == 0){
-            cell_counts.emplace(bc, CellCounts(n_samples));
+        if (n_fields < 7) continue;
+        unsigned long bc = strtoul(fields[0], NULL, 10);
+        int indv1 = atoi(fields[1]), nalt1 = atoi(fields[2]);
+        int indv2 = atoi(fields[3]), nalt2 = atoi(fields[4]);
+        float ref_val = atof(fields[5]), alt_val = atof(fields[6]);
+        auto found = cell_counts.find(bc);
+        if (found == cell_counts.end()){
+            found = cell_counts.emplace(bc, CellCounts(n_samples)).first;
         }
-        
+        CellCounts& counts = found->second;
+
         // Convert float values back to fixed-point int64
         int64_t ref_scaled = (int64_t)round((double)ref_val * FIXED_POINT_SCALE);
         int64_t alt_scaled = (int64_t)round((double)alt_val * FIXED_POINT_SCALE);
         
         if (indv2 == -1 && nalt2 == -1){
             // Total row
-            cell_counts[bc].add_total(indv1, nalt1, ref_scaled, alt_scaled);
+            counts.add_total(indv1, nalt1, ref_scaled, alt_scaled);
         }
         else{
             // Pairwise row
-            cell_counts[bc].add(indv1, nalt1, indv2, nalt2, ref_scaled, alt_scaled);
+            counts.add(indv1, nalt1, indv2, nalt2, ref_scaled, alt_scaled);
         }
         
         n_lines++;
@@ -2107,6 +2103,8 @@ void help(int code){
     fprintf(stderr, "    --qual -q Minimum QUAL score for variants [50]\n");
     fprintf(stderr, "    --min-mapq N Minimum BAM mapping quality [0]\n");
     fprintf(stderr, "    --exclude-flags MASK BAM flags excluded before counting; base-0 integer [0x704]\n");
+    fprintf(stderr, "    --atac-templates Count ATAC fragments using a resolved v3 coordinate scoring BAM\n");
+    fprintf(stderr, "    --atac-template-counts FILE Also write sparse barcode/contig/pos(1-based)/ref/alt counts as gzip TSV\n");
     fprintf(stderr, "    --barcode-tag CB Cell barcode tag is fixed to CB (configured by the ATAC orchestrator)\n");
     fprintf(stderr, "    --doublet_rate -D Prior probability of doublet [0.5]\n");
     fprintf(stderr, "    --error_ref -e Prior error rate for ref allele [0.005]\n");
@@ -2492,15 +2490,20 @@ static bool load_atac_barcode_remap(const string& path, BarcodeRemap& remap){
     while (getline(in, line)){
         if (line.empty() || line[0] == '#') continue;
         size_t tab = line.find('\t');
-        if (tab == string::npos) continue;
+        if (tab == string::npos) { fprintf(stderr, "ERROR: malformed ATAC barcode map\n"); return false; }
         string atac = line.substr(0, tab);
         string rna = line.substr(tab + 1);
         size_t extra = rna.find('\t');
-        if (extra != string::npos) rna.resize(extra);
+        if (!rna.empty() && rna.back() == '\r') rna.pop_back();
+        if (extra != string::npos) { fprintf(stderr, "ERROR: malformed ATAC barcode map\n"); return false; }
         if (atac == "atac_barcode" && rna == "rna_barcode") continue;
         bc a_bits, r_bits;
-        str2bc(atac.c_str(), a_bits);
-        str2bc(rna.c_str(), r_bits);
+        atac = atac_template::normalize(atac, true);
+        rna = atac_template::normalize(rna, true);
+        if (atac.size() != 16 || rna.size() != 16 || !atac_template::valid_evidence_barcode(atac) ||
+            !atac_template::valid_evidence_barcode(rna) || !str2bc(atac.c_str(), a_bits) || !str2bc(rna.c_str(), r_bits)) {
+            fprintf(stderr, "ERROR: barcode remapping requires DNA16 or its -1 alias\n"); return false;
+        }
         const unsigned long a = a_bits.to_ulong();
         const unsigned long r = r_bits.to_ulong();
         auto it = remap.find(a);
@@ -2587,6 +2590,9 @@ int main(int argc, char *argv[]) {
        {"accepted_weighted_conditional", no_argument, 0, 1109},
        {"min-mapq", required_argument, 0, 1110},
        {"exclude-flags", required_argument, 0, 1111},
+       {"atac-templates", no_argument, 0, 1113},
+       {"atac-prepared-secondary", no_argument, 0, 1115},
+       {"atac-template-counts", required_argument, 0, 1114},
        {"raw_output_prefix", required_argument, 0, 1112},
        // 2A: ATAC dual-modality
        {"atac_bam", required_argument, 0, 1020},
@@ -2667,6 +2673,10 @@ int main(int argc, char *argv[]) {
     bool dump_selection_audit = false;
 
     // Variant-consistency benchmark: emit per-SNP pileup sidecars
+    bool atac_templates = false;
+    bool prepared_secondary = false;
+    AtacTemplateCountOptions atac_options;
+    string& atac_template_sites = atac_options.site_report;
     bool dump_pileup = false;
     string dump_pileup_prefix = "";
     bool dump_source_observations = false;
@@ -2724,6 +2734,7 @@ int main(int argc, char *argv[]) {
                 help(0);
                 break;
             case 1063:  // --version
+                fprintf(stderr, "ATAC scoring protocol: template-resolved CB v2\n");
                 return 0;
             case 'b':
                 bamfile = optarg;
@@ -2899,6 +2910,18 @@ int main(int argc, char *argv[]) {
                     excluded_flags = value;
                 }
                 break;
+            case 1115: prepared_secondary = true; break;
+            case 1113:
+                atac_templates = true;
+                break;
+            case 1114:
+                atac_templates = true;
+                atac_template_sites = optarg;
+                if (atac_template_sites.empty()) {
+                    fprintf(stderr, "ERROR: --atac-template-counts requires an output filename\n");
+                    return 1;
+                }
+                break;
             case 1112:  // --raw_output_prefix
                 raw_output_prefix = optarg;
                 break;
@@ -2971,6 +2994,7 @@ int main(int argc, char *argv[]) {
     // Set global debug flag
     g_debug = debug_mode;
 
+    atac_options.minimum_mapq = minimum_mapping_quality;
     configure_read_filter(
         (uint8_t)minimum_mapping_quality, (uint16_t)excluded_flags);
     fprintf(stderr,
@@ -3101,6 +3125,37 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "ERROR: --atac_barcode_map does not exist: %s\n", atac_barcode_map_file.c_str());
             return 1;
         }
+        if (!cell_barcode || output_prefix.empty()) {
+            fprintf(stderr, "ERROR: --atac_bam needs --barcodes from the paired RNA capture and -o PREFIX\n");
+            return 1;
+        }
+        const bool resolved = is_atac_template_scoring_bam(atac_bamfile);
+        if (prepared_secondary && !resolved) {
+            fprintf(stderr, "ERROR: secondary ATAC preparation returned an unmarked scoring BAM\n"); return 1;
+        }
+        if (!prepared_secondary) {
+            char executable[PATH_MAX];
+            const ssize_t n = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
+            if (n < 0 || n >= (ssize_t)sizeof(executable) - 1) {
+                fprintf(stderr, "ERROR: cannot locate demux executable for ATAC mate preparation\n"); return 1;
+            }
+            executable[n] = 0;
+            string bin = string(executable).substr(0, string(executable).rfind('/'));
+            string helper;
+            for (const string &dir : {bin, bin + "/scripts", bin + "/../scripts"}) {
+                helper = dir + "/atac_secondary_input.py";
+                if (access(helper.c_str(), R_OK) == 0) break;
+            }
+            vector<string> words{"python3", helper, atac_bamfile, cell_barcode_file, atac_barcode_map_file,
+                output_prefix, to_string(n_threads), executable};
+            for (int i = 1; i < argc; ++i) words.emplace_back(argv[i]);
+            vector<char *> arguments;
+            for (string &word : words) arguments.push_back(const_cast<char*>(word.c_str()));
+            arguments.push_back(nullptr);
+            execvp(arguments[0], arguments.data());
+            fprintf(stderr, "ERROR launching ATAC mate preparation: %s\n", strerror(errno));
+            return 1;
+        }
     }
     if (atac_het_vcf_file.length() > 0 && !atac_mode){
         fprintf(stderr, "WARNING: --atac_het_vcf ignored without --atac_bam\n");
@@ -3147,6 +3202,21 @@ int main(int argc, char *argv[]) {
     const bool species_panel_may_be_empty =
         has_species_vcf && species_mode == SpeciesPanelMode::COUNT_ONLY &&
         !species_counts_output && !species_assignment_output;
+
+    if (atac_templates && (atac_mode || has_species_vcf || !raw_output_prefix.empty() ||
+            dump_source_observations || reuse_counts || dump_conditional ||
+            bamfile.empty() || !cell_barcode)) {
+        fprintf(stderr, "ERROR: --atac-templates counts a single resolved ATAC scoring BAM "
+                        "with --barcodes and a donor panel; use --atac-template-counts for site output\n");
+        return 1;
+    }
+    if (!atac_template_sites.empty() && (atac_template_sites.size() < 7 ||
+        atac_template_sites.compare(atac_template_sites.size() - 7, 7, ".tsv.gz") ||
+        atac_template_sites == bamfile || atac_template_sites == vcf_file ||
+        atac_template_sites == cell_barcode_file || is_dir(atac_template_sites))) {
+        fprintf(stderr, "ERROR: use a distinct .tsv.gz filename for --atac-template-counts\n");
+        return 1;
+    }
 
     const bool fused_raw_output = !raw_output_prefix.empty();
     if (fused_raw_output) {
@@ -3199,6 +3269,8 @@ int main(int argc, char *argv[]) {
     if (dump_pileup){
         dump_pileup_prefix = output_transaction.stage_prefix(dump_pileup_prefix);
     }
+    if (!atac_template_sites.empty())
+        atac_template_sites = output_transaction.stage_prefix(atac_template_sites);
     if (dump_source_observations){
         dump_source_observations_prefix =
             output_transaction.stage_prefix(dump_source_observations_prefix);
@@ -3327,7 +3399,7 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "  Rerun with --force_recount to produce the pileup sidecars\n");
         return 1;
     }
-    if (dump_pileup && n_threads <= 1){
+    if (dump_pileup && n_threads <= 1 && !atac_templates){
         fprintf(stderr, "ERROR: --dump_pileup requires --threads > 1 (parallel counting paths only)\n");
         return 1;
     }
@@ -3486,7 +3558,33 @@ int main(int argc, char *argv[]) {
     // Load cell barcodes
     set<unsigned long> cell_barcodes;
     if (cell_barcode){
-        parse_barcode_file(cell_barcode_file, cell_barcodes);
+        if (atac_templates || atac_mode) {
+            htsFile *in = hts_open(cell_barcode_file.c_str(), "r");
+            if (!in) { fprintf(stderr, "ERROR: cannot open ATAC cell roster\n"); return 1; }
+            kstring_t line = {0, 0, nullptr};
+            int status;
+            bool valid = true;
+            while ((status = hts_getline(in, '\n', &line)) >= 0) {
+                if (!line.l) continue;
+                std::string raw(line.s, line.l);
+                if (!atac_template::valid_evidence_barcode(raw)) { valid = false; break; }
+                bc bits;
+                if (!str2bc(raw.c_str(), bits)) { valid = false; break; }
+                auto key = bits.to_ulong();
+                const std::string label = atac_template::normalize(raw, true);
+                auto inserted = atac_options.roster.emplace(key, label);
+                if (!inserted.second && inserted.first->second != label) { valid = false; break; }
+                cell_barcodes.insert(key);
+            }
+            free(line.s);
+            if (hts_close(in) < 0 || status < -1 || !valid) {
+                fprintf(stderr, "ERROR: unreadable, malformed or GEM-colliding ATAC cell roster: %s\n",
+                        cell_barcode_file.c_str());
+                return 1;
+            }
+        } else {
+            parse_barcode_file(cell_barcode_file, cell_barcodes);
+        }
         if (cell_barcodes.size() == 0){
             fprintf(stderr, "ERROR reading cell barcode list\n");
             return 1;
@@ -4046,7 +4144,7 @@ int main(int argc, char *argv[]) {
             // Mark species RNA counting as done so the later block skips it
             species_counted_dual = true;
         }
-        else if (n_threads > 1){
+        else if (n_threads > 1 || atac_templates){
             if (dump_source_observations){
                 fprintf(stderr, "ERROR: --dump_source_observations currently requires the dual-panel counting path (--species_counts_output).\n");
                 return 1;
@@ -4057,7 +4155,9 @@ int main(int argc, char *argv[]) {
             if (!count_alleles_parallel(bamfile, snpdat_optimized, parallel_counts,
                 cell_barcodes, samples.size(), n_threads, htslib_threads,
                 dump_pileup, dump_pileup_prefix,
-                accepted_weighted_conditional ? &accepted_site_weights_individual : nullptr)){
+                accepted_weighted_conditional ? &accepted_site_weights_individual : nullptr,
+                nullptr, nullptr, 0, nullptr, nullptr,
+                atac_templates ? &atac_options : nullptr)){
                 fprintf(stderr, "ERROR: BAM allele counting failed; no outputs will be published\n");
                 return 1;
             }
@@ -4076,7 +4176,7 @@ int main(int argc, char *argv[]) {
         }
     
         // Compute conditional match fractions if parallel (didn't do it during counting)
-        if (n_threads > 1 && !disable_conditional){
+        if ((n_threads > 1 || atac_templates) && !disable_conditional){
             if (accepted_weighted_conditional){
                 if (accepted_site_weights_individual.empty()){
                     fprintf(stderr, "ERROR: no accepted individual-panel site weights were collected; cannot build accepted-weighted .condf\n");
@@ -4190,12 +4290,15 @@ int main(int argc, char *argv[]) {
     // ================================================================
     robin_hood::unordered_map<unsigned long, CellCounts> atac_cell_counts;
 
+    BarcodeRemap atac_barcode_remap;
+    const BarcodeRemap* atac_barcode_remap_ptr = nullptr;
+    map<string, int> seq2tid_atac;
+
     // ATAC evidence is a separate counting pass. Reusing the main RNA counts
     // must not suppress creation of the staged ATAC count/QC bundle.
     if (atac_mode){
         print_elapsed(start_time, "Starting ATAC allele counting...");
         robin_hood::unordered_map<int, ChromSNPs> atac_snpdat;
-        map<string, int> seq2tid_atac;
         set<string> chroms_atac_header;
         string atac_header_error;
         if (!get_bam_header_chroms_and_seq2tid(
@@ -4205,8 +4308,8 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
+        vector<string> atac_samples;
         if (atac_shared_vcf_name.length() > 0){
-            vector<string> atac_samples;
             if (!attach_shared_vcf(atac_shared_vcf_name, atac_snpdat, atac_samples)){
                 fprintf(stderr, "ERROR: Could not attach to shared ATAC VCF: %s\n",
                     atac_shared_vcf_name.c_str());
@@ -4217,6 +4320,7 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Attached to shared ATAC VCF with %lu chromosomes\n", atac_snpdat.size());
         }
         else{
+            read_vcf_samples(atac_vcf_file, atac_samples);
             set<string> atac_chroms;
             get_vcf_chroms(atac_vcf_file, atac_chroms);
             set<string> atac_shared_chroms = shared_contig_names(atac_chroms, seq2tid_atac);
@@ -4233,36 +4337,26 @@ int main(int argc, char *argv[]) {
                     atac_snpdat, seq2tid_atac, "ATAC genotype panel", false)) return 1;
         }
 
+        if (atac_samples != samples) {
+            fprintf(stderr, "ERROR: secondary ATAC donor panel sample names/order differ from the main panel\n");
+            return 1;
+        }
         precompute_all_genotypes(atac_snpdat, samples.size());
 
-        BarcodeRemap atac_barcode_remap;
         BarcodeRemapStats atac_barcode_stats;
-        const BarcodeRemap* atac_barcode_remap_ptr = nullptr;
         if (!atac_barcode_map_file.empty()){
             if (!load_atac_barcode_remap(atac_barcode_map_file, atac_barcode_remap)) return 1;
             atac_barcode_remap_ptr = &atac_barcode_remap;
         }
 
-        if (n_threads > 1){
-            robin_hood::unordered_map<unsigned long, AlignedCellCounts> atac_parallel_counts;
-            if (!count_alleles_parallel(atac_bamfile, atac_snpdat, atac_parallel_counts,
-                    cell_barcodes, samples.size(), n_threads, htslib_threads, false, "", nullptr,
-                    nullptr, nullptr, 0, atac_barcode_remap_ptr, &atac_barcode_stats)){
-                fprintf(stderr, "ERROR: ATAC allele counting failed\n");
-                return 1;
-            }
-            finalize_parallel_counts(atac_parallel_counts, atac_cell_counts);
+        robin_hood::unordered_map<unsigned long, AlignedCellCounts> atac_parallel_counts;
+        if (!count_alleles_parallel(atac_bamfile, atac_snpdat, atac_parallel_counts,
+                cell_barcodes, samples.size(), n_threads, htslib_threads, false, "", nullptr,
+                nullptr, nullptr, 0, atac_barcode_remap_ptr, &atac_barcode_stats, &atac_options)) {
+            fprintf(stderr, "ERROR: ATAC allele counting failed\n");
+            return 1;
         }
-        else{
-            robin_hood::unordered_map<unsigned long, AlignedCellCounts> atac_parallel_counts;
-            if (!count_alleles_parallel(atac_bamfile, atac_snpdat, atac_parallel_counts,
-                    cell_barcodes, samples.size(), 1, 1, false, "", nullptr,
-                    nullptr, nullptr, 0, atac_barcode_remap_ptr, &atac_barcode_stats)){
-                fprintf(stderr, "ERROR: ATAC allele counting failed\n");
-                return 1;
-            }
-            finalize_parallel_counts(atac_parallel_counts, atac_cell_counts);
-        }
+        finalize_parallel_counts(atac_parallel_counts, atac_cell_counts);
 
         // Barcode namespace QC is based on barcodes actually observed at panel
         // sites, not preallocated count-map keys. Direct mode measures raw ATAC
@@ -4531,54 +4625,30 @@ int main(int argc, char *argv[]) {
                         species_cell_counts_rna.size());
                 }
 
-                if (atac_mode){
-                    print_elapsed(start_time, "Counting alleles at species panel sites (ATAC)...");
-                    if (n_threads > 1){
-                        robin_hood::unordered_map<unsigned long, AlignedCellCounts> sp_atac_parallel;
-                        if (!count_alleles_parallel(atac_bamfile, species_snpdat, sp_atac_parallel,
-                                cell_barcodes, samples.size(), n_threads, htslib_threads)){
-                            fprintf(stderr, "ERROR: species-panel ATAC allele counting failed\n");
-                            return 1;
-                        }
-                        finalize_parallel_counts(sp_atac_parallel, species_cell_counts_atac);
-                    }
-                    else{
-                        map<pair<int, int>, map<int, float>> sp_cond2, sp_tots2;
-                        if (!count_alleles_single_threaded(atac_bamfile, species_snpdat, species_cell_counts_atac,
-                                cell_barcodes, samples.size(), sp_cond2, sp_tots2, false)){
-                            fprintf(stderr, "ERROR: species-panel ATAC allele counting failed\n");
-                            return 1;
-                        }
-                    }
-                }
             }
         }
-        else{
-            // Dual counting path already handled VCF loading, validation, dedup, 
-            // and RNA counting. Only ATAC counting remains (if needed).
-            fprintf(stderr, "Species RNA counting already done via dual-panel path\n");
-            
-            if (atac_mode && (species_mode == SpeciesPanelMode::AUGMENT
-                || species_mode == SpeciesPanelMode::BOTH || species_counts_output)){
-                print_elapsed(start_time, "Counting alleles at species panel sites (ATAC)...");
-                if (n_threads > 1){
-                    robin_hood::unordered_map<unsigned long, AlignedCellCounts> sp_atac_parallel;
-                    if (!count_alleles_parallel(atac_bamfile, species_snpdat, sp_atac_parallel,
-                            cell_barcodes, samples.size(), n_threads, htslib_threads)){
-                        fprintf(stderr, "ERROR: species-panel ATAC allele counting failed\n");
-                        return 1;
-                    }
-                    finalize_parallel_counts(sp_atac_parallel, species_cell_counts_atac);
-                }
-                else{
-                    map<pair<int, int>, map<int, float>> sp_cond2, sp_tots2;
-                    if (!count_alleles_single_threaded(atac_bamfile, species_snpdat, species_cell_counts_atac,
-                            cell_barcodes, samples.size(), sp_cond2, sp_tots2, false)){
-                        fprintf(stderr, "ERROR: species-panel ATAC allele counting failed\n");
-                        return 1;
-                    }
-                }
+
+        if (atac_mode && (species_mode == SpeciesPanelMode::AUGMENT || species_mode == SpeciesPanelMode::BOTH)) {
+            // Species data were loaded against RNA header target IDs. Re-key
+            // shared contigs by name without copying their SNP/target vectors.
+            robin_hood::unordered_map<int, ChromSNPs> atac_species;
+            vector<pair<int,int>> target_ids;
+            for (const auto &entry : bam_seq2tid) {
+                const auto dest = seq2tid_atac.find(entry.first);
+                auto source = species_snpdat.find(entry.second);
+                if (dest == seq2tid_atac.end() || source == species_snpdat.end() || source->second.empty()) continue;
+                target_ids.emplace_back(entry.second, dest->second);
+                std::swap(atac_species[dest->second], source->second);
             }
+            robin_hood::unordered_map<unsigned long, AlignedCellCounts> counts;
+            if (target_ids.empty() || !count_alleles_parallel(atac_bamfile, atac_species, counts, cell_barcodes,
+                    samples.size(), n_threads, htslib_threads, false, "", nullptr, nullptr, nullptr, 0,
+                    atac_barcode_remap_ptr, nullptr, &atac_options)) {
+                fprintf(stderr, "ERROR: secondary ATAC species panel has no shared targets or fragment counting failed\n");
+                return 1;
+            }
+            finalize_parallel_counts(counts, species_cell_counts_atac);
+            for (const auto &id : target_ids) std::swap(atac_species.at(id.second), species_snpdat.at(id.first));
         }
     }
 
@@ -4749,15 +4819,21 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "\tref mismatch: %f\n", error_ref_posterior);
     fprintf(stderr, "\talt mismatch: %f\n", error_alt_posterior);
     
-    // Re-assign with posterior error rates
-    print_elapsed(start_time, "Re-inferring identities (round 2)...");
-    fprintf(stderr, "Re-inferring identities of cells...\n");
-    if (!assign_ids_parallel(cell_counts, samples, assn, assn_llr,
-            allowed_ids, allowed_ids2, doublet_rate,
-            error_ref_posterior, error_alt_posterior,
-            false, prior_weights, n_threads, n_target)) {
-        fprintf(stderr, "ERROR: identity scoring failed in round 2\n");
-        return 1;
+    // Without HET inputs, the diagnostic pass below performs this same
+    // posterior assignment and no intervening stage consumes the result.
+    const bool posterior_assignment_in_diagnostics = write_diagnostics &&
+        het_vcf_file.empty() && shared_het_vcf_name.empty() &&
+        atac_het_vcf_file.empty() && atac_shared_het_vcf_name.empty();
+    if (!posterior_assignment_in_diagnostics) {
+        print_elapsed(start_time, "Re-inferring identities (round 2)...");
+        fprintf(stderr, "Re-inferring identities of cells...\n");
+        if (!assign_ids_parallel(cell_counts, samples, assn, assn_llr,
+                allowed_ids, allowed_ids2, doublet_rate,
+                error_ref_posterior, error_alt_posterior,
+                false, prior_weights, n_threads, n_target)) {
+            fprintf(stderr, "ERROR: identity scoring failed in round 2\n");
+            return 1;
+        }
     }
 
     if (idfile_doublet_given && allowed_ids.size() > allowed_ids2.size()) {
@@ -4785,7 +4861,7 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Re-run with --bam to include ploidy diagnostics.\n");
         }
         else{
-            vector<string> het_samples;  // Not used but needed for attach_shared_vcf
+            vector<string> het_samples;
             
             if (shared_het_vcf_name.length() > 0){
                 // Load from shared memory
@@ -4824,6 +4900,7 @@ int main(int argc, char *argv[]) {
                     }
                 }
                 
+                if (atac_templates) read_vcf_samples(het_vcf_file, het_samples);
                 n_het_loaded = load_het_vcf(het_vcf_file, chroms_for_het, seq2tid_het, het_snpdat, vq);
                 if (n_het_loaded < 0){
                     return 1;
@@ -4831,6 +4908,10 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, "Loaded %d het sites\n", n_het_loaded);
             }
             
+            if (atac_templates && het_samples != samples) {
+                fprintf(stderr, "ERROR: ATAC heterozygous panel sample names/order differ from the main panel\n");
+                return 1;
+            }
             if (n_het_loaded > 0){
                 const char* method_name = (het_method == HetBalanceMethod::PERSITE) ? "per-site" : "Welford";
                 fprintf(stderr, "Using %s method (min_het_sites=%d", method_name, min_het_sites);
@@ -4840,7 +4921,8 @@ int main(int argc, char *argv[]) {
                 fprintf(stderr, ")\n");
                 print_elapsed(start_time, "Counting alleles at het sites...");
                 if (!count_het_alleles_extended(bamfile, het_snpdat, het_data, idx_to_site,
-                        cell_barcodes, samples.size(), n_threads, htslib_threads, het_method)){
+                        cell_barcodes, samples.size(), n_threads, htslib_threads, het_method,
+                        atac_templates ? &atac_options : nullptr)){
                     fprintf(stderr, "ERROR: het/ploidy allele counting failed\n");
                     return 1;
                 }
@@ -4866,10 +4948,10 @@ int main(int argc, char *argv[]) {
         (atac_het_vcf_file.length() > 0 || atac_shared_het_vcf_name.length() > 0);
     int n_atac_het_loaded = 0;
 
-    if (atac_het_available && write_diagnostics && !load_counts){
+    if (atac_het_available && write_diagnostics){
+        vector<string> atac_het_samples;
         if (atac_shared_het_vcf_name.length() > 0){
             print_elapsed(start_time, "Attaching to shared ATAC het VCF...");
-            vector<string> atac_het_samples;
             if (!attach_shared_vcf(atac_shared_het_vcf_name, atac_het_snpdat, atac_het_samples)){
                 fprintf(stderr, "ERROR: could not attach to required shared ATAC het VCF: %s\n",
                     atac_shared_het_vcf_name.c_str());
@@ -4883,6 +4965,7 @@ int main(int argc, char *argv[]) {
             }
         }
         else{
+            read_vcf_samples(atac_het_vcf_file, atac_het_samples);
             print_elapsed(start_time, "Loading ATAC het VCF...");
             map<string, int> seq2tid_atac_het;
             set<string> chroms_atac_het;
@@ -4903,11 +4986,15 @@ int main(int argc, char *argv[]) {
             fprintf(stderr, "Loaded %d ATAC het sites\n", n_atac_het_loaded);
         }
 
+        if (atac_het_samples != samples) {
+            fprintf(stderr, "ERROR: ATAC heterozygous panel sample names/order differ from the main panel\n");
+            return 1;
+        }
         if (n_atac_het_loaded > 0){
             print_elapsed(start_time, "Counting alleles at ATAC het sites...");
             if (!count_het_alleles_extended(atac_bamfile, atac_het_snpdat, atac_het_data,
                     atac_idx_to_site, cell_barcodes, samples.size(), n_threads,
-                    htslib_threads, het_method)){
+                    htslib_threads, het_method, &atac_options, atac_barcode_remap_ptr)){
                 fprintf(stderr, "ERROR: ATAC het/ploidy allele counting failed\n");
                 return 1;
             }
@@ -5110,4 +5197,4 @@ int main(int argc, char *argv[]) {
     return 0;
 }
 
-#endif  // CELLBOUNCER_VCF_HTS_INTERFACE_REVISION == 21901
+#endif  // CELLBOUNCER_VCF_HTS_INTERFACE_REVISION == 21903

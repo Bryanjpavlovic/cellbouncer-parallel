@@ -3,7 +3,7 @@
 
 // Sources that use this header check this revision immediately after inclusion.
 // Keep the name outside the implementation-reserved identifier namespace.
-#define CELLBOUNCER_VCF_HTS_INTERFACE_REVISION 21901
+#define CELLBOUNCER_VCF_HTS_INTERFACE_REVISION 21903
 #include <string>
 #include <algorithm>
 #include <vector>
@@ -912,6 +912,14 @@ void dump_vcs_counts(robin_hood::unordered_map<unsigned long,
  */
 char get_base_at_pos(const bam1_t* record, int pos);
 
+bool is_atac_template_scoring_bam(const std::string &path);
+
+struct AtacTemplateCountOptions {
+    std::string site_report;
+    int minimum_mapq = 0;
+    std::unordered_map<unsigned long, std::string> roster;
+};
+
 /**
  * Main parallel counting function - processes BAM file using multiple threads
  * 
@@ -947,7 +955,8 @@ bool count_alleles_parallel(
     robin_hood::unordered_map<unsigned long, AlignedCellCounts>* species_native_counts = nullptr,
     int species_native_n_samples = 0,
     const BarcodeRemap* barcode_remap = nullptr,
-    BarcodeRemapStats* barcode_remap_stats = nullptr);
+    BarcodeRemapStats* barcode_remap_stats = nullptr,
+    const AtacTemplateCountOptions* atac_templates = nullptr);
 
 /**
  * Fused production RNA counter.
@@ -1137,6 +1146,8 @@ bool count_het_alleles_extended(
     int n_samples,
     int n_threads,
     int htslib_threads,
-    HetBalanceMethod method);
+    HetBalanceMethod method,
+    const AtacTemplateCountOptions* atac_templates = nullptr,
+    const BarcodeRemap* barcode_remap = nullptr);
 
 #endif  // CELLBOUNCER_VCF_HTS_H_INCLUDED
