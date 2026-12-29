@@ -1,4 +1,4 @@
-// tetra_refine v3.5
+// tetra_refine v3.6
 //
 // Revision history:
 //   V2_R1 - Complete rewrite separating ploidy from droplet contents
@@ -33,6 +33,9 @@
 //           carried through as orthogonal annotation for evaluation rather than an
 //           unvalidated hard gate. Also retains the finite-subnormal diagnostics parser
 //           fix: finite strtod() results are accepted even when underflow sets ERANGE.
+
+//   V3_R6 - Use QC-passing tetraploid-directed NN scores at the configured
+//           threshold; retain independent external ploidy measurements.
 
 #include <getopt.h>
 #include <string>
@@ -192,8 +195,7 @@ struct SummaryStats {
     int ploidy_unknown;
     int tetraploid_heterotypic;
     int tetraploid_homotypic;
-    int tetraploid_from_expected;
-    int tetraploid_from_external;
+    int tetraploid_subtype_unresolved;
     int droplet_singlet;
     int droplet_possible;
     int droplet_likely;
@@ -643,7 +645,7 @@ struct ExternalPloidy {
 };
 
 void parse_external_ploidy_file(const string& filename, map<string, ExternalPloidy>& ext_ploidy,
-                                const string& filter_library) {
+                                const string& filter_library, double min_prob) {
     ifstream inf(filename);
     if (!inf.is_open()) {
         fprintf(stderr, "ERROR: Cannot open external ploidy file: %s\n", filename.c_str());
@@ -655,6 +657,8 @@ void parse_external_ploidy_file(const string& filename, map<string, ExternalPloi
     int lib_col = -1;  // column index for library (-1 = not present)
     int call_col = 1;  // default: barcode \t call \t prob (old format)
     int prob_col = 2;
+    int tet_score_col = -1;
+    int qc_col = -1;
     size_t total_rows = 0;
     size_t filtered_rows = 0;
     
@@ -668,9 +672,12 @@ void parse_external_ploidy_file(const string& filename, map<string, ExternalPloi
             string col;
             int idx = 0;
             while (getline(hsplit, col, '\t')) {
+                col = trim_field(col);
                 if (col == "library") lib_col = idx;
                 else if (col == "ploidy_call") call_col = idx;
                 else if (col == "ploidy_probability") prob_col = idx;
+                else if (col == "prob_tetraploid") tet_score_col = idx;
+                else if (col == "qc_pass") qc_col = idx;
                 idx++;
             }
             continue;
@@ -699,7 +706,22 @@ void parse_external_ploidy_file(const string& filename, map<string, ExternalPloi
         string barcode = fields[0];
         ExternalPloidy ep;
         ep.ploidy_call = fields[call_col];
-        ep.probability = (prob_col < (int)fields.size()) ? atof(fields[prob_col].c_str()) : -1.0;
+        if (tet_score_col >= 0) {
+            // Historical NN tables also contain confident binary diploid calls.
+            // Only a QC-passing tetraploid score supplies external NN evidence.
+            if (qc_col < 0 || qc_col >= (int)fields.size() || tet_score_col >= (int)fields.size()) continue;
+            const string qc = lowercase_field(trim_field(fields[qc_col]));
+            if (qc != "1" && qc != "true" && qc != "yes" && qc != "pass" &&
+                qc != "passed" && qc != "qc_pass" && qc != "ok") continue;
+            ep.ploidy_call = lowercase_field(trim_field(ep.ploidy_call));
+            if (ep.ploidy_call != "tetraploid") continue;
+            ep.probability = parse_optional_diagnostic_number(trim_field(fields[tet_score_col]),
+                                                               filename + ": prob_tetraploid");
+            if (!(ep.probability > 0.5 && ep.probability <= 1.0 && ep.probability >= min_prob)) continue;
+        } else {
+            // External measurements supplied without an NN score retain both classes.
+            ep.probability = (prob_col < (int)fields.size()) ? atof(fields[prob_col].c_str()) : -1.0;
+        }
         
         ext_ploidy[barcode] = ep;
     }
@@ -1290,7 +1312,7 @@ void write_summary(const string& filename,
         exit(1);
     }
     
-    outf << "tetra_refine v3.5 summary" << endl;
+    outf << "tetra_refine v3.6 summary" << endl;
     outf << "=======================" << endl;
     if (scoring_only) {
         outf << "Mode: scoring-only (pass-through, no reclassification)" << endl;
@@ -1345,8 +1367,9 @@ void write_summary(const string& filename,
         outf << "  Diploid: " << stats.ploidy_diploid << endl;
         outf << "  Tetraploid: " << stats.ploidy_tetraploid << endl;
         outf << "    - Heterotypic: " << stats.tetraploid_heterotypic << endl;
-        outf << "    - Homotypic (from expected_lines): " << stats.tetraploid_from_expected << endl;
-        outf << "    - Homotypic (from external ploidy): " << stats.tetraploid_from_external << endl;
+        outf << "    - Homotypic: " << stats.tetraploid_homotypic << endl;
+        outf << "    - Subtype unresolved (identity not relabeled): "
+             << stats.tetraploid_subtype_unresolved << endl;
         outf << "  Unknown: " << stats.ploidy_unknown << endl;
         outf << endl;
     } else {
@@ -1372,7 +1395,7 @@ void write_summary(const string& filename,
 // ============================================================================
 
 void help(int code) {
-    fprintf(stderr, "tetra_refine v3.5 [OPTIONS]\n");
+    fprintf(stderr, "tetra_refine v3.6 [OPTIONS]\n");
     fprintf(stderr, "Refines demux_parallel assignments for tetraploid pools.\n");
     fprintf(stderr, "\n");
     fprintf(stderr, "This tool:\n");
@@ -1507,7 +1530,7 @@ int main(int argc, char* argv[]) {
         external_ploidy_file = "";
     }
 
-    fprintf(stderr, "tetra_refine v3.5\n");
+    fprintf(stderr, "tetra_refine v3.6\n");
     fprintf(stderr, "===============\n");
     if (verbose && scoring_only) {
         fprintf(stderr, "Mode: scoring-only (no reclassification)\n");
@@ -1557,7 +1580,8 @@ int main(int argc, char* argv[]) {
     map<string, ExternalPloidy> ext_ploidy_map;
     if (!external_ploidy_file.empty()) {
         if (verbose) fprintf(stderr, "Loading external ploidy from %s...\n", external_ploidy_file.c_str());
-        parse_external_ploidy_file(external_ploidy_file, ext_ploidy_map, external_ploidy_library);
+        parse_external_ploidy_file(external_ploidy_file, ext_ploidy_map,
+                                   external_ploidy_library, external_ploidy_min_prob);
     }
     
     // ========================================================================
@@ -1722,12 +1746,23 @@ int main(int argc, char* argv[]) {
         
         if (cell.ploidy == "passthrough") stats.passthrough_count++;
         else if (cell.ploidy == "diploid") stats.ploidy_diploid++;
-        else if (cell.ploidy == "tetraploid") stats.ploidy_tetraploid++;
+        else if (cell.ploidy == "tetraploid") {
+            stats.ploidy_tetraploid++;
+            // A method describes evidence provenance, not a tetraploid subtype:
+            // expected_lines can confirm a diploid, and external ploidy can
+            // annotate tetraploidy without supporting an A -> A+A relabel.
+            // Count only actual tetraploid calls and their retained identities.
+            string id1, id2;
+            if (!parse_doublet_identity(cell.refined_assignment, id1, id2) ||
+                id1.empty() || id2.empty()) {
+                stats.tetraploid_subtype_unresolved++;
+            } else if (id1 == id2) {
+                stats.tetraploid_homotypic++;
+            } else {
+                stats.tetraploid_heterotypic++;
+            }
+        }
         else stats.ploidy_unknown++;
-        
-        if (cell.ploidy_method == "heterotypic") stats.tetraploid_heterotypic++;
-        else if (cell.ploidy_method == "expected_lines") stats.tetraploid_from_expected++;
-        else if (cell.ploidy_method == "external") stats.tetraploid_from_external++;
         
         if (cell.droplet_flag == "NONE") stats.droplet_singlet++;
         else if (cell.droplet_flag == "POSSIBLE_DOUBLET") stats.droplet_possible++;
@@ -1772,7 +1807,7 @@ int main(int argc, char* argv[]) {
                   scoring_only);
     
     // Print summary to stderr
-    fprintf(stderr, "\ntetra_refine v3.5 complete\n");
+    fprintf(stderr, "\ntetra_refine v3.6 complete\n");
     fprintf(stderr, "========================\n");
     fprintf(stderr, "Total cells: %d\n", stats.total_cells);
     if (!scoring_only) {
@@ -1780,8 +1815,9 @@ int main(int argc, char* argv[]) {
         fprintf(stderr, "  Diploid: %d\n", stats.ploidy_diploid);
         fprintf(stderr, "  Tetraploid: %d\n", stats.ploidy_tetraploid);
         fprintf(stderr, "    - Heterotypic (A+B): %d\n", stats.tetraploid_heterotypic);
-        fprintf(stderr, "    - Homotypic from expected_lines: %d\n", stats.tetraploid_from_expected);
-        fprintf(stderr, "    - From external ploidy: %d\n", stats.tetraploid_from_external);
+        fprintf(stderr, "    - Homotypic (A+A): %d\n", stats.tetraploid_homotypic);
+        fprintf(stderr, "    - Subtype unresolved (identity not relabeled): %d\n",
+                stats.tetraploid_subtype_unresolved);
         fprintf(stderr, "  Unknown: %d\n", stats.ploidy_unknown);
         fprintf(stderr, "\nDroplet status:\n");
         fprintf(stderr, "  Singlets (1 cell): %d\n", stats.droplet_singlet);
