@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SLURM job builders for the current tetraploid workflow.
 
-Implementation module for orchestrate_tetraploid.py. The public orchestrator
+Implementation module for orchestrate_tetraploid_swap.py. The public orchestrator
 owns live run configuration and preserves the established command interface.
 """
 import argparse
@@ -9,16 +9,21 @@ import atexit
 import csv
 import gzip
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
 import shlex
 import stat
+import time as clock
 import subprocess
+import tempfile
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+from identity_ploidy_candidates import model_tetraploid_cutoff, score_tetraploid_cutoff
 
 # Bound once by the public entry point. Reading that live module avoids stale
 # copies of paths changed by configure_runtime_roots() and run().
@@ -28,6 +33,35 @@ core = None
 def bind_context(context):
     global core
     core = context
+
+
+def add_legacy_benchmark_arguments(parser):
+    # Frozen worker payloads and recovery admission keys include these defaults.
+    # Keep their types and values without exposing a retired benchmark in help.
+    from run_parameters import load_parameter_file
+    legacy = load_parameter_file('legacy_workflow_defaults.json')['legacy_arguments']
+    parser.add_argument('--benchmark-pilot-root', default=legacy['benchmark_pilot_root'], help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-identity-root', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-output-root', default=legacy['benchmark_output_root'], help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-full-profile', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-cache-locator', help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-matched-subset', help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-cells', type=int, default=32, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-barcodes', nargs='+', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-assessment-script', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-scorer', default=os.path.join(core.SOFTWARE_BIN, 'tetra_score_calls'), help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-baseline', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-candidate', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-compare-folds', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-control', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-source-root', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-cpus', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-memory', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-memory-mb', type=int, default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-partition', default=core.SLURM_PARTITION, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-nodelist', default=None, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-timeout-seconds', type=int, default=900, help=argparse.SUPPRESS)
+    parser.add_argument('--benchmark-repeats', type=int, default=None, help=argparse.SUPPRESS)
 
 
 def generate_vcf_daemon_holder_script(node, reference_bam, run_id, include_het):
@@ -206,6 +240,119 @@ echo "Teardown sentinel observed; holder exiting and cleaning its run-scoped seg
     return script_path
 
 
+def watch_vcf_holders(holders, consumers, sentinel, cleanup_wait, *, query=None,
+                      pause=None, clock=None):
+    """Watch one run's scalar holder and consumer allocations."""
+    import os
+    import pwd
+    import subprocess
+    import time
+    from pathlib import Path
+
+    pause = pause or time.sleep
+    clock = clock or time.monotonic
+    if query is None:
+        def query(argv):
+            result = subprocess.run(argv, text=True, capture_output=True, check=True, timeout=60)
+            return result.stdout
+
+    owner = pwd.getpwuid(os.getuid()).pw_name
+    if any(not job.isdecimal() for job in [*holders, *consumers]):
+        raise ValueError("Expected scalar Slurm job IDs")
+    jobs = set(holders) | set(consumers)
+    terminal = {"COMPLETED", "CANCELLED", "FAILED", "TIMEOUT", "NODE_FAIL",
+                "OUT_OF_MEMORY", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
+    settled = {}
+    warned = {}
+
+    def notice(key, text):
+        now = clock()
+        if now - warned.get(key, float("-inf")) >= 300:
+            print(text, flush=True)
+            warned[key] = now
+
+    def snapshot():
+        # A failed RPC supplies no lifecycle information. Query the account once per
+        # poll; squeue -j can fail when even one of a group of old job IDs expires.
+        active = {}
+        try:
+            queue = query(["squeue", "-h", "-u", owner, "-t", "all", "-o", "%i|%T|%r"])
+            for line in queue.splitlines():
+                job, state, reason = line.strip().split("|", 2)
+                if job in jobs and state not in terminal:
+                    active[job] = (state, reason)
+                    settled.pop(job, None)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            notice("squeue", f"Waiting for a complete Slurm queue response: {exc}")
+            return None
+        missing = jobs.difference(active, settled)
+        if missing:
+            try:
+                accounting = query(["sacct", "-X", "-n", "-P", "-u", owner,
+                                    "-j", ",".join(sorted(missing)), "-o", "JobID,State%40"])
+                for line in accounting.splitlines():
+                    job, raw_state = line.rstrip("|").strip().split("|")
+                    state = raw_state.split()[0].rstrip("+")
+                    if job in missing and state in terminal:
+                        settled[job] = state
+            except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+                notice("sacct", f"Waiting for terminal Slurm accounting: {exc}")
+            unknown = missing - settled.keys()
+            if unknown:
+                notice("missing", "Awaiting accounting for " + ", ".join(sorted(unknown)))
+        return active
+
+    def cancel(job):
+        try:
+            query(["scancel", job])
+        except (OSError, subprocess.SubprocessError) as exc:
+            notice("cancel:" + job, f"Could not cancel {job}: {exc}")
+
+    failed_holders = set()
+    ended_marker = Path(sentinel).with_name("HOLDERS_ENDED")
+    all_ended = False
+    while True:
+        active = snapshot()
+        if active is not None:
+            for holder in holders:
+                if holder in settled and holder not in failed_holders:
+                    print(f"Holder {holder} ended before teardown ({settled[holder]})", flush=True)
+                    failed_holders.add(holder)
+            if holders and all(job in settled for job in holders):
+                if not all_ended:
+                    ended_marker.touch()
+                    all_ended = True
+            elif all_ended and any(job in active for job in holders):
+                ended_marker.unlink(missing_ok=True)
+                all_ended = False
+            for job in consumers:
+                state, reason = active.get(job, ("", ""))
+                if state == "PENDING" and reason in {"DependencyNeverSatisfied", "InvalidDependency"}:
+                    print(f"Canceling pending VCF consumer {job} ({reason})", flush=True)
+                    cancel(job)
+            if all(job in settled for job in consumers):
+                break
+        pause(10)
+
+    Path(sentinel).touch()
+    print(f"All consumers have terminal Slurm states. Requested holder teardown: {sentinel}", flush=True)
+    deadline = clock() + cleanup_wait
+    while True:
+        active = snapshot()
+        if active is not None and all(job in settled for job in holders):
+            return 1 if failed_holders or any(settled[job] != "COMPLETED" for job in holders) else 0
+        now = clock()
+        if now >= deadline + 120:
+            print("Holder termination unconfirmed after teardown. Inspect Slurm accounting.", flush=True)
+            return 1
+        if now >= deadline and active is not None:
+            for job in holders:
+                if job in active:
+                    notice("late:" + job, f"Canceling confirmed live holder {job} after teardown timeout")
+                    cancel(job)
+        pause(5)
+
+
 def generate_vcf_daemon_cleanup_script(run_id, holder_job_ids, consumer_job_ids):
     """Generate a watcher that tears holders down after all consumers settle."""
     state_dir = core.get_vcf_daemon_state_dir(run_id)
@@ -216,8 +363,8 @@ def generate_vcf_daemon_cleanup_script(run_id, holder_job_ids, consumer_job_ids)
     os.makedirs(script_dir, exist_ok=True)
     script_path = os.path.join(
         script_dir, f"vcf_daemon_cleanup_{core._vcf_daemon_safe_token(run_id)}.sbatch")
-    holders = " ".join(str(x) for x in holder_job_ids if str(x).isdigit())
-    consumers = " ".join(str(x) for x in consumer_job_ids if str(x).isdigit())
+    holders = [str(job) for job in holder_job_ids]
+    consumers = [str(job) for job in consumer_job_ids]
     sentinel = os.path.join(state_dir, "TEARDOWN")
     script = f'''#!/bin/bash
 #SBATCH --job-name=tetvcf_cleanup
@@ -234,101 +381,10 @@ set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 {core.module_block()}
 
-HOLDERS=({holders})
-CONSUMERS=({consumers})
-SENTINEL="{sentinel}"
-HOST_FAILED=0
-
-job_live() {{
-    local state
-    state="$(squeue -h -j "$1" -o '%T' 2>/dev/null || true)"
-    [[ "$state" =~ (PENDING|RUNNING|CONFIGURING|COMPLETING|RESIZING) ]]
-}}
-
-job_invalid_dependency() {{
-    local reason
-    reason="$(squeue -h -j "$1" -o '%r' 2>/dev/null || true)"
-    [[ "$reason" == *DependencyNeverSatisfied* || "$reason" == *InvalidDependency* ]]
-}}
-
-echo "Watching VCF consumers: ${{CONSUMERS[*]}}"
-echo "Watching VCF holders: ${{HOLDERS[*]}}"
-mkdir -p "{state_dir}"
-
-while true; do
-    ACTIVE=0
-    for holder in "${{HOLDERS[@]}}"; do
-        if ! job_live "$holder"; then
-            echo "ERROR: VCF holder job $holder ended before consumer completion" >&2
-            HOST_FAILED=1
-        fi
-    done
-    if [[ "$HOST_FAILED" -ne 0 ]]; then
-        for consumer in "${{CONSUMERS[@]}}"; do
-            job_live "$consumer" && scancel "$consumer" 2>/dev/null || true
-        done
-        break
-    fi
-    for consumer in "${{CONSUMERS[@]}}"; do
-        if job_invalid_dependency "$consumer"; then
-            echo "Canceling consumer $consumer with unsatisfiable dependency" >&2
-            scancel "$consumer" 2>/dev/null || true
-            continue
-        fi
-        job_live "$consumer" && ACTIVE=1
-    done
-    [[ "$ACTIVE" -eq 0 ]] && break
-    sleep 10
-done
-
-touch "$SENTINEL"
-echo "All VCF consumers settled; teardown sentinel planted: $SENTINEL"
-
-DEADLINE=$(( $(date +%s) + {core.VCF_DAEMON_CLEANUP_WAIT_SECONDS} ))
-while true; do
-    LIVE=0
-    for holder in "${{HOLDERS[@]}}"; do
-        job_live "$holder" && LIVE=1
-    done
-    [[ "$LIVE" -eq 0 ]] && break
-    if [[ $(date +%s) -ge "$DEADLINE" ]]; then
-        echo "WARNING: holder cleanup exceeded {core.VCF_DAEMON_CLEANUP_WAIT_SECONDS}s; using scancel backstop" >&2
-        for holder in "${{HOLDERS[@]}}"; do
-            job_live "$holder" && scancel "$holder" 2>/dev/null || true
-        done
-        SCANCEL_DEADLINE=$(( $(date +%s) + 120 ))
-        while true; do
-            STILL_LIVE=0
-            for holder in "${{HOLDERS[@]}}"; do
-                job_live "$holder" && STILL_LIVE=1
-            done
-            [[ "$STILL_LIVE" -eq 0 ]] && break
-            [[ $(date +%s) -ge "$SCANCEL_DEADLINE" ]] && break
-            sleep 2
-        done
-        break
-    fi
-    sleep 5
-done
-
-sleep 5
-for holder in "${{HOLDERS[@]}}"; do
-    if job_live "$holder"; then
-        echo "ERROR: VCF holder $holder remained live after teardown" >&2
-        HOST_FAILED=1
-    fi
-done
-
-ALL_JOBS="$(printf '%s\n' "${{HOLDERS[@]}}" "${{CONSUMERS[@]}}" | awk 'NF' | paste -sd, -)"
-if [[ -n "$ALL_JOBS" ]]; then
-    sacct -j "$ALL_JOBS" --format=JobID%-14,JobName%-32,NodeList%-12,State%-20,ExitCode%-10,Elapsed%-12,MaxRSS%-12 2>/dev/null || true
-fi
-
-if [[ "$HOST_FAILED" -ne 0 ]]; then
-    echo "ERROR: managed VCF daemon lifecycle ended with a holder failure" >&2
-    exit 1
-fi
-echo "Managed VCF daemon lifecycle completed and run-scoped segments were released"
+python3 -u - <<'PY'
+{inspect.getsource(watch_vcf_holders)}
+raise SystemExit(watch_vcf_holders({holders!r}, {consumers!r}, {sentinel!r}, {core.VCF_DAEMON_CLEANUP_WAIT_SECONDS}))
+PY
 '''
     with open(script_path, "w") as handle:
         handle.write(script)
@@ -377,7 +433,11 @@ def generate_condf_script(vcf_key, force):
     condf_prefix = condf_path
     if condf_prefix.endswith(".condf"):
         condf_prefix = condf_prefix[:-6]
-    command = f'{binary} --dump_conditional -o "{condf_prefix}" --shared_vcf {shm_name} -t 160'
+    condf_cpus = 24
+    command = (
+        f'{binary} --dump_conditional -o "{condf_prefix}" '
+        f'--shared_vcf {shm_name} '
+        f'-t "${{SLURM_CPUS_PER_TASK:-{condf_cpus}}}"')
 
     # Output validation
     out_val = (
@@ -389,8 +449,6 @@ def generate_condf_script(vcf_key, force):
     )
 
     daemon_node_line = f"#SBATCH --nodelist={core.DAEMON_NODELIST}" if core.DAEMON_NODELIST else ""
-    condf_cpus = 95 if core.MANAGED_VCF_READY_FILE else 96
-
     script = f"""#!/bin/bash
 #SBATCH --job-name={job_name}
 #SBATCH --output={log_dir}/{job_name}_%j.out
@@ -419,11 +477,9 @@ echo ""
 # Ensure output directory exists
 mkdir -p "{core.CONDF_DIR}"
 
-# Validate shared memory segment
+{skip_block}# Regeneration needs the live daemon before touching any old output.
 {validation_block}
-
-# Skip if output already exists, or remove it for an explicit refresh
-{skip_block}{force_cleanup_block}
+{force_cleanup_block}
 echo "Running: {command}"
 echo ""
 
@@ -554,9 +610,9 @@ echo "  Selection audit: enabled"
 echo "================================================================"
 
 mkdir -p "{out_dir}"
-{daemon_ready_block}
 {validation_block}
-{skip_block}echo "=== FILTERED INDIVIDUAL DEMUX ({filtered_threads} threads) ==="
+{skip_block}{daemon_ready_block}
+echo "=== FILTERED INDIVIDUAL DEMUX ({filtered_threads} threads) ==="
 echo "Running: {command}"
 {command}
 
@@ -713,9 +769,9 @@ echo "  Pileup sidecars: {'required by selected identity stage' if require_pileu
 echo "================================================================"
 
 mkdir -p "{out_dir}"
-{daemon_ready_block}
 {validation_block}
-{skip_block}{count_block}
+{skip_block}{daemon_ready_block}
+{count_block}
 
 {symlink_block}
 
@@ -750,22 +806,25 @@ def generate_atac_demux_script(lib_num, args, inputs):
     script_dir = os.path.join(output_root, "slurm_scripts")
     job_name = f"atac_demux_lib{lib_num}"
     expected = [prefix + suffix for suffix in core.ATAC_DEMUX_REQUIRED_SUFFIXES]
+    from atac_mate_inputs import direct_cache_key
+    generation = direct_cache_key(inputs, args)
+    receipt = prefix + core.ATAC_DEMUX_RECEIPT
+    record = json.dumps({"routing": "template-v3", "generation": generation}, separators=(",", ":"))
 
-    input_checks = [
-        (inputs["demux_parallel"], "-x"),
-        *((inputs[label], "-r") for label in (
-            "bam", "bai", "whitelist", "main_vcf", "main_csi", "roster")),
-    ]
+
+    input_checks = [inputs[label] for label in (
+        "bam", "bai", "whitelist", "main_vcf", "main_csi", "roster")]
     validation_block = "\n".join(
-        f'if [[ ! -s {shlex.quote(path)} || ! {test_op} {shlex.quote(path)} ]]; then\n'
+        f'if [[ ! -s {shlex.quote(path)} || ! -r {shlex.quote(path)} ]]; then\n'
         f'    echo "ERROR: Required ATAC demux input missing, empty, or unreadable: {path}" >&2\n'
         f'    exit 1\n'
         f'fi'
-        for path, test_op in input_checks)
+        for path in input_checks)
     skip_block = ""
     if not args.force:
         conditions = " && ".join(
             f"[[ -s {shlex.quote(path)} ]]" for path in expected)
+        conditions += f" && grep -Fxq -- {shlex.quote(record)} {shlex.quote(receipt)}"
         skip_block = (
             f"if {conditions}; then\n"
             f'    echo "Complete ATAC demux outputs already exist for lib{lib_num}"\n'
@@ -773,8 +832,23 @@ def generate_atac_demux_script(lib_num, args, inputs):
             f"    exit 0\n"
             f"fi\n")
 
+    tools = os.path.dirname(inputs["demux_parallel"])
+    # Slurm may start after new inputs were published. Check the same generation
+    # on the worker before reuse and before publishing its completion receipt.
+    cache_args = {key: value for key, value in vars(args).items() if key.startswith("atac_demux_")}
+    validation = ("import json, sys; from types import SimpleNamespace; "
+                  "sys.path.insert(0, sys.argv[1]); from atac_mate_inputs import direct_cache_key; "
+                  "current=direct_cache_key(json.loads(sys.argv[2]), SimpleNamespace(**json.loads(sys.argv[3]))); "
+                  "sys.exit(0 if current == sys.argv[4] else 'ATAC inputs changed after scheduling; regenerate this job')")
+    generation_check = shlex.join(["python3", "-c", validation, tools, json.dumps(inputs),
+                                   json.dumps(cache_args), generation])
     command = [
-        inputs["demux_parallel"],
+        "python3", os.path.join(tools, "atac_mate_inputs.py"),
+        "--bam", inputs["bam"], "--roster", inputs["whitelist"],
+        "--work", os.path.join(output_dir, "atac_scoring"),
+        "--binary", os.path.join(tools, "atac_rna_cb_split"),
+        "--threads", str(args.atac_demux_threads), "--",
+        inputs["demux_parallel"], "--atac-templates",
         "-b", inputs["bam"],
         "-o", prefix,
         "-v", inputs["main_vcf"],
@@ -801,7 +875,7 @@ def generate_atac_demux_script(lib_num, args, inputs):
         f'    echo "ERROR: Expected ATAC demux output missing or empty: {path}" >&2\n'
         f'    MISSING=$((MISSING + 1))\n'
         f'fi'
-        for path in expected)
+        for path in expected if not path.endswith(core.ATAC_DEMUX_RECEIPT))
 
     script = f'''#!/bin/bash
 #SBATCH --job-name={job_name}
@@ -816,6 +890,7 @@ def generate_atac_demux_script(lib_num, args, inputs):
 set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 {core.module_block()}
+module load htslib/1.20 samtools/1.20
 
 echo "================================================================"
 echo "ATAC_DEMUX: direct-BCF demux lib{lib_num}"
@@ -830,10 +905,14 @@ echo "================================================================"
 echo ""
 
 mkdir -p {shlex.quote(output_dir)}
+exec 9>{shlex.quote(prefix + ".atac_demux.lock")}
+flock -x 9
 
 {validation_block}
+{generation_check}
 
-{skip_block}{rendered_command}
+{skip_block}rm -f -- {shlex.quote(prefix + core.ATAC_DEMUX_RECEIPT)}
+{rendered_command}
 
 echo ""
 echo "=== OUTPUT VALIDATION ==="
@@ -844,6 +923,9 @@ if [[ "${{MISSING}}" -gt 0 ]]; then
     exit 1
 fi
 
+{generation_check}
+printf '%s\\n' {shlex.quote(record)} > {shlex.quote(receipt + ".tmp")}
+mv -- {shlex.quote(receipt + ".tmp")} {shlex.quote(prefix + core.ATAC_DEMUX_RECEIPT)}
 echo "lib{lib_num} ATAC demux completed successfully"
 echo "Finished: $(date)"
 '''
@@ -1210,62 +1292,27 @@ def generate_contam_script(lib_num, cond, dep_job_id, force, assignment_source):
                 f'    exit 0\n'
                 f'fi\n'
             )
-    if arm_inputs and not force:
-        required = [
-            ".contam_rate", ".contam_prof", ".allele_ratio",
-            ".contam_diagnostics.tsv", ".cell_source_profile.tsv",
-            ".profile_fit_diagnostics.tsv", ".condf_coverage.tsv",
-            ".run_contract.json", ".decontam.assignments",
-            ".identity_ambient_arm.tsv",
-        ]
-        if cond.get("runner") == "geometry_gated":
-            required.append(".geometry_gate_audit.tsv")
-        tests = " && ".join(
-            f'[[ -s "{out_prefix}{suffix}" ]]' for suffix in required)
-        any_artifact = " || ".join(
-            f'[[ -e "{out_prefix}{suffix}" ]]' for suffix in required)
-        early_arm_completion_block = f'''
-if {tests}; then
-    if awk -F '\t' -v candidate_set='{arm_inputs['candidate_set']}' -v fingerprint='{arm_inputs['plan_fingerprint']}' '
-        NR == 1 {{ for (i=1; i<=NF; i++) column[$i]=i; next }}
-        NR == 2 {{
-            rows++
-            ok = (column["candidate_set"] && column["plan_fingerprint"] &&
-                  column["assignment_update_mode"] &&
-                  column["assignment_score_basis"] &&
-                  $(column["candidate_set"]) == candidate_set &&
-                  $(column["plan_fingerprint"]) == fingerprint &&
-                  $(column["assignment_update_mode"]) == "iterative_frozen" &&
-                  $(column["assignment_score_basis"]) == "original_demux_all_arms")
-        }}
-        NR > 2 {{ rows++ }}
-        END {{ exit !(ok && rows == 1) }}
-    ' "{arm_contract_path}"; then
-        echo "✅ Complete four-arm output already exists for plan {arm_inputs['plan_fingerprint']}: {out_prefix}"
-        echo "Skipping (use --force to rerun)"
-        exit 0
-    fi
-    echo "❌ ERROR: existing four-arm output belongs to a different comparison plan" >&2
-    echo "Current plan: {arm_inputs['plan_fingerprint']} ({arm_inputs['candidate_set']})" >&2
-    echo "Rerun with --force to replace only this isolated arm output." >&2
-    exit 1
-fi
-if {any_artifact}; then
-    echo "❌ ERROR: incomplete/stale four-arm artifacts exist without a matching completion contract: {out_prefix}" >&2
-    echo "Rerun with --force to replace only this isolated arm output." >&2
-    exit 1
-fi
-'''
-        # Four-arm completion is checked before output-side assignment links
-        # are created, so a dry reuse cannot mutate a completed result bundle.
+    fit_spec = None
+    if arm_inputs:
+        fit_spec = core._ambient_arm_fit_spec(lib_num, cond, assignment_source, inputs=arm_inputs)
         skip_block = ""
+        if not force:
+            early_arm_completion_block = (
+                f'if {core._fit_receipt_command("reuse", fit_spec)}; then echo "Using verified '
+                f'arm {arm_inputs["arm"]} fit"; exit 0; fi')
+        early_arm_completion_block += f'\nfit_key=$({core._fit_receipt_command("key", fit_spec)})'
 
     # Expose only the native input bundle needed by the selected mode. A
     # reconciliation export cannot be linked directly because unchanged rows
     # may carry "NA" in the numeric LLR column. Four-arm comparison overlays
     # already carry the original demux LLR for every cell; legacy reconciled
     # runs retain their historical score-recovery behavior.
-    if assignment_basis == "reconciled":
+    if arm_inputs:
+        # Preserve the exact four-column overlay and keep a stable input sidecar.
+        assignment_input_block = (
+            f'cp -- "{selected_assignments}" "{out_prefix}.assignments.tmp"\n'
+            f'mv -fT -- "{out_prefix}.assignments.tmp" "{out_prefix}.assignments"')
+    elif assignment_basis == "reconciled":
         assignment_input_block = f'''prepared_assignments="{out_prefix}.assignments"
 prepared_tmp="${{prepared_assignments}}.tmp.${{SLURM_JOB_ID:-$$}}"
 rm -f "${{prepared_tmp}}"
@@ -1369,7 +1416,7 @@ echo "Prepared reconciled receiver roster: $(wc -l < "${{prepared_expected}}") i
     # force has to clean only output artifacts while preserving input symlinks
     # such as .counts/.condf/.samples/.species_counts/.species_condf.
     force_cleanup_block = ""
-    if force:
+    if force or arm_inputs:
         cleanup_targets = [
             out_prefix + ".contam_prof",
             out_prefix + ".contam_rate",
@@ -1401,6 +1448,7 @@ echo "Prepared reconciled receiver roster: $(wc -l < "${{prepared_expected}}") i
             out_prefix + ".geometry_gate_audit.tsv",
             out_prefix + ".allele_ratio",
             out_prefix + ".identity_ambient_arm.tsv",
+            out_prefix + ".fit_receipt.json",
         ]
         quoted = " ".join(f'"{x}"' for x in cleanup_targets)
         endpoint_cleanup = ""
@@ -1556,147 +1604,9 @@ PY
             f'echo "  Receiver roster: {arm_inputs["receiver_lines"]}"\n'
             f'echo "  Ambient donor roster: {arm_inputs["ambient_candidates"]}"'
         )
-        arm_validation_block = f'''
-validate_identity_ambient_plan
-echo "=== FOUR-ARM CONTRACT VALIDATION ==="
-comparison_tmp=$(mktemp -d "${{SLURM_TMPDIR:-/tmp}}/identity-ambient-${{SLURM_JOB_ID:-$$}}.XXXXXX")
-trap 'rm -rf "$comparison_tmp"' EXIT
-awk 'NF >= 2 {{print $1 "\\t" $2}}' "{out_prefix}.assignments" | LC_ALL=C sort > "$comparison_tmp/input.tsv"
-awk 'NF >= 2 {{print $1 "\\t" $2}}' "{out_prefix}.decontam.assignments" | LC_ALL=C sort > "$comparison_tmp/final.tsv"
-if ! cmp -s "$comparison_tmp/input.tsv" "$comparison_tmp/final.tsv"; then
-    echo "❌ ERROR: --freeze_assignments invariant failed; output identities differ from the supplied arm assignments" >&2
-    diff -u "$comparison_tmp/input.tsv" "$comparison_tmp/final.tsv" | head -80 >&2 || true
-    exit 1
-fi
-if ! awk '
-NR == FNR {{ if (NF && $1 !~ /^#/) allowed[$1] = 1; next }}
-NF >= 2 && !($1 in allowed) {{
-    printf "ERROR: contamination profile donor %s is absent from arm roster\\n", $1 > "/dev/stderr"
-    bad = 1
-}}
-NF >= 2 {{ observed[$1] = 1 }}
-END {{
-    for (source in allowed) if (!(source in observed)) {{
-        printf "ERROR: arm donor %s is absent from contamination profile\\n", source > "/dev/stderr"
-        bad = 1
-    }}
-    exit bad
-}}
-' "{arm_inputs['ambient_candidates']}" "{out_prefix}.contam_prof"; then
-    exit 1
-fi
-python3 - "{out_prefix}.run_contract.json" "{out_prefix}.assignments" "{arm_inputs['receiver_lines']}" "{arm_inputs['ambient_candidates']}" "{demux_assignments}" "{out_prefix}.contam_rate" <<'PY'
-import json
-import math
-import os
-import sys
-
-contract_path, assignments, receivers, candidates, demux_assignments, rate_path = sys.argv[1:]
-with open(contract_path, "r", encoding="utf-8") as handle:
-    contract = json.load(handle)
-endpoint = contract
-if endpoint.get("assignment_update_mode") != "iterative_frozen":
-    raise SystemExit(
-        "ERROR: run contract does not prove iterative frozen assignments: "
-        + repr(endpoint.get("assignment_update_mode")))
-if endpoint.get("freeze_assignments") is not True:
-    raise SystemExit("ERROR: run contract lacks freeze_assignments=true")
-if endpoint.get("production_contract_pass") is not True:
-    raise SystemExit("ERROR: run contract lacks production_contract_pass=true")
-for basis_field in (
-        "assignments_basis", "expected_lines_basis",
-        "ambient_candidates_basis"):
-    if endpoint.get(basis_field) != "library":
-        raise SystemExit(
-            f"ERROR: run contract {{basis_field}} is not library: "
-            + repr(endpoint.get(basis_field)))
-def recorded_path(name):
-    value = endpoint.get(name)
-    return value.get("path", "") if isinstance(value, dict) else str(value or "")
-for name, expected in (
-    ("assignments", assignments),
-    ("expected_lines", receivers),
-    ("ambient_candidates", candidates),
-):
-    observed = recorded_path(name)
-    if os.path.abspath(observed) != os.path.abspath(expected):
-        raise SystemExit(
-            f"ERROR: run contract {{name}} path mismatch: {{observed!r}} != {{expected!r}}")
-
-def assignment_scores(path):
-    result = {{}}
-    with open(path, "r", encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, 1):
-            parts = raw.split()
-            if not parts:
-                continue
-            if len(parts) != 4:
-                raise SystemExit(
-                    f"ERROR: malformed assignment row {{line_number}} in {{path}}")
-            try:
-                score = float(parts[3])
-            except ValueError as exc:
-                raise SystemExit(
-                    f"ERROR: nonnumeric assignment score for {{parts[0]}} in {{path}}") from exc
-            if not math.isfinite(score):
-                raise SystemExit(
-                    f"ERROR: nonfinite assignment score for {{parts[0]}} in {{path}}")
-            result[parts[0]] = score
-    return result
-
-arm_scores = assignment_scores(assignments)
-demux_scores = assignment_scores(demux_assignments)
-if set(arm_scores) != set(demux_scores):
-    raise SystemExit("ERROR: four-arm assignment barcode universe differs from demux")
-for barcode, expected_score in demux_scores.items():
-    if not math.isclose(
-            arm_scores[barcode], expected_score, rel_tol=1e-12, abs_tol=1e-12):
-        raise SystemExit(
-            f"ERROR: four-arm LLR weight differs from demux for {{barcode}}: "
-            f"{{arm_scores[barcode]}} != {{expected_score}}")
-
-rate_barcodes = set()
-with open(rate_path, "r", encoding="utf-8") as handle:
-    for line_number, raw in enumerate(handle, 1):
-        parts = raw.split()
-        if not parts:
-            continue
-        if len(parts) < 2:
-            raise SystemExit(
-                f"ERROR: malformed contamination-rate row {{line_number}} in {{rate_path}}")
-        if parts[0] in rate_barcodes:
-            raise SystemExit(
-                f"ERROR: duplicate contamination-rate barcode {{parts[0]}}")
-        try:
-            rate = float(parts[1])
-        except ValueError as exc:
-            raise SystemExit(
-                f"ERROR: nonnumeric contamination rate for {{parts[0]}}") from exc
-        if not math.isfinite(rate):
-            raise SystemExit(
-                f"ERROR: nonfinite contamination rate for {{parts[0]}}")
-        rate_barcodes.add(parts[0])
-if rate_barcodes != set(arm_scores):
-    missing = sorted(set(arm_scores) - rate_barcodes)[:10]
-    extra = sorted(rate_barcodes - set(arm_scores))[:10]
-    raise SystemExit(
-        f"ERROR: contamination-rate barcode universe mismatch; "
-        f"missing={{missing}}, extra={{extra}}")
-PY
-arm_tmp="{arm_contract_path}.tmp.${{SLURM_JOB_ID:-$$}}"
-printf 'library\tcondition\tarm\tarm_key\tassignment_basis\troster_basis\tcandidate_set\tplan_fingerprint\tassignment_path\treceiver_lines\tambient_candidates\tscrutiny_cells\tcontext_path\tassignment_update_mode\tassignment_score_basis\n' > "$arm_tmp"
-printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \\
-    'lib{lib_num}' '{abbrev}' '{arm_inputs['arm']}' '{assignment_source}' \\
-    '{arm_inputs['assignment_basis']}' '{arm_inputs['roster_basis']}' \\
-    '{arm_inputs['candidate_set']}' '{arm_inputs['plan_fingerprint']}' \\
-    '{selected_assignments}' '{arm_inputs['receiver_lines']}' \\
-    '{arm_inputs['ambient_candidates']}' '{arm_inputs['scrutiny_cells']}' \\
-    '{arm_inputs['context_path']}' 'iterative_frozen' \\
-    'original_demux_all_arms' >> "$arm_tmp"
-mv -f "$arm_tmp" "{arm_contract_path}"
-echo "✅ Four-arm identity/roster contract validated"
-'''
-
+        arm_validation_block = (
+            "validate_identity_ambient_plan\n" +
+            core._fit_receipt_command("seal", fit_spec) + ' "$fit_key"')
     script = f"""#!/bin/bash
 #SBATCH --job-name={job_name}
 #SBATCH --output={log_dir}/{job_name}_%j.out
@@ -1712,6 +1622,13 @@ echo "✅ Four-arm identity/roster contract validated"
 set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 {core.module_block()}
+
+mkdir -p -- {shlex.quote(out_dir)}
+exec 9>{shlex.quote(out_prefix + '.writer.lock')}
+if ! flock -n 9; then
+    echo {shlex.quote('ERROR: cannot acquire the ambient output writer lock: ' + out_prefix)} >&2
+    exit 1
+fi
 
 {arm_plan_guard_function}
 
@@ -1772,6 +1689,182 @@ echo "Finished: $(date)"
     os.chmod(script_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP |
              stat.S_IROTH | stat.S_IXOTH)
     return script_path
+
+
+def ploidy_refresh_inputs(h5ad, weights, libraries, score_archive=None):
+    """Identify the small model bundle by content and the shared H5AD by generation."""
+    from evidence_files import persistent_stamp, raw_digest
+    weights = Path(weights).absolute()
+    scaler = weights.with_name(weights.stem + "_scaler.npz")
+    from ploidy_nn_input import PLOIDY_EVIDENCE_POLICY
+
+    inputs = {"libraries": sorted(libraries), "policy": PLOIDY_EVIDENCE_POLICY,
+              "weights_sha256": raw_digest(weights, nonempty=True),
+              "scaler_sha256": raw_digest(scaler, nonempty=True)}
+    if score_archive:
+        import zipfile
+        archive = Path(score_archive).resolve(strict=True)
+        with zipfile.ZipFile(archive) as z:
+            for name in ("score_metadata.json", "training_summary.json", "scores.tsv"):
+                if z.namelist().count(name) != 1:
+                    raise ValueError(f"{archive}: expected exactly one {name}")
+            summary = json.loads(z.read("training_summary.json"))
+            if any(summary.get(k) != inputs[k] for k in ("weights_sha256", "scaler_sha256")):
+                raise ValueError(f"{archive}: desktop scores refer to different weights or scaler")
+            if summary.get("tetraploid_score_min") != model_tetraploid_cutoff(weights):
+                raise ValueError(f"{archive}: saved score cutoff differs from its trained model")
+            metadata = json.loads(z.read("score_metadata.json"))
+            if (metadata.get("format") != "cellbouncer_stage04_ploidy_scores_v1"
+                    or not re.fullmatch(r"[0-9a-f]{64}", metadata.get("scores_sha256", ""))):
+                raise ValueError(f"{archive}: expected Stage04 scores with cell QC metadata")
+        # Bind the scientific contents, so merely repacking a ZIP does not rerun the release.
+        return {**inputs, "method": "stage04_score_import_v1", "score_archive": str(archive),
+                "scores_sha256": metadata["scores_sha256"]}
+    h5ad = Path(h5ad).absolute()
+    if not h5ad.is_file() or not h5ad.stat().st_size:
+        raise ValueError(f"A nonempty full-depth H5AD is required: {h5ad}")
+    return {**inputs, "method": "raw_count_ploidy_inference_v1", "h5ad": persistent_stamp(h5ad)}
+
+
+def _ploidy_refresh_products(libraries):
+    return ["all_libs.ploidy_calls_nn.tsv", *(f"lib{n}.ploidy_calls_nn.tsv" for n in libraries)]
+
+
+def ploidy_refresh_complete(directory, inputs):
+    """An inference directory appears only after all score tables are sealed."""
+    from evidence_files import json_digest, persistent_stamp
+    directory = Path(directory)
+    if not directory.exists():
+        return False
+    receipt = json.loads((directory / "inference_receipt.json").read_text())
+    names = _ploidy_refresh_products(inputs["libraries"])
+    if (receipt.get("key") == json_digest(inputs) and receipt.get("inputs") == inputs
+            and set(receipt["products"]) == set(names)
+            and all(receipt["products"][n]["stamp"] == persistent_stamp(directory / n)[1:]
+                    for n in names)):
+        return True
+    raise ValueError(f"Published ploidy inference outputs differ from their receipt: {directory}")
+
+
+def import_ploidy_score_archive(inputs, weights, work):
+    """Verify the scored Stage04 capture set and publish it with the native call writer."""
+    import io
+    import zipfile
+
+    import numpy as np
+    import pandas as pd
+    import torch
+    from ploidy_nn_input import INPUT_METHOD
+    from run_ploidy_nn_inference import write_per_library
+
+    checkpoint = torch.load(weights, map_location="cpu", weights_only=True)
+    with zipfile.ZipFile(inputs["score_archive"]) as archive:
+        summary = json.loads(archive.read("training_summary.json"))
+        metadata = json.loads(archive.read("score_metadata.json"))
+        if (checkpoint.get("input_method") != INPUT_METHOD or summary.get("input_method") != INPUT_METHOD
+                or checkpoint["scaler_sha256"] != inputs["scaler_sha256"]
+                or summary.get("original_training_manifest_sha256") != checkpoint["training_manifest_sha256"]
+                or summary.get("qualified_manifest_sha256") != checkpoint["qualified_manifest_sha256"]):
+            raise ValueError("Desktop scores and staged full-depth training checkpoint differ")
+        witnesses = {str(k): value for k, value in checkpoint["input_witnesses"].items()}
+        if (metadata.get("input_witnesses") != witnesses
+                or metadata.get("normalization_genes_sha256") != checkpoint["normalization_genes_sha256"]
+                or metadata.get("observation_keys_sha256") != checkpoint["observation_keys_sha256"]):
+            raise ValueError("Desktop Stage04 metadata differ from the training H5AD")
+        data = archive.read("scores.tsv")
+    if not hashlib.sha256(data).hexdigest() == metadata["scores_sha256"] == inputs["scores_sha256"]:
+        raise ValueError("Cell score table differs from the sealed desktop export")
+    table = pd.read_csv(io.BytesIO(data), sep="\t", dtype={"library":"string", "barcode":"string", "qc_pass":"string"})
+    required = {"library", "barcode", "prob_tetraploid", "qc_pass"}
+    if not required <= set(table) or len(table) != metadata["row_count"] or not len(table):
+        raise ValueError("Incomplete Stage04 score table")
+    if (not table.library.str.fullmatch(r"[1-9][0-9]*", na=False).all()
+            or not table.barcode.str.fullmatch(r"[ACGT]{16}-[1-9][0-9]*", na=False).all()
+            or not table.qc_pass.isin(("0", "1")).all()
+            or table.duplicated(["library","barcode"]).any()):
+        raise ValueError("Invalid or duplicate physical capture keys or QC fields in the Stage04 scores")
+    table["lib_num"] = table.library.astype(int)
+    table["qc_pass"] = table.qc_pass.astype(int)
+    if set(table.lib_num) != set(inputs["libraries"]):
+        raise ValueError("Stage04 library set differs from the requested release")
+    # The checkpoint hashes keys in numeric library and canonical barcode order.
+    digest = hashlib.sha256()
+    for library, barcode in table[["lib_num","barcode"]].sort_values(["lib_num","barcode"]).itertuples(index=False):
+        digest.update(f"{library}\t{barcode}\n".encode("ascii"))
+    if digest.hexdigest() != checkpoint["observation_keys_sha256"]:
+        raise ValueError("Stage04 score rows must cover exactly the observations used by the final trainer")
+    p = table.prob_tetraploid.to_numpy(dtype=np.float64)
+    if not np.isfinite(p).all() or np.any((p < 0) | (p > 1)):
+        raise ValueError("Non-finite or out-of-range tetraploid probability")
+    p = p.astype(np.float32)
+    table.index = table.barcode
+    print(f"Importing {len(table):,} measured Stage04 NN scores with native QC", flush=True)
+    write_per_library(np.column_stack((1.0 - p, p)), table, work, inputs["libraries"])
+
+
+def score_ploidy_refresh(inputs, helper, weights, directory):
+    """Score into a temporary sibling and publish only the complete pinned generation."""
+    from evidence_files import atomic_json, json_digest, persistent_stamp, raw_digest
+    from final_identity_assessment import owned_lock
+    directory = Path(directory)
+    libraries = inputs["libraries"]
+    archive = inputs.get("score_archive")
+    h5ad = None if archive else inputs["h5ad"][0]
+    key = json_digest(inputs)
+    if directory.parent.name != key or ploidy_refresh_inputs(h5ad, weights, libraries, archive) != inputs:
+        raise ValueError("Ploidy inputs changed after submission")
+    with owned_lock(directory.parent, key):
+        if ploidy_refresh_complete(directory, inputs):
+            return
+        with tempfile.TemporaryDirectory(prefix=".ploidy-", dir=directory.parent) as tmp:
+            work = Path(tmp) / "scores"
+            work.mkdir()
+            if archive:
+                import_ploidy_score_archive(inputs, weights, work)
+            else:
+                subprocess.run([sys.executable, "-B", "-u", helper, "--require-raw-counts-model",
+                                "--weights", weights, "--h5ad", h5ad, "--output_dir", str(work),
+                                "--lib_range", ",".join(map(str, libraries))], check=True)
+            products = {}
+            for name in _ploidy_refresh_products(libraries):
+                file = work / name
+                products[name] = {"sha256": raw_digest(file, nonempty=True),
+                                  "stamp": persistent_stamp(file)[1:]}
+            if ploidy_refresh_inputs(h5ad, weights, libraries, archive) != inputs:
+                raise ValueError("Ploidy inputs changed while preparing score tables")
+            atomic_json(work / "inference_receipt.json",
+                        {"key": key, "inputs": inputs, "products": products}, create_mode=0o666)
+            work.rename(directory)
+    print(f"Published verified ploidy calls for {len(libraries)} libraries in {directory}", flush=True)
+
+
+def generate_ploidy_refresh_script(args, inputs, directory):
+    helper = core.resolve_process_script("run_ploidy_nn_inference.py")
+    command = ("import sys; sys.path.insert(0, sys.argv[1]); import json; "
+               "from orchestrator_jobs import score_ploidy_refresh; "
+               "score_ploidy_refresh(json.loads(sys.argv[2]), *sys.argv[3:])")
+    body = shlex.join(["python3", "-B", "-u", "-c", command, core.SOFTWARE_BIN, json.dumps(inputs),
+                       helper, str(Path(args.ploidy_nn_weights).absolute()), str(directory)])
+    modules = ("miniforge/3", shlex.quote(args.ploidy_nn_module)) if args.ploidy_nn_module else ()
+    if "score_archive" in inputs:
+        return core._write_identity_sbatch("ploidy_score_import", body, cpus=1, mem="8G", modules=modules)
+    resources = core._RUN_PARAMETERS["project"]["SBATCH_RESOURCES"]["generate_ploidy_nn_script"]
+    return core._write_identity_sbatch("ploidy_nn_refresh", body, cpus=resources["cpus"],
+                                       mem=resources["memory"], modules=modules)
+
+
+def generate_identity_ploidy_refresh_script(args, libraries, scores, key, pin):
+    workers = _identity_validation_workers(libraries, args)
+    helper = core.resolve_process_script("refresh_identity_ploidy.py")
+    body = shlex.join(["python3", "-B", "-u", helper, "--source-root", args.identity_reconciliation_root,
+                       "--expected-release-sha256", pin, "--refresh-ploidy-root", str(scores),
+                       "--refresh-ploidy-key", key, "--demux-root", core.get_demux_mapping_root(),
+                       "--workers", str(workers)])
+    model_min = model_tetraploid_cutoff(args.ploidy_nn_weights)
+    if model_min is not None:
+        body += f" --nn-homotypic-threshold {model_min}"
+    return core._write_identity_sbatch("identity_ploidy_refresh", body, cpus=workers,
+                                      mem=_identity_cohort_memory(libraries, max(64, 8 * workers), 256))
 
 
 def generate_ploidy_nn_script(lib_nums, force, args):
@@ -1889,6 +1982,9 @@ def generate_tetra_refine_script(lib_num, dep_job_ids, force, args):
     ploidy_root = args.ploidy_calls_root if args else core.get_ploidy_calls_root()
     contam_condition = args.refine_contam_condition if args else core.REFINE_CONTAM_CONDITION
     external_min_prob = args.refine_external_ploidy_min_prob if args else core.REFINE_EXTERNAL_PLOIDY_MIN_PROB
+    model_min = score_tetraploid_cutoff(getattr(args, "ploidy_nn_weights", None), ploidy_root)
+    if model_min is not None:
+        external_min_prob = model_min
     demux_prefix = core.get_demux_prefix(lib_num)
     expected_lines = core.get_expected_lines(lib_num)
 
@@ -2003,7 +2099,25 @@ echo "Finished: $(date)"
     return script_path
 
 
-def generate_posthoc_script(lib_num, dep_job_id, force):
+def _rna_cached_audit_command(lib_num, audit_root):
+    resources = core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['generate_posthoc_script']
+    argv = ["python3", "-B", core._identity_helper("identity_reconciliation.py"), "rna-cached-audit",
+            "--library", str(lib_num), "--audit-root", str(audit_root), "--counts-prefix", core.get_demux_prefix(lib_num),
+            "--expected-pool-metadata", core.get_expected_pool_metadata(), "--threads", str(resources['cpus'])]
+    if core.get_allowed_identities():
+        argv.extend(["--allowed-identities", core.get_allowed_identities()])
+    return shlex.join(argv)
+
+
+def generate_rna_cached_audit_script(lib_num, audit_root, dependencies):
+    resources = core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['generate_posthoc_script']
+    return _write_identity_sbatch(
+        f"rna_audit_repair_lib{lib_num}", _rna_cached_audit_command(lib_num, audit_root), dependencies,
+        cpus=resources['cpus'], mem=resources['memory'], time=core.SLURM_TIME,
+        modules=None, commands=("python3", "demux_parallel"))
+
+
+def generate_posthoc_script(lib_num, dep_job_id, force, require_native=False):
     """Generate sbatch script for per-cell scoring and swap audit for one library."""
     job_name = f"posthoc_lib{lib_num}"
     log_dir = os.path.join(core.get_log_dir(), "POSTHOC")
@@ -2035,11 +2149,13 @@ def generate_posthoc_script(lib_num, dep_job_id, force):
     validation_block = "\n".join(val_lines)
 
     skip_block = ""
+    cached_audit = _rna_cached_audit_command(lib_num, audit_root) if require_native else ""
     if not force:
         skip_block = (
             f'if [[ -f "{core.get_call_qc_path(lib_num)}" ]] && '
             f'[[ -f "{core.get_species_qc_path(lib_num)}" ]] && '
             f'[[ -f "{core.get_swap_report_path(lib_num)}" ]]; then\n'
+            f'    {cached_audit}\n'
             f'    echo "✅ POSTHOC outputs already exist for lib{lib_num}"\n'
             f'    echo "Skipping (use --force to rerun)"\n'
             f'    exit 0\n'
@@ -2052,7 +2168,6 @@ def generate_posthoc_script(lib_num, dep_job_id, force):
 
     swap_audit_prepare = core.resolve_process_script("swap_audit_prepare.py")
     swap_audit_summarize = core.resolve_process_script("swap_audit_summarize.py")
-    swap_audit_aggregate = core.resolve_process_script("swap_audit_aggregate.py")
 
     prep_cmd = (
         f'python3 "{swap_audit_prepare}" '
@@ -2107,17 +2222,9 @@ echo "  Started: $(date)"
 echo "  Node: $(hostname)"
 echo "================================================================"
 
-# Validate helper scripts resolved by orchestrator at job-generation time
-for helper in "{swap_audit_prepare}" "{swap_audit_summarize}" "{swap_audit_aggregate}"; do
-    if [[ ! -f "$helper" ]]; then
-        echo "❌ ERROR: Required helper script missing: $helper"
-        exit 1
-    fi
-done
+{skip_block}
 
 {validation_block}
-
-{skip_block}
 
 echo "=== Preparing audit manifest and commands ==="
 echo "Running: {prep_cmd}"
@@ -2148,6 +2255,7 @@ bash "$score_commands"
 
 echo "=== Running demux reuse-count swap audit ==="
 bash "$audit_commands"
+{cached_audit}
 
 echo "=== Summarizing swap audit ==="
 echo "Running: {summarize_cmd}"
@@ -2485,7 +2593,7 @@ def generate_mt_fusion_script(lib_num, dep_job_ids, force, args, prefer_future_r
     spec.loader.exec_module(worker)
     return worker.generate_mt_fusion_script(
         lib_num, dep_job_ids, force, args, prefer_future_refined,
-        context=core._mt_ratio_context())
+        context=core._mt_ratio_context(prefer_future_refined))
 
 
 def generate_mt_population_script(lib_nums, dep_job_ids, force, args):
@@ -2495,10 +2603,10 @@ def generate_mt_population_script(lib_nums, dep_job_ids, force, args):
     worker = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(worker)
     return worker.generate_mt_population_script(
-        lib_nums, dep_job_ids, force, args, context=core._mt_ratio_context())
+        lib_nums, dep_job_ids, force, args, context=core._mt_ratio_context(getattr(args, "_mt_new_release_planned", False)))
 
 
-def _write_identity_sbatch(job_name, body, dep_job_ids, cpus, mem, time, modules, commands):
+def _write_identity_sbatch(job_name, body, dep_job_ids, cpus, mem, time, modules, commands, nodelist=None, partition=None, array=None):
     log_dir = os.path.join(core.get_log_dir(), "IDENTITY_RECONCILIATION")
     script_dir = core.get_script_dir()
     dep_line = core._identity_deps(dep_job_ids)
@@ -2507,27 +2615,35 @@ def _write_identity_sbatch(job_name, body, dep_job_ids, cpus, mem, time, modules
             "miniforge/3", "genomics-base/latest",
             "htslib/1.20", "cellbouncer/dev")
     module_lines = "\n".join(f"module load {module}" for module in modules)
-    command_checks = "\n".join(
-        f"command -v {shlex.quote(command)} >/dev/null"
-        for command in commands)
+    node_line = f"#SBATCH --nodelist={nodelist}" if nodelist else ""
+    array_line = f"#SBATCH --array={array}" if array else ""
+    log_name = f"{job_name}_lib%a_%A" if array else f"{job_name}_%j"
     script = f"""#!/bin/bash
 #SBATCH --job-name={job_name}
-#SBATCH --output={log_dir}/{job_name}_%j.out
-#SBATCH --error={log_dir}/{job_name}_%j.err
-#SBATCH --time={core.SLURM_TIME}
+#SBATCH --output={log_dir}/{log_name}.out
+#SBATCH --error={log_dir}/{log_name}.err
+#SBATCH --time={time or core.SLURM_TIME}
 #SBATCH --cpus-per-task={cpus}
 #SBATCH --mem={mem}
-#SBATCH --partition={core.SLURM_PARTITION}
+#SBATCH --partition={partition or core.SLURM_PARTITION}
 #SBATCH --nodes=1
+{node_line}
 {dep_line}
+{array_line}
 
 set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 module purge
 {module_lines}
 module list 2>&1
-{command_checks}
 export PATH="{core.SOFTWARE_BIN}:$PATH"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+mkdir -p -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}
+TASK_TMP=$(mktemp -d -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}/identity_${{SLURM_JOB_ID:-manual}}.XXXXXX)
+export TMPDIR="$TASK_TMP"
+trap 'rm -rf -- "$TASK_TMP"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 echo "Runtime host: $(hostname)"
 echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
 free -h || true
@@ -2535,7 +2651,8 @@ free -h || true
 """
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(script_dir, exist_ok=True)
-    path = os.path.join(script_dir, f"{job_name}.sbatch")
+    private = tempfile.mkdtemp(prefix=f"{job_name}_", dir=script_dir)
+    path = os.path.join(private, f"{job_name}.sbatch")
     with open(path, "w") as handle:
         handle.write(script)
     os.chmod(path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
@@ -2555,11 +2672,16 @@ test -s "{os.path.join(metadata, 'library_expected_genotypes.tsv')}"
 test -s "{os.path.join(metadata, 'global_biological_lines.tsv')}"
 test -s "{os.path.join(metadata, 'global_donors.tsv')}"
 echo "IDENTITY_METADATA: deployed NoMito nuclear-panel distinguishability context"
-"{panel_utility}" --vcf "{core.VCF_SOURCE_PATHS['interindiv_20M']}" --output "{distinguishability}"
+if [[ {1 if args.force else 0} -eq 1 || ! -s "{distinguishability}" || "{core.VCF_SOURCE_PATHS['interindiv_20M']}" -nt "{distinguishability}" ]]; then
+    "{panel_utility}" --vcf "{core.VCF_SOURCE_PATHS['interindiv_20M']}" --output "{distinguishability}"
+else
+    echo "Reusing existing NoMito panel distinguishability: {distinguishability}"
+fi
 test -s "{distinguishability}"
 '''
     return core._write_identity_sbatch(
-        "identity_metadata", body, dep_job_ids, cpus=1, mem="4G")
+        "identity_metadata", body, dep_job_ids, cpus=1, mem="4G",
+        commands=("python3", "nuclear_panel_distinguishability"))
 
 
 def generate_identity_candidates_script(lib_num, args, dep_job_ids):
@@ -2574,21 +2696,49 @@ def generate_identity_candidates_script(lib_num, args, dep_job_ids):
     job_out = os.path.join(out, ".per_library", f"lib{lib_num}")
     helper = core._identity_helper("identity_reconciliation.py")
     refined_arg = f'--refined-root "{core.TETRA_REFINE_ROOT}"' if core.TETRA_REFINE_ROOT else ""
+    atac_arg = (" --require-atac-audits --atac-nominations-root " + shlex.quote(core.get_identity_atac_refresh_root(args))
+                if args.identity_evidence_mode == "rna-atac" else "")
+    model_min = score_tetraploid_cutoff(getattr(args, "ploidy_nn_weights", None), core.PLOIDY_CALLS_ROOT)
+    nn_arg = "" if model_min is None else f" --nn-homotypic-threshold {model_min}"
+    binding = f"lib{lib_num}.atac_audit_inputs.json"
+    if atac_arg:
+        publish_binding = f"""python3 - <<'PY_BINDING'
+import sys
+sys.path.insert(0, {core.SOFTWARE_BIN!r})
+from identity_reconciliation import publish_candidate_audit_binding
+publish_candidate_audit_binding({job_out!r}, {out!r}, {lib_num})
+PY_BINDING"""
+    else:
+        publish_binding = f'rm -f -- "{out}/{binding}" "{job_out}/{binding}"'
     body = f"""mkdir -p "{out}" "{job_out}"
 echo "IDENTITY_CANDIDATES lib{lib_num}: sparse hypotheses only; no ambient-RNA inputs"
-python3 "{helper}" candidates --libraries {lib_num} --demux-root "{core.get_demux_mapping_root()}" --audit-root "{args.identity_audit_root}" {refined_arg} --nn-root "{core.PLOIDY_CALLS_ROOT}" --metadata-root "{core.get_identity_subdir(args, 'metadata')}" --output-root "{job_out}" --top-k {args.identity_candidate_top_k} --max-candidates {args.identity_max_candidates}
+python3 "{helper}" candidates --libraries {lib_num} --demux-root "{core.get_demux_mapping_root()}" --audit-root "{args.identity_audit_root}" {refined_arg} --nn-root "{core.PLOIDY_CALLS_ROOT}" --metadata-root "{core.get_identity_subdir(args, 'metadata')}" --output-root "{job_out}" --top-k {args.identity_candidate_top_k} --max-candidates {args.identity_max_candidates}{atac_arg}{nn_arg}
 
 # Publish only this library's products into the canonical shared candidate root.
 # The helper's all-library event summary remains isolated for the aggregate job.
 for f in "{job_out}"/lib{lib_num}.*; do
     [[ -e "$f" ]] || continue
-    mv -f "$f" "{out}/"
+    [[ "$f" == "{job_out}/{binding}" ]] && continue
+    destination="{out}/$(basename -- "$f")"
+    if [[ -f "$destination" ]] && python3 - "$f" "$destination" <<'PY'
+import sys
+sys.path.insert(0, {core.SOFTWARE_BIN!r})
+from orchestrator_workers import same_reduced_table
+sys.exit(0 if same_reduced_table(sys.argv[1], sys.argv[2]) else 1)
+PY
+    then
+        rm -f -- "$f"
+    else
+        mv -f -- "$f" "$destination"
+    fi
 done
 test -s "{core.get_identity_candidate_path(lib_num, args)}"
+{publish_binding}
 """
     return core._write_identity_sbatch(
         f"identity_candidates_lib{lib_num}", body, dep_job_ids,
-        cpus=1, mem="12G")
+        cpus=1, mem="12G", modules=("miniforge/3", "genomics-base/latest"),
+        commands=("python3",))
 
 
 def generate_identity_candidates_aggregate_script(lib_nums, args, dep_job_ids):
@@ -2620,7 +2770,7 @@ test -s "{final_path}"
 """
     return core._write_identity_sbatch(
         "identity_candidates_aggregate", body, dep_job_ids,
-        cpus=1, mem="2G", time="1:00:00")
+        cpus=1, mem="2G")
 
 
 def generate_identity_doublet_context_script(lib_nums, args, dep_job_ids):
@@ -2636,28 +2786,57 @@ python3 "{helper}" doublet-context --libraries {libs} --metadata-root "{core.get
         "identity_doublet_context", body, dep_job_ids, cpus=1, mem="4G")
 
 
+def _identity_score_reuse_shell(candidates, scores, columns, folds_path=None, folds=None, evidence_paths=(), reuse_action="exit 0", fold_evidence_paths=()):
+    module_dir = core.SOFTWARE_BIN
+    return f'''if python3 - <<'PY'
+import sys
+sys.path.insert(0, {module_dir!r})
+from orchestrator_workers import identity_scores_cover_candidates
+sys.exit(0 if identity_scores_cover_candidates({candidates!r}, {scores!r}, {columns!r}, {folds_path!r}, {folds!r}, {evidence_paths!r}, fold_evidence_paths={fold_evidence_paths!r}) else 1)
+PY
+then
+  echo "Reusing complete candidate-keyed scores: {scores}"
+  {reuse_action}
+fi'''
+
+
 def generate_identity_nuclear_script(lib_num, args, dep_job_ids):
     outdir = core.get_identity_subdir(args, "nuclear")
     prefix = core.get_demux_prefix(lib_num)
     cand = core.get_identity_candidate_path(lib_num, args)
     score = core.get_identity_nuclear_score_path(lib_num, args)
     folds = os.path.join(outdir, f"lib{lib_num}.identity_site_fold_scores.tsv.gz")
+    competition_fits = os.path.join(outdir, f"lib{lib_num}.ambient_candidate_fits.tsv")
     cmd = (
         f'"{os.path.join(core.SOFTWARE_BIN, "tetra_score_calls")}" '
         f'--counts "{prefix}.counts" --samples "{prefix}.samples" --assignments "{prefix}.assignments" '
         f'--candidate_manifest "{cand}" --output "{score}" --site-fold-output "{folds}" '
+        f'--candidate-competition-fits "{competition_fits}" '
         f'--pileup-sites "{prefix}.pileup_sites.tsv.gz" --pileup-observations "{prefix}.pileup_obs.tsv.gz" '
         f'--pileup-molecules "{prefix}.pileup_molecules.tsv.gz" '
-        f'--site-folds {args.identity_site_folds}')
+        f'--site-folds {args.identity_site_folds} '
+        f'--candidate-axis-memory-mb {args.identity_assessment_memory_mb} "${{score_mode[@]}}"')
+    reuse = "" if args.force else _identity_score_reuse_shell(
+        cand, score, ('log_likelihood', 'score_status'), folds, args.identity_site_folds,
+        evidence_paths=(prefix + '.counts', prefix + '.samples'),
+        fold_evidence_paths=tuple(prefix + suffix for suffix in (
+            '.pileup_sites.tsv.gz', '.pileup_obs.tsv.gz', '.pileup_molecules.tsv.gz')) + (competition_fits,))
+    reuse_counts = "" if args.force else _identity_score_reuse_shell(
+        cand, score, ('log_likelihood', 'score_status'),
+        evidence_paths=(prefix + '.counts', prefix + '.samples'),
+        reuse_action="score_mode=(--site-fold-only)")
     body = f'''mkdir -p "{outdir}"
+{reuse}
+score_mode=()
+{reuse_counts}
 echo "NUCLEAR_IDENTITY_SCORE lib{lib_num}: reconciliation hypothesis likelihoods and site folds"
-echo "Pair probabilities are deliberately deferred until reconciliation nominates an exact swap."
+echo "Candidate likelihoods support nomination; Brier assessments are computed for every cell."
 {cmd}
 test -s "{score}"
 '''
     return core._write_identity_sbatch(
         f"identity_nuclear_lib{lib_num}", body, dep_job_ids,
-        cpus=1, mem="32G")
+        cpus=1, mem=args.identity_assessment_memory, commands=("python3", "tetra_score_calls"))
 
 
 def _write_candidate_axis_sbatch(job_name, body, args, dep_job_ids, logical_dependencies, cpus, mem, modules, commands):
@@ -2666,11 +2845,6 @@ def _write_candidate_axis_sbatch(job_name, body, args, dep_job_ids, logical_depe
     dependency = core._identity_deps(dep_job_ids)
     logical = ",".join(logical_dependencies or ()) or "NONE"
     module_lines = "\n".join(f"module load {name}" for name in modules)
-    command_lines = "\n".join(
-        f"command -v {name} >/dev/null" for name in commands)
-    python_check = (
-        "python3 -c 'import argparse,csv,gzip,math,pathlib'"
-        if "python3" in commands else "")
     script = f'''#!/bin/bash
 #SBATCH --job-name={job_name}
 #SBATCH --output={paths["logs"]}/{job_name}_%j.out
@@ -2690,13 +2864,13 @@ export LANG=C
 module purge
 {module_lines}
 module list
-{command_lines}
-{python_check}
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 echo "Runtime host: $(hostname)"
 echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
 {body}
 '''
-    path = os.path.join(paths["logs"], f"{job_name}.sbatch")
+    directory = tempfile.mkdtemp(prefix=f"{job_name}_", dir=paths["logs"])
+    path = os.path.join(directory, f"{job_name}.sbatch")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(script)
     os.chmod(
@@ -2718,31 +2892,8 @@ def generate_identity_candidate_axis_pairs_script(lib_num, args, dep_job_ids):
     helper = core._identity_helper("identity_reconciliation.py")
     prefix = core.get_demux_prefix(lib_num)
     parameters = core._candidate_axis_frozen_parameters(args, lib_num)
-    frozen_v3_lines = []
-    for option, path in (
-            ("frozen-v3-probability",
-             core.get_identity_probability_path(lib_num, args)),
-            ("frozen-v3-provenance",
-             core.get_identity_probability_provenance_path(lib_num, args))):
-        if os.path.isfile(path):
-            frozen_v3_lines.append(
-                f"  --{option} {shlex.quote(path)} \\")
-    frozen_v3 = "\n".join(frozen_v3_lines)
-    if frozen_v3:
-        frozen_v3 += "\n"
-    validation = os.path.join(
-        core.get_identity_subdir(args, "validation"), "validation_summary.tsv")
-    v6_source = core._identity_helper("identity_probability_aggregate.py")
-    frozen_v6 = ""
-    if args.identity_candidate_axis_v6_3_root:
-        v6_root = os.path.abspath(args.identity_candidate_axis_v6_3_root)
-        v6_cell = os.path.join(v6_root, "cell_swap_identity_scores.tsv.gz")
-        v6_review = os.path.join(v6_root, "review_only_identity_scores.tsv.gz")
-        if os.path.isfile(v6_cell) and os.path.isfile(v6_review):
-            frozen_v6 = (
-                f' --frozen-v6-3-cell {shlex.quote(v6_cell)}'
-                f' --frozen-v6-3-review-only {shlex.quote(v6_review)}'
-            )
+    from identity_job_contracts import decision_validation_path
+    validation = str(decision_validation_path(args.identity_reconciliation_root))
     targeted = ""
     if args.identity_candidate_axis_event_id:
         targeted = (
@@ -2759,15 +2910,19 @@ python3 -B {shlex.quote(helper)} candidate-axis-pairs \\
   --samples {shlex.quote(prefix + ".samples")} \\
   --pileup-sites {shlex.quote(prefix + ".pileup_sites.tsv.gz")} \\
   --pileup-observations {shlex.quote(prefix + ".pileup_obs.tsv.gz")} \\
-{frozen_v3}  --v6-3-source {shlex.quote(v6_source)} \\
+  --error-ref {parameters["error_ref"]} \\
+  --error-alt {parameters["error_alt"]} \\
   --min-evidence {parameters["min_evidence"]} \\
   --min-evidence-source {shlex.quote(parameters["min_evidence_source"])} \\
-  --poor-fit-residual {parameters["poor_fit_residual"]}{targeted}{frozen_v6}
+  --poor-fit-residual {parameters["poor_fit_residual"]}{targeted}
 test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pair_source_audit.tsv"))}
 test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pairs.tsv.gz"))}
 test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pair_exclusions.tsv.gz"))}
 test -s {shlex.quote(os.path.join(paths["pairs"], f"lib{lib_num}.candidate_axis_pair_summary.tsv"))}
 '''
+    from identity_job_contracts import candidate_spec, wrap
+    contract = candidate_spec(core, args, "pairs", [lib_num])
+    body = wrap(body, contract, core._identity_helper("identity_job_contracts.py"))
     return core._write_candidate_axis_sbatch(
         f"IDENTITY_CANDIDATE_AXIS_PAIRS_lib{lib_num}", body, args, dep_job_ids,
         cpus=1, mem="4G")
@@ -2790,7 +2945,8 @@ def generate_identity_candidate_axis_score_script(lib_num, args, dep_job_ids):
     body = f'''mkdir -p {shlex.quote(paths["scorer"])}
 test -s {shlex.quote(pair_manifest)}
 test -s {shlex.quote(pair_summary)}
-temp_parent="${{SLURM_TMPDIR:-/dev/shm}}"
+temp_parent={shlex.quote(os.path.join(paths['root'], 'tmp'))}
+mkdir -p -- "$temp_parent"
 if [[ "$temp_parent" != /* || ! -d "$temp_parent" || ! -w "$temp_parent" ]]; then
   echo "ERROR: candidate-axis temp parent must be an absolute writable directory: $temp_parent" >&2
   exit 1
@@ -2844,6 +3000,9 @@ python3 -B {shlex.quote(aggregate_helper)} score-provenance \\
 test -s {shlex.quote(raw_output)}
 test -s {shlex.quote(provenance)}
 '''
+    from identity_job_contracts import candidate_spec, wrap
+    contract = candidate_spec(core, args, "score", [lib_num])
+    body = wrap(body, contract, core._identity_helper("identity_job_contracts.py"))
     return core._write_candidate_axis_sbatch(
         f"IDENTITY_CANDIDATE_AXIS_SCORE_lib{lib_num}", body, args, dep_job_ids,
         logical_dependencies=(f"IDENTITY_CANDIDATE_AXIS_PAIRS_lib{lib_num}",),
@@ -2857,13 +3016,6 @@ test -s {shlex.quote(provenance)}
 def generate_identity_candidate_axis_aggregate_script(lib_nums, args, dep_job_ids):
     paths = core._candidate_axis_paths(args)
     helper = core._identity_helper("identity_candidate_axis_aggregate.py")
-    v6_arg = ""
-    if args.identity_candidate_axis_v6_3_root:
-        v6_root = os.path.abspath(args.identity_candidate_axis_v6_3_root)
-        if all(os.path.isfile(os.path.join(v6_root, name)) for name in (
-                "cell_swap_identity_scores.tsv.gz",
-                "review_only_identity_scores.tsv.gz")):
-            v6_arg = " --v6-3-root " + shlex.quote(v6_root)
     targeted = ""
     if args.identity_candidate_axis_event_id:
         targeted = (
@@ -2876,7 +3028,7 @@ def generate_identity_candidate_axis_aggregate_script(lib_nums, args, dep_job_id
   --libraries {libraries} \\
   --pair-root {shlex.quote(paths["pairs"])} \\
   --score-root {shlex.quote(paths["scorer"])} \\
-  --output-root {shlex.quote(paths["aggregate"])}{targeted}{v6_arg}
+  --output-root {shlex.quote(paths["aggregate"])}{targeted}
 for output in \\
   candidate_axis_cell_scores.tsv.gz \\
   candidate_axis_event_summary.tsv \\
@@ -2890,6 +3042,11 @@ for output in \\
   test -s {shlex.quote(paths["aggregate"])}"/$output"
 done
 '''
+    from identity_job_contracts import candidate_spec, wrap
+    contract = candidate_spec(core, args, "aggregate", lib_nums)
+    if getattr(args,"_candidate_axis_pin",None):
+        contract["pin_view"]=args._candidate_axis_pin
+    body = wrap(body, contract, core._identity_helper("identity_job_contracts.py"))
     return core._write_candidate_axis_sbatch(
         "IDENTITY_CANDIDATE_AXIS_AGGREGATE", body, args, dep_job_ids,
         logical_dependencies=tuple(
@@ -2897,6 +3054,70 @@ done
             + [f"IDENTITY_CANDIDATE_AXIS_SCORE_lib{value}" for value in lib_nums]
         ),
         cpus=1, mem="4G")
+
+
+def _mt_recovery_inputs(lib_num, args):
+    bam = Path(core.get_bam_path(lib_num) or os.path.join(core.get_lib_dir(lib_num), "gex.bam"))
+    indexes = [Path(str(bam) + suffix) for suffix in (".bai", ".csi")]
+    indexes.extend(bam.with_suffix(suffix) for suffix in (".bai", ".csi"))
+    index = next((p for p in indexes if p.is_file()), indexes[0])
+    return [bam, Path(args.mt_panel), Path(args.mt_site_manifest), Path(args.mt_haplotype_pairwise)], index
+
+
+def plan_required_mt_recovery(lib_nums, args):
+    """Decide exactly which MT scorers the reconciliation needs before any submission."""
+    from orchestrator_workers import reusable_native_mt, require_mt_repairable_audit, _audited_file_stamp
+    from concurrent.futures import ThreadPoolExecutor
+    from mt_pairwise_contract import capture_policy_record
+    repairs, rebind = [], []
+    binary = Path(core.SOFTWARE_BIN) / "mt_identity_score"
+
+    def check(n):
+        candidate = Path(core.get_identity_candidate_path(n, args))
+        score = Path(core.get_mt_identity_score_path(n, args))
+        inputs, index = _mt_recovery_inputs(n, args)
+        if not candidate.is_file():
+            raise ValueError(f"lib{n}: required MT candidate menu missing: {candidate}")
+        ready = reusable_native_mt(n, candidate, score, inputs, index, binary, record=bool(args.submit))
+        if not ready:
+            missing = [str(p) for p in (*inputs, index) if not core.check_file_exists(str(p))]
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                missing.append(str(binary))
+            if missing:
+                raise ValueError(f"lib{n}: required native MT scores need repair; producer inputs missing: {', '.join(missing)}")
+        bind = False
+        if args.identity_evidence_mode == "rna-atac":
+            # A missing or replaced MT artifact changes only its stamp. The
+            # existing parent, RNA fits/folds and ATAC scores must still verify.
+            root = Path(args.identity_reconciliation_root)
+            receipt = root / "audit_provenance" / f"lib{n}.scores.json"
+            try:
+                stamp = _audited_file_stamp(score) if score.is_file() else None
+                audited = json.loads(receipt.read_text())
+                published = audited["outputs"]["mt/{lib}.mt_identity_scores.tsv.gz"]
+                if (not ready or stamp != published or "mt_capture_provenance" not in audited
+                        or capture_policy_record(candidate, score) != audited["mt_capture_provenance"]):
+                    require_mt_repairable_audit(root, core.get_identity_atac_refresh_root(args), n)
+                    bind = True
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise ValueError(f"lib{n}: required MT recovery cannot authenticate the other audited scores: {exc}") from exc
+        return n, ready, bind
+
+    # Historical native tables without a capture-policy marker may need an
+    # indexed chrM check. Each native inspector uses one thread and no score
+    # calculations. Later checks use the verified source stamps.
+    workers = min(len(lib_nums), max(1, getattr(args, "identity_validation_workers", 8)))
+    if os.environ.get("SLURM_CPUS_PER_TASK", "").isdigit():
+        workers = min(workers, max(1, int(os.environ["SLURM_CPUS_PER_TASK"])))
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for n, ready, bind in pool.map(check, lib_nums):
+            if not ready:
+                repairs.append(n)
+            if bind:
+                rebind.append(n)
+    args._identity_mt_repairs = repairs
+    args._identity_mt_rebind = rebind
+    return repairs
 
 
 def generate_identity_mt_script(lib_num, args, dep_job_ids):
@@ -2913,7 +3134,31 @@ def generate_identity_mt_script(lib_num, args, dep_job_ids):
         f'--library_id "lib{lib_num}" --site_manifest "{args.mt_site_manifest}" '
         f'--haplotype_groups "{args.mt_haplotype_groups}" --haplotype_pairwise "{args.mt_haplotype_pairwise}" '
         f'--output_prefix "{outprefix}" --threads "${{SLURM_CPUS_PER_TASK}}"')
+    mt_inputs, index = _mt_recovery_inputs(lib_num, args)
+    check = f'''check_mt_score() {{
+python3 -B - <<'PY_MT_SCORE'
+import sys
+sys.path.insert(0, {core.SOFTWARE_BIN!r})
+from orchestrator_workers import reusable_native_mt
+sys.exit(0 if reusable_native_mt({lib_num}, {cand!r}, {score!r}, {list(map(str, mt_inputs))!r}, {str(index)!r}, {binary!r}, record=True) else 1)
+PY_MT_SCORE
+}}'''
+    reuse = ""
+    if not args.force:
+        reuse = f'''if check_mt_score
+then
+  echo "Reusing verified native MT scores: {score}"
+  exit 0
+fi'''
+    verify_output = f'test -s "{score}"'
+    if args.identity_require_mt:
+        verify_output = f'''if ! check_mt_score; then
+  echo "ERROR: lib{lib_num}: freshly written MT score failed native evidence or candidate validation: {score}" >&2
+  exit 1
+fi'''
     body = f'''mkdir -p "{outdir}"
+{check}
+{reuse}
 required={required}
 missing=0
 for f in "{binary}" "{bam}" "{args.mt_panel}" "{args.mt_site_manifest}" "{args.mt_haplotype_pairwise}"; do
@@ -2926,124 +3171,205 @@ if [[ "$missing" -ne 0 ]]; then
 fi
 echo "MT_IDENTITY_SCORE lib{lib_num}: one RNA chrM pass; ambient RNA is not an input"
 {cmd}
-test -s "{score}"
+{verify_output}
 '''
     return core._write_identity_sbatch(
         f"identity_mt_lib{lib_num}", body, dep_job_ids,
-        cpus=4, mem=args.identity_mt_memory, time="1-00:00:00")
+        cpus=4, mem=args.identity_mt_memory, commands=("python3",))
 
 
 def generate_identity_atac_script(lib_num, args, dep_job_ids):
-    outdir = core.get_identity_subdir(args, "atac")
-    cand = core.get_identity_candidate_path(lib_num, args)
-    final_score = core.get_atac_identity_score_path(lib_num, args)
-    optional = core._identity_helper("identity_reconciliation.py")
     if args.identity_evidence_mode == "rna":
+        outdir = core.get_identity_subdir(args, "atac")
+        cand = core.get_identity_candidate_path(lib_num, args)
+        final_score = core.get_atac_identity_score_path(lib_num, args)
+        optional = core._identity_helper("identity_reconciliation.py")
         body = f'''mkdir -p "{outdir}"
 python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_NOT_REQUESTED --output "{final_score}"
 '''
-        return core._write_identity_sbatch(f"identity_atac_not_requested_lib{lib_num}", body, dep_job_ids, cpus=1, mem="2G", time="1:00:00")
+        return core._write_identity_sbatch(f"identity_atac_not_requested_lib{lib_num}", body, dep_job_ids, cpus=1, mem="2G")
 
-    atac_bam = core.get_identity_atac_bam(lib_num, args)
-    atac_panel = args.atac_panel or ""
-    demux_prefix = core.get_demux_prefix(lib_num)
-    count_prefix = os.path.join(outdir, f"lib{lib_num}.atac_count")
-    raw_score = os.path.join(outdir, f"lib{lib_num}.atac_identity_scores.raw.tsv.gz")
-    qc = count_prefix + ".atac_qc.tsv"
-    explicit_map = core._identity_expand_path(args.atac_barcode_map, lib_num) if args.atac_barcode_map else ""
-    auto_map = ""
-    rna_w = ""
-    atac_w = ""
-    if not explicit_map and args.rna_barcode_whitelist and args.atac_barcode_whitelist:
-        auto_map = os.path.join(outdir, f"lib{lib_num}.atac_to_rna_barcodes.tsv")
-        rna_w = core._identity_expand_path(args.rna_barcode_whitelist, lib_num)
-        atac_w = core._identity_expand_path(args.atac_barcode_whitelist, lib_num)
+    # The historical entry point returns a single Slurm script. Produce the
+    # same public per-candidate score via the current template-aware phases.
+    return generate_identity_atac_evidence_script(lib_num, args, "all", dep_job_ids)
 
-    main_panel = core.VCF_SOURCE_PATHS["interindiv_20M"]
-    rna_bam = core.get_bam_path(lib_num) or os.path.join(core.get_lib_dir(lib_num), "gex.bam")
-    filtered = core.get_filtered_barcodes(lib_num)
-    demux = os.path.join(core.SOFTWARE_BIN, "demux_parallel")
-    scorer = os.path.join(core.SOFTWARE_BIN, "tetra_score_calls")
-    finalizer = core._identity_helper("identity_reconciliation.py")
-    het_arg = f'--atac_het_vcf "{args.atac_het_panel}"' if args.atac_het_panel else ""
-    base_cmd = (
-        f'"{demux}" -b "{rna_bam}" -o "{count_prefix}" --vcf "{main_panel}" -f '
-        f'--barcodes "{filtered}" --atac_bam "{atac_bam}" --atac_vcf "{atac_panel}" '
-        f'{het_arg} --reuse_counts --skip_assignment -t "${{SLURM_CPUS_PER_TASK}}"'
-    )
-    direct_or_mapped = ""
-    final_map_arg = ""
-    if explicit_map:
-        final_map_arg = f'--barcode-map "{explicit_map}"'
-        direct_or_mapped = f'''if [[ ! -s "{explicit_map}" ]]; then
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_UNAVAILABLE --output "{final_score}"
-    exit 0
-fi
-if ! {base_cmd} --atac_barcode_map "{explicit_map}"; then
-    echo "ERROR: demux_parallel failed while counting requested ATAC evidence for lib{lib_num}" >&2
-    exit 1
-fi'''
-    elif auto_map:
-        final_map_arg = f'--barcode-map "{auto_map}"'
-        direct_or_mapped = f'''# Auto mode: try the expected direct RNA barcode namespace first. If that
-# overlap is inadequate, deterministically construct the paired-whitelist map
-# and retry in mapped mode. A final counting failure is a failed job.
-if ! {base_cmd}; then
-    rm -f "{count_prefix}.atac.counts" "{qc}"
-    if [[ ! -s "{rna_w}" || ! -s "{atac_w}" ]] || \\
-       ! python3 "{core._identity_helper("identity_reconciliation.py")}" atac-barcode-map --rna-whitelist "{rna_w}" --atac-whitelist "{atac_w}" --output "{auto_map}"; then
-        python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_UNAVAILABLE --output "{final_score}"
-        exit 0
-    fi
-    if ! {base_cmd} --atac_barcode_map "{auto_map}"; then
-        echo "ERROR: demux_parallel failed while counting mapped ATAC evidence for lib{lib_num}" >&2
-        exit 1
-    fi
-fi'''
+
+def schedule_identity_occupancy_audit(libraries, args):
+    """Report heterotypic pair evidence and diploid culture origins from existing decisions."""
+    helper = core._identity_helper("identity_occupancy_audit.py")
+    decisions = Path(core.get_identity_subdir(args, "decisions"))
+    required = [helper, decisions / "reconciliation_manifest.json", decisions / "diploid_origin_summary.tsv",
+                decisions / "fusion_culture_composition.tsv",
+                *(decisions / f"lib{lib}.reconciled_cells.tsv.gz" for lib in libraries)]
+    missing = [str(path) for path in required if not core.check_file_exists(path)]
+    if missing:
+        raise ValueError("IDENTITY_OCCUPANCY_AUDIT missing inputs: " + ", ".join(missing))
+
+    output = Path(core.get_identity_subdir(args, "occupancy_audit"))
+    if set(libraries) != set(core.ALL_LIBRARIES):
+        output /= "subset_" + "_".join(str(lib) for lib in sorted(libraries))
+    cmd = ["python3", "-B", helper,
+           "--identity-root", os.path.abspath(args.identity_reconciliation_root),
+           "--output-root", str(output), "--libraries", *map(str, libraries)]
+    script = core._write_identity_sbatch(
+        "identity_occupancy_audit", shlex.join(cmd), cpus=1, mem="8G",
+        time=args.time, modules=("miniforge/3", "genomics-base/latest"))
+    if args.submit:
+        job = core.submit_job(script)
+        print(f"  IDENTITY_OCCUPANCY_AUDIT: job {job}")
     else:
-        direct_or_mapped = f'''if ! {base_cmd}; then
-    echo "ERROR: demux_parallel failed while counting requested ATAC evidence for lib{lib_num}" >&2
-    exit 1
-fi'''
-
-    body = f'''mkdir -p "{outdir}"
-if [[ -z "{atac_panel}" || ! -s "{atac_bam}" || ! -s "{main_panel}" || ! -s "{filtered}" ]]; then
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_UNAVAILABLE --output "{final_score}"
-    exit 0
-fi
-ln -sfn "{demux_prefix}.counts" "{count_prefix}.counts"
-ln -sfn "{demux_prefix}.samples" "{count_prefix}.samples"
-{direct_or_mapped}
-if ! "{scorer}" --counts "{count_prefix}.atac.counts" --samples "{demux_prefix}.samples" --assignments "{demux_prefix}.assignments" --candidate_manifest "{cand}" --score-prefix atac --output "{raw_score}"; then
-    python3 "{optional}" optional-status --candidate-manifest "{cand}" --modality atac --status ATAC_INSUFFICIENT --output "{final_score}"
-    exit 0
-fi
-python3 "{finalizer}" atac-finalize --scores "{raw_score}" --qc "{qc}" --output "{final_score}" {final_map_arg}
-test -s "{final_score}"
-'''
-    return core._write_identity_sbatch(f"identity_atac_lib{lib_num}", body, dep_job_ids, cpus=8, mem="64G", time="1-00:00:00")
+        print(f"  IDENTITY_OCCUPANCY_AUDIT dry run: {script}")
+    print(f"  Report: {output / 'occupancy_case_and_diploid_origins.zip'}")
 
 
-def generate_identity_reconcile_script(lib_nums, args, dep_job_ids):
+def record_identity_recovery(args, first_job, submissions):
+    """Attach accepted prologue IDs to the one status command for this recovery."""
+    from identity_chain_timing import accepted, save
+    directory = Path(core.get_identity_subdir(args, "timing")) / str(first_job)
+    path = directory / "submitted.json"
+    stages = json.loads(path.read_text()) if path.exists() else {}
+    if not stages:
+        save(directory, "journal", str(Path(core.AGGREGATE_ROOT) / "identity_evidence_dispatches"))
+        print(f"  Chain timing: orchestrate_tetraploid_swap.py --identity-chain-status {shlex.quote(str(directory))}")
+    for stage, job, script in submissions:
+        accepted(directory, job, script)
+        stages[stage] = str(job)
+    save(directory, "submitted", stages)
+
+
+def schedule_identity_reconciliation_recovery(lib_nums, args, generated, include_final_evidence=False):
+    """Refresh decisions and optionally continue the evidence tail in one launch."""
+    if args.submit and include_final_evidence:
+        from identity_submission import recovery_admission, recovery_request_keys
+        key, current_key = recovery_request_keys(lib_nums, args, core.RUN_PARAMETERS_PATH, core._RUN_PARAMETERS)
+        directory = Path(core.get_identity_subdir(args, "timing")) / "admissions"
+        with recovery_admission(directory, key, getattr(args, "_identity_mt_repairs", ()),
+                                core.AGGREGATE_ROOT, request_v2=current_key) as admission:
+            return _queue_identity_recovery(lib_nums, args, generated, include_final_evidence, admission)
+    return _queue_identity_recovery(lib_nums, args, generated, include_final_evidence, None)
+
+
+def _queue_identity_recovery(lib_nums, args, generated, include_final_evidence, admission):
+    def queue(stage, build):
+        if admission:
+            prior = admission.state["stages"].get(stage)
+            if prior:
+                return prior
+            admission.stage = stage
+        script = build()
+        return (core.submit_job(script) if args.submit else None), script
+
+    if admission and "IDENTITY_RECONCILE" in admission.state["stages"]:
+        first = admission.state["stages"]["IDENTITY_RECONCILE"][0]
+        status = Path(core.get_identity_subdir(args, "timing")) / first
+        print(f"  Reattaching accepted jobs: orchestrate_tetraploid_swap.py --identity-chain-status {shlex.quote(str(status))}")
+    steps = [
+        ("IDENTITY_RECONCILE", core.generate_identity_reconcile_script),
+        ("IDENTITY_VALIDATE", core.generate_identity_validate_script),
+    ]
+    if include_final_evidence:
+        steps.append(("IDENTITY_FINAL_EVIDENCE", core.generate_identity_final_evidence_planner_script))
+    job_ids = {}
+    mt_jobs = []
+    repairs = set(getattr(args, "_identity_mt_repairs", ()))
+    if admission:
+        repairs.update(int(stage.removeprefix("MT_IDENTITY_SCORE_lib")) for stage in admission.state["stages"]
+                       if stage.startswith("MT_IDENTITY_SCORE_lib"))
+    for n in sorted(repairs):
+        stage = f"MT_IDENTITY_SCORE_lib{n}"
+        job, script = queue(stage, lambda: core.generate_identity_mt_script(n, args))
+        generated.append(("MT_IDENTITY_SCORE", f"lib{n}", script))
+        job_ids[stage] = job
+        if job:
+            mt_jobs.append((stage, job, script))
+            print(f"  MT_IDENTITY_SCORE lib{n}: job {job}")
+    dependencies = [job for _, job, _ in mt_jobs]
+    for stage, builder in steps:
+        if admission:
+            dependencies = [job for job in dependencies if job not in admission.completed]
+        job, script = queue(stage, lambda: builder(lib_nums, args, dep_job_ids=dependencies or None))
+        generated.append((stage, "selected_libraries", script))
+        job_ids[stage] = job
+        dependencies = [job] if job else []
+        if job:
+            print(f"  {stage}: job {job}")
+            if include_final_evidence:
+                rows = [(stage, job, script)]
+                if stage == "IDENTITY_RECONCILE":
+                    rows.extend(mt_jobs)
+                record_identity_recovery(args, job_ids["IDENTITY_RECONCILE"], rows)
+    return job_ids
+
+
+def _audited_stage_shell(lib_nums, args, stage, publish=False):
+    if args.identity_evidence_mode != "rna-atac":
+        return ""
+    helper = "record_audited_identity_stage" if publish else "require_audited_identity_stage"
+    root = os.path.abspath(args.identity_reconciliation_root)
+    atac = core.get_identity_atac_refresh_root(args)
+    repair = ""
+    if not publish and stage == "scores" and getattr(args, "_identity_mt_rebind", ()):
+        repair = f"""from orchestrator_workers import bind_repaired_mt_score
+for n in {list(args._identity_mt_rebind)!r}:
+    bind_repaired_mt_score({root!r}, {atac!r}, n)
+"""
+    return f"""python3 -B - <<'PY_STAGE'
+import sys
+sys.path.insert(0, {core.SOFTWARE_BIN!r})
+from orchestrator_workers import {helper}
+{repair}for lib_num in {list(lib_nums)!r}:
+    {helper}({root!r}, {atac!r}, lib_num, {stage!r})
+PY_STAGE"""
+
+
+def _identity_cohort_memory(libraries, minimum_gib, full_cohort_gib):
+    # These jobs keep cell tables from multiple libraries resident. Budget for
+    # the selected share of the 40-library cohort, retaining each stage's floor.
+    requested_gib = math.ceil(len(libraries) * full_cohort_gib / 40)
+    return f"{max(minimum_gib, requested_gib)}G"
+
+
+def generate_identity_reconcile_script(lib_nums, args, dep_job_ids, scores_generated=False):
     helper = core._identity_helper("identity_reconciliation.py")
+    workers = min(getattr(args, "identity_reconcile_workers", 16), len(lib_nums))
+    if workers < 1:
+        raise ValueError("--identity-reconcile-workers must be positive and requires a nonempty library selection")
     libs = " ".join(str(x) for x in lib_nums)
     decisions = core.get_identity_subdir(args, "decisions")
     reports = core.get_identity_subdir(args, "reports")
-    auto = "--auto-apply" if args.identity_auto_apply else ""
+    auto = "--auto-apply" if args.identity_auto_apply else "--review-only"
+    model_min = score_tetraploid_cutoff(getattr(args, "ploidy_nn_weights", None), core.PLOIDY_CALLS_ROOT)
+    if model_min is not None:
+        auto += f" --nn-homotypic-threshold {model_min}"
+    if getattr(args, "force", False):
+        auto += " --rebuild"
+    if getattr(args, "identity_require_mt", False):
+        auto += " --require-mt"
     atac_arg = (
         f'--atac-root "{core.get_identity_subdir(args, "atac")}" '
         if args.identity_evidence_mode == "rna-atac" else ""
     )
     body = f'''mkdir -p "{decisions}" "{reports}"
-echo "IDENTITY_RECONCILE: two-pass event context then one decision pass"
-python3 "{helper}" reconcile --libraries {libs} --metadata-root "{core.get_identity_subdir(args, 'metadata')}" --candidate-root "{core.get_identity_subdir(args, 'candidates')}" --doublet-context-root "{core.get_identity_subdir(args, 'doublet_context')}" --nuclear-root "{core.get_identity_subdir(args, 'nuclear')}" --mt-root "{core.get_identity_subdir(args, 'mt')}" {atac_arg}--nn-root "{core.PLOIDY_CALLS_ROOT}" --refined-root "{core.TETRA_REFINE_ROOT}" --refined-optional --audit-root "{args.identity_audit_root}" --demux-root "{core.get_demux_mapping_root()}" --panel-metadata "{core.PANEL_METADATA}" --panel-distinguishability "{os.path.join(core.get_identity_subdir(args, 'metadata'), 'nuclear_panel_distinguishability.tsv')}" --output-root "{decisions}" --reports-root "{reports}" --evidence-mode {args.identity_evidence_mode} --write-reconciled-assignments {auto}
+{_audited_stage_shell(lib_nums, args, "scores", publish=scores_generated)}
+echo "IDENTITY_RECONCILE: {workers} capture workers and cohort-wide recurrence"
+python3 -u "{helper}" reconcile --workers {workers} --libraries {libs} --culture-workbook {shlex.quote(core.IDENTITY_LIBRARY_CONVERSIONS_XLSX)} --mapping-input-root {shlex.quote(core.BEEGFS_ROOT)} --metadata-root "{core.get_identity_subdir(args, 'metadata')}" --candidate-root "{core.get_identity_subdir(args, 'candidates')}" --nuclear-root "{core.get_identity_subdir(args, 'nuclear')}" --mt-root "{core.get_identity_subdir(args, 'mt')}" {atac_arg}--nn-root "{core.PLOIDY_CALLS_ROOT}" --refined-root "{core.TETRA_REFINE_ROOT}" --refined-optional --audit-root "{args.identity_audit_root}" --demux-root "{core.get_demux_mapping_root()}" --panel-metadata "{core.PANEL_METADATA}" --panel-distinguishability "{os.path.join(core.get_identity_subdir(args, 'metadata'), 'nuclear_panel_distinguishability.tsv')}" --output-root "{decisions}" --reports-root "{reports}" --evidence-mode {args.identity_evidence_mode} --write-reconciled-assignments {auto}
 test -s "{os.path.join(decisions, 'all_libraries.reconciled_cells.tsv.gz')}"
+{_audited_stage_shell(lib_nums, args, "decisions", publish=True)}
 '''
     return core._write_identity_sbatch(
-        "identity_reconcile", body, dep_job_ids, cpus=1, mem="16G")
+        "identity_reconcile", body, dep_job_ids, cpus=workers,
+        mem=_identity_cohort_memory(lib_nums, minimum_gib=16 * workers, full_cohort_gib=256))
+
+
+def _identity_validation_workers(lib_nums, args):
+    workers = min(getattr(args, "identity_validation_workers", 8), len(lib_nums))
+    if workers < 1:
+        raise ValueError("--identity-validation-workers must be positive and requires selected libraries")
+    return workers
 
 
 def generate_identity_validate_script(lib_nums, args, dep_job_ids):
+    workers = _identity_validation_workers(lib_nums, args)
     helper = core._identity_helper("validate_identity_reconciliation.py")
     libs = " ".join(str(x) for x in lib_nums)
     validation = core.get_identity_subdir(args, "validation")
@@ -3052,13 +3378,15 @@ def generate_identity_validate_script(lib_nums, args, dep_job_ids):
         if args.identity_evidence_mode == "rna-atac" else "")
     body = f'''mkdir -p "{validation}"
 echo "IDENTITY_VALIDATE: structural invariants; unresolved scientific evidence is nonfatal"
-python3 "{helper}" --libraries {libs} --demux-root "{core.get_demux_mapping_root()}" --metadata-root "{core.get_identity_subdir(args, 'metadata')}" --candidate-root "{core.get_identity_subdir(args, 'candidates')}" --doublet-context-root "{core.get_identity_subdir(args, 'doublet_context')}" --nuclear-root "{core.get_identity_subdir(args, 'nuclear')}" --mt-root "{core.get_identity_subdir(args, 'mt')}" --atac-root "{atac_root}" --decisions-root "{core.get_identity_subdir(args, 'decisions')}" --reports-root "{core.get_identity_subdir(args, 'reports')}" --evidence-mode {args.identity_evidence_mode} --output-root "{validation}"
+python3 -u "{helper}" --workers {workers} --libraries {libs} --demux-root "{core.get_demux_mapping_root()}" --metadata-root "{core.get_identity_subdir(args, 'metadata')}" --candidate-root "{core.get_identity_subdir(args, 'candidates')}" --nuclear-root "{core.get_identity_subdir(args, 'nuclear')}" --mt-root "{core.get_identity_subdir(args, 'mt')}" --atac-root "{atac_root}" --decisions-root "{core.get_identity_subdir(args, 'decisions')}" --reports-root "{core.get_identity_subdir(args, 'reports')}" --evidence-mode {args.identity_evidence_mode} --output-root "{validation}"
 '''
     return core._write_identity_sbatch(
-        "identity_validate", body, dep_job_ids, cpus=1, mem="12G")
+        "identity_validate", body, dep_job_ids, cpus=workers,
+        mem=_identity_cohort_memory(lib_nums, minimum_gib=max(12, 8 * workers), full_cohort_gib=64))
 
 
 def generate_identity_finalize_script(lib_nums, args, candidate_axis_root, frozen_ambient_root, four_arm_root, dep_job_ids, checkpoint_only):
+    workers = _identity_validation_workers(lib_nums, args)
     helper = core._identity_helper("identity_reconciliation.py")
     validator = core._identity_helper("validate_identity_reconciliation.py")
     libraries = " ".join(str(value) for value in lib_nums)
@@ -3069,7 +3397,16 @@ def generate_identity_finalize_script(lib_nums, args, candidate_axis_root, froze
     atac_root = (
         core.get_identity_subdir(args, "atac")
         if args.identity_evidence_mode == "rna-atac" else "")
+    pin = getattr(args, "_release_replay_pin", "")
     optional = ""
+    copy_path = getattr(args, "identity_copy_controls", None)
+    if copy_path:
+        from identity_release_receipts import copy_control_binding
+        copy_path = os.path.abspath(copy_path)
+        pin_copy = copy_control_binding(copy_path, expected_sha=getattr(args, "_copy_manifest_sha256", None))["manifest_sha256"]
+        optional += " " + shlex.join(["--copy-controls", copy_path, "--copy-controls-sha256", pin_copy])
+    if getattr(args, "_release_nn_threshold", None) is not None:
+        optional += f" --nn-homotypic-threshold {args._release_nn_threshold}"
     for option, value in (
             ("candidate-axis-root", candidate_axis_root),
             ("frozen-ambient-root", frozen_ambient_root),
@@ -3077,18 +3414,59 @@ def generate_identity_finalize_script(lib_nums, args, candidate_axis_root, froze
             ("review-input", args.identity_review_input)):
         if value:
             optional += f" --{option} {shlex.quote(os.path.abspath(value))}"
+    if getattr(args, "_donor_repair_scope", None):
+        optional += " --donor-repair-scope " + shlex.quote(args._donor_repair_scope)
     if checkpoint_only:
         optional += " --checkpoint-only"
+    if pin:
+        if not checkpoint_only or not re.fullmatch(r"[0-9a-f]{64}", pin):
+            raise ValueError("Release replay requires an exact checkpoint receipt")
+        optional += f" --expected-release-sha256 {pin}"
+    else:
+        optional += " --auto-apply" if args.identity_auto_apply else " --review-only"
+    validator_cmd = ["python3", "-B", "-u", validator, "--workers", str(workers), "--libraries",
+                     *map(str, lib_nums), "--demux-root", core.get_demux_mapping_root(),
+                     "--metadata-root", core.get_identity_subdir(args, "metadata"),
+                     "--candidate-root", core.get_identity_subdir(args, "candidates"),
+                     "--nuclear-root", core.get_identity_subdir(args, "nuclear"),
+                     "--mt-root", core.get_identity_subdir(args, "mt"), "--atac-root", atac_root,
+                     "--decisions-root", core.get_identity_subdir(args, "decisions"),
+                     "--reports-root", core.get_identity_subdir(args, "reports"),
+                     "--evidence-mode", args.identity_evidence_mode, "--output-root", validation]
+    if pin:
+        validator_cmd.extend(["--final-root", final_root, "--figure-root", os.path.abspath(args.reconciliation_figure_root)])
+        refresh = core.get_identity_atac_refresh_root(args) if args.identity_evidence_mode == "rna-atac" else ""
+        with tempfile.NamedTemporaryFile(mode="w", prefix="release_validation_", suffix=".json",
+                                         dir=core.get_script_dir(), delete=False) as spec:
+            json.dump(validator_cmd, spec)
+        optional += " --release-validation-spec " + shlex.quote(spec.name)
+        # The replay command itself authenticates the pin under the publication
+        # lock. Then validate only its child, or that same generation on retry.
+        precheck = f"""python3 -B - <<'PY_SOURCE'
+import sys
+sys.path.insert(0, {core.SOFTWARE_BIN!r})
+from identity_release_replay import require_replay_input
+require_replay_input({final_root!r}, {list(lib_nums)!r}, {args.identity_evidence_mode!r},
+                     {pin!r}, {args.identity_require_mt!r})
+PY_SOURCE"""
+        validate = f"""python3 -B - <<'PY_RELEASE'
+import sys
+sys.path.insert(0, {core.SOFTWARE_BIN!r})
+from identity_release_replay import validate_replay
+validate_replay({final_root!r}, {refresh!r}, {list(lib_nums)!r},
+                {args.identity_evidence_mode!r}, {pin!r}, {spec.name!r})
+PY_RELEASE"""
+    else:
+        precheck = _audited_stage_shell(lib_nums, args, "finalized" if checkpoint_only else "decisions")
+        validate = "\n".join([shlex.join(validator_cmd), _audited_stage_shell(lib_nums, args, "finalized", publish=True)])
     assignment_tests = "\n".join(
         f'test -s {shlex.quote(os.path.join(final_assignments, f"lib{value}.reconciled.assignments"))}'
         for value in lib_nums)
-    body = f'''export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID:-$$}}"
+    body = f'''export MPLCONFIGDIR="$TMPDIR/matplotlib"
 mkdir -p "$MPLCONFIGDIR" {shlex.quote(aggregate)} {shlex.quote(final_assignments)}
-python3 - <<'PY'
-import matplotlib
-PY
+{precheck}
 echo "IDENTITY_FINALIZE: three-state assignment contract and canonical exports"
-python3 -B {shlex.quote(helper)} finalize \\
+python3 -B -u {shlex.quote(helper)} finalize --workers {workers} \\
   --libraries {libraries} \\
   --demux-root {shlex.quote(core.get_demux_mapping_root())} \\
   --candidate-root {shlex.quote(core.get_identity_subdir(args, "candidates"))} \\
@@ -3115,34 +3493,25 @@ for output in \\
   test -s {shlex.quote(aggregate)}/"$output"
 done
 {assignment_tests}
-test -s {shlex.quote(os.path.join(os.path.abspath(args.reconciliation_figure_root), "identity_reconciliation_joint_supported_held_transitions.png"))}
-test -s {shlex.quote(os.path.join(os.path.abspath(args.reconciliation_figure_root), "identity_assignment_status.png"))}
-test -s {shlex.quote(os.path.join(os.path.abspath(args.reconciliation_figure_root), "identity_line_changes.png"))}
-echo "IDENTITY_FINALIZE_VALIDATE: verify three-state derivation and canonical exports"
-python3 -B {shlex.quote(validator)} \\
-  --libraries {libraries} \\
-  --demux-root {shlex.quote(core.get_demux_mapping_root())} \\
-  --metadata-root {shlex.quote(core.get_identity_subdir(args, "metadata"))} \\
-  --candidate-root {shlex.quote(core.get_identity_subdir(args, "candidates"))} \\
-  --doublet-context-root {shlex.quote(core.get_identity_subdir(args, "doublet_context"))} \\
-  --nuclear-root {shlex.quote(core.get_identity_subdir(args, "nuclear"))} \\
-  --mt-root {shlex.quote(core.get_identity_subdir(args, "mt"))} \\
-  --atac-root {shlex.quote(atac_root)} \\
-  --decisions-root {shlex.quote(core.get_identity_subdir(args, "decisions"))} \\
-  --reports-root {shlex.quote(core.get_identity_subdir(args, "reports"))} \\
-  --evidence-mode {shlex.quote(args.identity_evidence_mode)} \\
-  --final-root {shlex.quote(final_root)} \\
-  --figure-root {shlex.quote(os.path.abspath(args.reconciliation_figure_root))} \\
-  --output-root {shlex.quote(validation)}
+for figure in identity_reconciliation_joint_supported_held_transitions.png identity_assignment_status.png identity_line_changes.png; do
+  if [[ ! -s {shlex.quote(os.path.abspath(args.reconciliation_figure_root))}/"$figure" ]]; then
+    echo "WARNING: optional reconciliation figure unavailable: $figure" >&2
+  fi
+done
+echo "Validating canonical identity exports and their scientific invariants"
+{validate}
 '''
     return core._write_identity_sbatch(
-        "identity_finalize", body, dep_job_ids, cpus=1, mem="64G",
+        "identity_release_replay" if pin else "identity_finalize", body, dep_job_ids, cpus=workers,
+        mem=_identity_cohort_memory(lib_nums, minimum_gib=max(64, 8 * workers), full_cohort_gib=256),
         modules=("miniforge/3", "genomics-base/latest"),
         commands=("python3",))
 
 
 def generate_identity_final_evidence_planner_script(lib_nums, args, dep_job_ids, reuse_only, fill_missing, fill_scope_libraries):
     worker_args = dict(vars(args))
+    # Running the generated batch script executes its whole graph, including when submitted later.
+    worker_args["submit"] = True
     if args.identity_evidence_mode == "rna":
         for field in (
                 "identity_atac_root", "identity_atac_bam_template",
@@ -3161,7 +3530,7 @@ def generate_identity_final_evidence_planner_script(lib_nums, args, dep_job_ids,
         "IDENTITY_FINAL_EVIDENCE_ONLY" if reuse_only
         else "IDENTITY_FINAL_EVIDENCE")
     body = f'''echo "{stage_name}: enumerate validated events and submit only applicable evidence jobs"
-python3 -B {shlex.quote(os.path.abspath(core.__file__))} \\
+python3 -B -u {shlex.quote(core._identity_helper('orchestrate_tetraploid_swap.py'))} \\
   --_identity-final-evidence-worker {shlex.quote(payload)}
 '''
     return core._write_identity_sbatch(
@@ -3169,6 +3538,816 @@ python3 -B {shlex.quote(os.path.abspath(core.__file__))} \\
         cpus=1, mem="4G",
         modules=("miniforge/3", "genomics-base/latest"),
         commands=("python3", "sbatch"))
+
+
+def _slurm_memory_kib(value):
+    match = re.fullmatch(r"([0-9]+)([KMGT]?)", str(value).upper())
+    if not match:
+        raise ValueError(f"Cannot compare SLURM memory request: {value}")
+    amount, unit = match.groups()
+    return (int(amount) * {"": 1024, "K": 1, "M": 1024,
+                           "G": 1024 ** 2, "T": 1024 ** 3}[unit]
+            if int(amount) else math.inf)
+
+
+def generate_identity_atac_evidence_script(lib_num, args, phase, dep_job_ids, array_libraries=None):
+    """Use the same resumable full-length producer as ATAC_REFRESH."""
+    resources = {
+        "demux": (args.atac_refresh_demux_threads, args.atac_refresh_demux_memory),
+        "audit": (min(8, args.atac_refresh_demux_threads), args.atac_refresh_demux_memory),
+        "evidence": (args.atac_refresh_extract_threads + 1, args.atac_refresh_extract_memory),
+        "fit": (args.atac_refresh_fit_cpus, args.atac_refresh_fit_memory),
+    }
+    phases = tuple(resources) if phase == "all" else (phase,)
+    cpus = max(resources[p][0] for p in phases)
+    memory = (max((resources[p][1] for p in phases), key=_slurm_memory_kib)
+              if phase == "all" else resources[phase][1])
+    array = None
+    job_name = f"identity_atac_{phase}_lib{lib_num}"
+    if array_libraries is not None:
+        array = ",".join(str(lib) for lib in array_libraries)
+        job_name = f"identity_atac_{phase}"
+    body = ""
+    for current in phases:
+        payload = json.dumps({"library": lib_num, "phase": current, "args": vars(args)}, separators=(",", ":"))
+        body += shlex.join(["python3", "-B", core._identity_helper("orchestrate_tetraploid_swap.py"),
+                            "--_identity-atac-evidence-worker", payload]) + "\n"
+    modules = ["miniforge/3", "genomics-base/latest", "htslib/1.20"]
+    if "demux" in phases:
+        modules.append("bcftools/1.20")
+    if "demux" in phases or "evidence" in phases:
+        modules.append("samtools/1.20")
+    return core._write_identity_sbatch(
+        job_name, body, dep_job_ids, cpus=cpus, mem=memory, time=args.atac_refresh_time,
+        nodelist=args.atac_refresh_nodelist, partition=args.atac_refresh_partition, array=array,
+        modules=tuple(modules) + ("cellbouncer/dev",))
+
+
+
+def _identity_rna_ambient_fit_body(lib_num, args):
+    outdir = core.get_identity_subdir(args, "nuclear")
+    prefix = core.get_contam_prefix(lib_num, core.AMBIENT_PLOT_DEFAULT_CONDITION, "demux")
+    command = [os.path.join(core.SOFTWARE_BIN, "tet_contam_estimate"),
+               "-o", prefix, "--fit-selected-candidates", core.get_identity_candidate_path(lib_num, args),
+               "--selected-ambient-profile", prefix + ".ambient_endpoint_profile.tsv",
+               "--selected-ambient-state", prefix + ".ambient_selected_state.tsv",
+               "--candidate-fits-out", os.path.join(outdir, f"lib{lib_num}.ambient_candidate_fits.tsv"),
+               "-T", str(args.identity_assessment_cpus)]
+    return ("mkdir -p -- " + shlex.quote(outdir) + "\n" +
+            f"echo 'lib{lib_num}: fitting comparable RNA candidates against the selected called-cell ambient background'\n" +
+            shlex.join(command))
+
+
+def generate_identity_rna_ambient_fit_script(lib_num, args, dep_job_ids):
+    """Generate a standalone script for callers requesting a single-library job."""
+    return core._write_identity_sbatch(
+        f"identity_rna_ambient_lib{lib_num}", _identity_rna_ambient_fit_body(lib_num, args), dep_job_ids,
+        cpus=args.identity_assessment_cpus, mem=args.identity_assessment_memory,
+        modules=("htslib/1.20", "cellbouncer/dev"), commands=("tet_contam_estimate",))
+
+
+def _identity_array_directory(name):
+    from tempfile import mkdtemp
+    script_dir = Path(core.get_script_dir()).resolve()
+    script_dir.mkdir(parents=True, exist_ok=True)
+    return Path(mkdtemp(dir=script_dir, prefix=name + "_"))
+
+
+def _identity_array_worker(path, body):
+    with path.open("x") as handle:
+        handle.write("#!/bin/bash\nset -euo pipefail\n")
+        handle.write(body)
+        handle.write("\n")
+    path.chmod(0o400)
+
+
+def _identity_array_script(directory, libraries, dependencies, cpus, memory, modules=(), commands=(), job_name=None):
+    # Keep job bodies outside sbatch and shell argv. Old submissions and
+    # requeued tasks retain their own scripts after new plans are made.
+    dispatch = 'bash -- ' + shlex.quote(str(directory)) + '/lib"${SLURM_ARRAY_TASK_ID:?}".sh'
+    selection = ",".join(str(lib) for lib in libraries)
+    return core._write_identity_sbatch(
+        job_name or directory.name, dispatch, dependencies, cpus=cpus, mem=memory, modules=modules, commands=commands,
+        array=selection)
+
+
+def schedule_identity_rna_fits(libraries, args, candidates, primary_jobs, generated, fallback_scripts=None):
+    """Let independent libraries use available slots when their own inputs are ready."""
+    if not libraries:
+        return {}
+    primary = dict(primary_jobs)
+
+    def schedule(stage, name, dependencies, body_for_library, cpus, memory, modules=(), commands=()):
+        directory = _identity_array_directory(name)
+        for lib in dependencies:
+            _identity_array_worker(directory / f"lib{lib}.sh", body_for_library(lib))
+        script = _identity_array_script(
+            directory, dependencies, None, cpus, memory, modules, commands)
+        generated.append((stage, "selected_libraries", script))
+        if not args.submit:
+            return {lib: None for lib in dependencies}
+        job = core.submit_job_array(script, dependencies)
+        print(f"  {stage}: array {job} for libraries " + ",".join(map(str, dependencies)))
+        return {lib: f"{job}_{lib}" for lib in dependencies}
+
+    if fallback_scripts:
+        # The primary estimator keeps its native resource request and script.
+        resources = core._RUN_PARAMETERS["project"]["SBATCH_RESOURCES"]["generate_contam_script"]
+        primary.update(schedule(
+            "IDENTITY_AMBIENT_PRIMARY", "identity_ambient_primary",
+            {lib: [candidates.get(lib)] for lib in fallback_scripts},
+            lambda lib: Path(fallback_scripts[lib]).read_text(),
+            resources["cpus"], resources["memory"]))
+
+    return schedule(
+        "RNA_IDENTITY_AMBIENT", "identity_rna_ambient",
+        {lib: [candidates.get(lib), primary.get(lib)] for lib in libraries},
+        lambda lib: _identity_rna_ambient_fit_body(lib, args),
+        args.identity_assessment_cpus, args.identity_assessment_memory,
+        modules=("htslib/1.20", "cellbouncer/dev"), commands=("tet_contam_estimate",))
+
+
+def _assessment_spec(lib_num, args):
+    from identity_tail_receipts import ASSESSMENT_METHOD
+    identity = Path(args.identity_reconciliation_root).absolute()
+    tag = f"lib{lib_num}"
+    ambient = core.get_contam_prefix(lib_num,core.AMBIENT_PLOT_DEFAULT_CONDITION,"demux")
+    mode = args.identity_evidence_mode
+    inputs = [core.get_identity_candidate_path(lib_num,args)]
+    prefixes = [core.get_demux_prefix(lib_num)]
+    modalities = ["rna"]
+    scripts = [core._identity_helper(name) for name in ("final_identity_assessment.py","identity_tail_receipts.py",
+               "identity_release_receipts.py","identity_reconciliation_common.py","evidence_files.py")]
+    inputs.extend(scripts)
+    inputs.extend(Path(core.SOFTWARE_BIN)/name for name in ("tetra_score_calls","tet_contam_estimate"))
+    inputs.extend(ambient+suffix for suffix in (".samples",".counts",".counts.capture_keys.tsv",".condf",".ambient_endpoint_profile.tsv",".ambient_selected_state.tsv"))
+    fit = Path(core.get_identity_subdir(args,"nuclear"))/f"{tag}.ambient_candidate_fits.tsv"
+    inputs.extend((fit,Path(str(fit)+".parts")/"inputs.tsv",Path(str(fit)+".parts")/"published.sha256"))
+    atac = None
+    if mode=="rna-atac":
+        modalities.append("atac")
+        atac = Path(core.get_identity_atac_refresh_root(args))/tag
+        prefixes.append(str(atac/"demux"/f"{tag}_atac_demuxed"))
+        inputs.extend([Path(core.SOFTWARE_BIN)/"atac_ambient_model",core._identity_helper("atac_ambient.py"),
+                       core._identity_helper("atac_refresh.py"),atac/"fit_task.json",atac/"fit_complete.json"])
+        inputs.extend(identity/"atac"/f"{tag}.{suffix}" for suffix in ("ambient_selected_state.tsv","ambient_endpoint_profile.tsv"))
+    for prefix in prefixes:
+        inputs.extend(str(prefix)+suffix for suffix in (".samples",".pileup_sites.tsv.gz",".pileup_obs.tsv.gz",".pileup_obs.tsv.gz.capture_keys.tsv",".pileup_molecules.tsv.gz"))
+    outputs = [f"manifests/{tag}.final_call_candidates.tsv.gz"]
+    outputs.extend(f"{assay}/{tag}.{name}" for assay in modalities
+                   for name in ("final_call_axis_scores.tsv.gz","ambient_candidate_fits.tsv"))
+    assay_evidence = {assay:[str(prefix)+s for s in (".samples",".pileup_sites.tsv.gz",".pileup_obs.tsv.gz")]
+                      for assay,prefix in zip(modalities,prefixes)}
+    endpoints = {"rna":[ambient+s for s in (".ambient_selected_state.tsv",".ambient_endpoint_profile.tsv")]}
+    if atac:
+        endpoints["atac"] = [str(identity/"atac"/f"{tag}.{s}") for s in ("ambient_selected_state.tsv","ambient_endpoint_profile.tsv")]
+    # Keep the exact generator fingerprint for provenance. The scientific
+    # compatibility contract is the method version and its explicit settings.
+    command_method = hashlib.sha256(inspect.getsource(generate_identity_assessment_script).encode()).hexdigest()
+    return dict(identity=str(identity),lib=tag,atac_library=str(atac) if atac else None,
+                assay_evidence=assay_evidence,endpoints=endpoints,
+                inputs=list(map(str,inputs)),outputs=outputs,settings=dict(mode=mode,command_method=command_method,
+                method_version=ASSESSMENT_METHOD,
+                poor_fit=args.identity_poor_fit_residual,min_evidence=core.CANDIDATE_AXIS_MIN_EVIDENCE,
+                atac_error_ref=args.atac_demux_error_ref if atac else None,atac_error_alt=args.atac_demux_error_alt if atac else None))
+
+
+def _tail_current(check,*params):
+    try:
+        return bool(check(*params))
+    except (FileNotFoundError,ValueError,TypeError,KeyError,IndexError,EOFError):
+        return False
+
+
+def _droplet_ready(lib,args):
+    from identity_tail_receipts import droplet_current, droplet_input_paths
+    output = Path(core.AGGREGATE_ROOT)/"droplet_evidence"
+    roots = (args.identity_reconciliation_root, core.get_identity_atac_refresh_root(args), args.identity_audit_root)
+    sources = droplet_input_paths(*roots, args.expected_pool_metadata, core.SOFTWARE_BIN, lib)
+    return droplet_current(output, lib, sources, roots)
+
+
+def identity_tail_plan(lib_nums,args,final_current=True):
+    from identity_tail_receipts import assessment_current, assessment_record, cohort_current, file_sha256
+    from identity_tail_receipts import assessment_gather_method_current
+    from identity_release_receipts import require_current_final, require_validated_decisions
+    libraries=sorted(set(lib_nums))
+    root=Path(args.identity_reconciliation_root)
+    output=Path(core.AGGREGATE_ROOT)/"droplet_evidence"
+    wants_droplets=getattr(args,"_report_droplet_evidence",False)
+    from identity_reconciliation import FINAL_SCHEMA_VERSION
+    from identity_targeted_requests import current_inventory
+    published_workers = {}
+    if final_current:
+        verified = require_current_final(root/"aggregate")
+        source = verified["source"]
+        if source["mode"] != args.identity_evidence_mode or not set(libraries).issubset(source["libraries"]):
+            raise ValueError("Finalized identity scope differs from the requested assessment")
+    reuse = final_current and not getattr(args,"force",False)
+    from identity_release_replay import published_nomination_pin
+    if (reuse and source.get("donor_release_method") == FINAL_SCHEMA_VERSION
+            and current_inventory(source) and source.get("direct_comparison_applied")
+            and published_nomination_pin(root, source) and libraries == source["libraries"]):
+        from identity_release_replay import published_receipt
+        seal, pin, generation = published_receipt(root)
+        if seal != verified:
+            raise ValueError("Identity release changed while checking completed nomination evidence")
+        valid = require_validated_decisions(root, libraries, args.identity_evidence_mode)
+        if valid.get("final_release_sha256") == pin:
+            name = "aggregate/final_identity_assessment_inputs.json"
+            content = (generation / name).read_bytes()
+            if hashlib.sha256(content).hexdigest() != seal["products"][name]:
+                raise ValueError("Published assessment gather differs from the nominated release")
+            gather = json.loads(content)
+            published_workers = {library: record["worker"] for library,record in gather.get("direct_score_sources", {}).items()
+                                 if record.get("worker") and library not in gather.get("workers", {})}
+    assessment=[]
+    droplets=[]
+    read_only = None if getattr(args, "_build_assignment_index", False) else True
+    for index, n in enumerate(libraries, 1):
+        current=reuse and _tail_current(assessment_current,_assessment_spec(n,args), read_only, published_workers.get(f"lib{n}"))
+        if current and args.identity_evidence_mode=="rna-atac":
+            from orchestrator_workers import audited_identity_stage_current
+            current=audited_identity_stage_current(root,core.get_identity_atac_refresh_root(args),n,"axis")
+        if not current:
+            assessment.append(n)
+        if wants_droplets and (not current or not _tail_current(_droplet_ready,n,args)):
+            droplets.append(n)
+        if reuse and (index % 10 == 0 or index == len(libraries)):
+            print(f"Checked assessment and requested report receipts for {index}/{len(libraries)} libraries.",
+                  file=sys.stderr, flush=True)
+    def gather_ready():
+        receipt=json.loads((root/"aggregate/final_identity_assessment_inputs.json").read_bytes())
+        expected={f"lib{n}":file_sha256(assessment_record(_assessment_spec(n,args))) for n in libraries}
+        preserved = {**published_workers, **receipt.get("workers", {})}
+        if ({k:preserved.get(k) for k in expected}!=expected or receipt.get("weights")!=[1.,1.]
+                or not assessment_gather_method_current(receipt, file_sha256(core._identity_helper("final_identity_assessment.py")))):
+            return False
+        validation=require_validated_decisions(root,libraries,args.identity_evidence_mode)
+        if not validation.get("final_release_sha256")==file_sha256(root/"aggregate/identity_release_receipt.json"):
+            return False
+        return True
+    # A subset assessment must never start a donor inventory for unselected libraries.
+    full_donor_scope = not final_current or (
+        libraries == source["libraries"] and source.get("donor_release_method") == FINAL_SCHEMA_VERSION)
+    nominations_measured = final_current and current_inventory(source)
+    return dict(full_donor_scope=full_donor_scope, nominations_measured=nominations_measured,
+                assessment_libraries=assessment,droplet_libraries=droplets,
+                assessment_aggregate=bool(assessment) or not _tail_current(gather_ready),
+                droplet_aggregate=wants_droplets and (bool(droplets) or not _tail_current(cohort_current,output,libraries)))
+
+
+def _droplet_array_script(libraries, args, generated):
+    output = Path(core.AGGREGATE_ROOT) / "droplet_evidence"
+    cpus = args.atac_refresh_fit_cpus
+    memory = max(("128G", args.atac_refresh_fit_memory), key=_slurm_memory_kib)
+    run = [
+        "python3", "-B", core._identity_helper("droplet_evidence.py"), "library",
+        "--analysis-root", core.get_demux_mapping_root(),
+        "--identity-root", os.path.abspath(args.identity_reconciliation_root),
+        "--atac-refresh-root", core.get_identity_atac_refresh_root(args),
+        "--posthoc-root", os.path.abspath(args.identity_audit_root),
+        "--expected-pool", os.path.abspath(args.expected_pool_metadata),
+        "--output-root", str(output), "--threads", str(cpus), "--binary-dir", core.SOFTWARE_BIN,
+        "--plan-time", str(clock.time_ns()),
+    ]
+    if getattr(args, "force", False):
+        run.append("--force")
+    body = '\n'.join([
+        'lib=${SLURM_ARRAY_TASK_ID:?}',
+        'receipt_dir=' + shlex.quote(str(output / "submissions")) + '/"${SLURM_ARRAY_JOB_ID:?}"',
+        'mkdir -p -- "$receipt_dir"',
+        'receipt="$receipt_dir/lib$lib.ok"',
+        'rm -f -- "$receipt" "$receipt_dir/lib$lib.failure.json" "$receipt_dir/lib$lib.reused.json"',
+        ': > "$receipt_dir/lib$lib.started"',
+        shlex.join(run) + ' --library "$lib"',
+    ])
+    script = core._write_identity_sbatch(
+        "droplet_evidence", body, cpus=cpus, mem=memory, time=core.SLURM_TIME,
+        array=",".join(map(str, libraries)),
+        modules=("miniforge/3", "genomics-base/latest", "htslib/1.20", "cellbouncer/dev"))
+    generated.append(("DROPLET_EVIDENCE", "selected_libraries", script))
+    return script
+
+
+def _add_droplet_reports(graph, libraries, changed, args, generated, *, scored=(),
+                         assessment_array=None, parents=(), include_cohort=True):
+    """One array per dependency policy, followed by one cohort pinned to these members."""
+    scored = set(scored)
+    arrays = {}
+    for subset, predecessor in (
+            ([n for n in changed if n in scored], assessment_array),
+            ([n for n in changed if n not in scored], None)):
+        if subset:
+            array = graph.add(
+                "droplet_evidence", libraries=subset, array=subset,
+                aftercorr=[predecessor] if predecessor else (), afterok=() if predecessor else parents,
+                build=lambda resolve, members=subset: _droplet_array_script(members, args, generated))
+            arrays.update(dict.fromkeys(subset, array))
+    if not include_cohort:
+        return next(iter(arrays.values()), None)
+    from identity_tail_receipts import file_sha256
+    root = Path(core.AGGREGATE_ROOT) / "droplet_evidence"
+    members = {str(n): ({"array": arrays[n]} if n in arrays else
+                        {"digest": file_sha256(root / f"lib{n}/summary.json")}) for n in libraries}
+    return _add_droplet_cohort(graph, libraries, args, generated, members, tuple(dict.fromkeys(arrays.values())))
+
+
+def _add_droplet_cohort(graph, libraries, args, generated, member_plan, parents, array_job=None):
+    def build(resolve):
+        workers = _identity_validation_workers(libraries, args)
+        output = Path(core.AGGREGATE_ROOT) / "droplet_evidence"
+        command = ["python3", "-B", core._identity_helper("droplet_cohort.py"),
+                   "--output-root", str(output), "--workers", str(workers),
+                   "--identity-root", os.path.abspath(args.identity_reconciliation_root),
+                   "--libraries", *map(str, libraries)]
+        if member_plan is not None:
+            # The cohort records accepted Slurm IDs or digests of already verified members.
+            pins = {key: ({"array": str(resolve(row["array"]) or "pending")} if "array" in row else row)
+                    for key, row in member_plan.items()}
+            command.extend(["--member-plan", json.dumps(pins, separators=(",", ":"))])
+        if array_job and resolve(array_job):
+            command.extend(["--array-job", str(resolve(array_job))])
+        script = core._write_identity_sbatch(
+            "droplet_evidence_cohort", shlex.join(command), cpus=workers, mem=f"{max(16, 2 * workers)}G",
+            time=core.SLURM_TIME, modules=("miniforge/3", "genomics-base/latest"))
+        generated.append(("DROPLET_EVIDENCE_COHORT", "selected_libraries", script))
+        return script
+
+    return graph.add("droplet_evidence_cohort", libraries=libraries, afterany=parents, build=build)
+
+
+def schedule_droplet_evidence(lib_nums, args, assessment_array=None, wait_for=None, generated=None, cohort=True):
+    from identity_plan_preview import JobPlan
+    from identity_tail_receipts import cohort_current
+
+    libraries = sorted(set(lib_nums))
+    changed = libraries
+    if cohort and not assessment_array and not wait_for and not getattr(args, "force", False):
+        changed = [lib for lib in libraries if not _tail_current(_droplet_ready, lib, args)]
+        root = Path(core.AGGREGATE_ROOT) / "droplet_evidence"
+        if not changed and _tail_current(cohort_current, root, libraries):
+            return None
+    graph = JobPlan()
+    job = _add_droplet_reports(
+        graph, libraries, changed, args, generated if generated is not None else [],
+        scored=libraries if assessment_array else (), assessment_array=assessment_array,
+        parents=wait_for or (), include_cohort=cohort)
+    return graph.execute(core, submit=args.submit).get(job)
+
+
+def schedule_droplet_cohort(libraries, args, array_job=None, generated=None, member_plan=None, array_jobs=()):
+    from identity_plan_preview import JobPlan
+    from identity_tail_receipts import cohort_current, file_sha256
+
+    root = Path(core.AGGREGATE_ROOT) / "droplet_evidence"
+    if not array_job and not array_jobs and member_plan is None and not getattr(args, "force", False):
+        if all(_tail_current(_droplet_ready, n, args) for n in libraries) and _tail_current(cohort_current, root, libraries):
+            return None
+        member_plan = {str(n): ({"digest": file_sha256(root / f"lib{n}/summary.json")}
+                       if (root / f"lib{n}/summary.json").is_file() else {}) for n in libraries}
+    graph = JobPlan()
+    parents = [job for job in (array_job, *array_jobs) if job]
+    gather = _add_droplet_cohort(graph, libraries, args, generated if generated is not None else [],
+                                 member_plan, parents, array_job)
+    return graph.execute(core, submit=args.submit).get(gather)
+
+
+def _primary_assessment_fallbacks(active, pending_rna_inputs):
+    """Freeze which library workers need a conditional primary-endpoint fit."""
+    fallbacks = {}
+    for lib in active:
+        prefix = str(core.get_demux_prefix(lib))
+        evidence = [prefix + s for s in (".samples", ".pileup_sites.tsv.gz", ".pileup_obs.tsv.gz")]
+        ambient_prefix = core.get_contam_prefix(lib, core.AMBIENT_PLOT_DEFAULT_CONDITION, "demux")
+        if (pending_rna_inputs or all(core.check_file_exists(p) for p in evidence)) and not core.selected_ambient_outputs_current(ambient_prefix):
+            fallbacks[lib] = (evidence, ambient_prefix)
+    return fallbacks
+
+
+def _assessment_array_script(libraries, args, fallbacks, generated):
+    directory = _identity_array_directory("identity_assessment")
+    for lib in libraries:
+        worker = directory / f"lib{lib}.sh"
+        score_worker = worker
+        if lib in fallbacks:
+            evidence, prefix = fallbacks[lib]
+            ambient_script = core.generate_contam_script(
+                lib, core.COND_BY_ABBREV[core.AMBIENT_PLOT_DEFAULT_CONDITION],
+                force=True, assignment_source="demux")
+            generated.append(("IDENTITY_AMBIENT_PRIMARY", f"lib{lib}", ambient_script))
+            primary_worker = directory / f"primary{lib}.sh"
+            score_worker = directory / f"assessment{lib}.sh"
+            _identity_array_worker(primary_worker, Path(ambient_script).read_text())
+            current = ("import sys; sys.path.insert(0," + repr(core.SOFTWARE_BIN) +
+                       "); from orchestrate_tetraploid_swap import selected_ambient_outputs_current as current; "
+                       "sys.exit(0 if current(" + repr(prefix) + ") else 1)")
+            inputs = " && ".join("[[ -s " + shlex.quote(path) + " ]]" for path in evidence)
+            _identity_array_worker(worker, "\n".join([
+                "module load miniforge/3 genomics-base/latest",
+                "if " + inputs + " && ! python3 -B -c " + shlex.quote(current) + "; then",
+                "  bash -- " + shlex.quote(str(primary_worker)), "fi", "bash -- " + shlex.quote(str(score_worker))]))
+        script = generate_identity_assessment_script(lib, args, [])
+        generated.append(("IDENTITY_ASSESSMENT", f"lib{lib}", script))
+        _identity_array_worker(score_worker, Path(script).read_text())
+    cpus, memory = args.identity_assessment_cpus, args.identity_assessment_memory
+    if fallbacks:
+        resources = core._RUN_PARAMETERS["project"]["SBATCH_RESOURCES"]["generate_contam_script"]
+        cpus = max(cpus, resources["cpus"])
+        memory = max((memory, resources["memory"]), key=_slurm_memory_kib)
+    script = _identity_array_script(directory, libraries, [], cpus, memory, job_name="identity_assessment")
+    generated.append(("IDENTITY_ASSESSMENT", "selected_libraries", script))
+    return script
+
+
+def build_final_tail(graph, libraries, args, parents=(), final_current=True, *, aggregate_only=False,
+                     include_refresh=True, pending_rna_inputs=False, generated=None):
+    """Describe assessment and consumers for the available finalized generation."""
+    from contextlib import nullcontext
+    from final_identity_assessment import AssignmentIndexUnavailable
+    from identity_file_checks import FileVerificationRequired, planning_reads
+    generated = generated if generated is not None else []
+    parents = tuple(job for job in parents if job)
+    libraries = tuple(sorted(set(libraries)))
+    # Checkpoint admission already covers preflight and tail with one read
+    # budget. The deferred worker has an explicit compute verification context.
+    bounded_plan = not (getattr(args, "_assessment_checkpoint", False) or getattr(args, "_build_assignment_index", False))
+    cache = Path(core.get_identity_subdir(args, "timing")) / "verified_file_generations.json"
+    try:
+        with (planning_reads(cache) if bounded_plan else nullcontext()):
+            selection = identity_tail_plan(libraries, args, final_current=final_current)
+    except (AssignmentIndexUnavailable, FileVerificationRequired) as exc:
+        if getattr(args, "_build_assignment_index", False):
+            raise
+        return core._add_identity_tail_planner(graph, args, libraries, parents, aggregate_only=aggregate_only,
+                                              reason=str(exc))
+    active = [] if aggregate_only else selection["assessment_libraries"]
+    array = None
+    if active:
+        fallbacks = _primary_assessment_fallbacks(active, pending_rna_inputs)
+        array = graph.add(
+            "identity_assessment", libraries=active, array=active, afterok=parents,
+            details={"primary_ambient_if_needed": sorted(fallbacks)} if fallbacks else None,
+            build=lambda resolve: _assessment_array_script(active, args, fallbacks, generated))
+    assessment = None
+    gather = selection["assessment_aggregate"]
+    nominations = (not aggregate_only and not getattr(args, "_fixed_evidence_scope", False)
+                   and selection["full_donor_scope"] and (gather or not selection["nominations_measured"]))
+    handoff = None
+    if gather and nominations:
+        # The path is private to this aggregate and its dependent inventory. Previews create no files.
+        from uuid import uuid4
+        handoff = Path(args.identity_reconciliation_root) / "timing" / f"assessed_release_{uuid4().hex}.json"
+    if gather:
+        def build_assessment_gather(resolve):
+            script = generate_identity_assessment_aggregate_script(libraries, args, [], source_handoff=handoff)
+            generated.append(("IDENTITY_ASSESSMENT_AGGREGATE", "selected_libraries", script))
+            return script
+        assessment = graph.add("identity_assessment_aggregate", libraries=libraries,
+                               afterok=[array] if array else parents, build=build_assessment_gather)
+    published = [assessment] if assessment else parents
+    if selection["droplet_aggregate"]:
+        _add_droplet_reports(graph, libraries, selection["droplet_libraries"], args, generated,
+                             scored=active, assessment_array=array, parents=parents)
+    if nominations:
+        from copy import copy
+        from identity_release_replay import published_receipt
+        from identity_targeted_requests import add_inventory_planner
+        root = Path(args.identity_reconciliation_root).absolute()
+        generation = pin = cutoff = None
+        if handoff is None:
+            receipt, pin, current = published_receipt(root)
+            generation, cutoff = current.name, receipt["source"].get("release_nn_tetraploid_min")
+        follow = copy(args)
+        follow._post_donor_consumers = True
+        follow._include_refresh_after_donor_measurements = include_refresh
+        follow._post_donor_task_bound = _post_assessment_tasks(args, include_refresh)
+        return add_inventory_planner(graph, core, follow, root, generation, pin, libraries, cutoff,
+                                     afterok=published, source_handoff=handoff)
+    add_post_assessment_consumers(graph, libraries, args, published,
+                                  include_refresh=include_refresh, generated=generated)
+    return assessment
+
+
+def _post_assessment_tasks(args, include_refresh):
+    mt = getattr(args, "_identity_followup_mt_libraries", ())
+    total = int(bool(include_refresh and getattr(args, "_atac_refresh_completion", None)))
+    if mt and getattr(args, "_identity_followup_mt", False):
+        if getattr(args, "_identity_followup_mt_fusion", False):
+            total += len(mt)
+        total += int(bool(getattr(args, "_identity_followup_mt_population", False)))
+    return total
+
+
+def add_post_assessment_consumers(graph, libraries, args, parents, *, include_refresh=True, generated=None):
+    """Keep existing release consumers behind the final validated identity publication."""
+    generated = [] if generated is None else generated
+    published = list(parents)
+    mt_libraries = getattr(args, "_identity_followup_mt_libraries", ())
+    if getattr(args, "_identity_followup_mt", False) and mt_libraries:
+        fusion_jobs = []
+        if getattr(args, "_identity_followup_mt_fusion", False):
+            ambient_jobs = getattr(args, "_identity_followup_mt_ambient_jobs", {})
+            for lib in mt_libraries:
+                def build_mt(resolve, lib=lib):
+                    script = core.generate_mt_fusion_script(lib, force=True, args=args)
+                    generated.append(("MT_FUSION", f"lib{lib}", script))
+                    return script
+                ambient = ambient_jobs.get(str(lib))
+                fusion_jobs.append(graph.add(f"mt_fusion_lib{lib}", libraries=[lib],
+                                   afterok=[*published, *([ambient] if ambient else [])], build=build_mt))
+        if getattr(args, "_identity_followup_mt_population", False):
+            def build_mt_population(resolve):
+                script = core.generate_mt_population_script(mt_libraries, force=True, args=args)
+                generated.append(("MT_POPULATION", "selected_libraries", script))
+                return script
+            graph.add("mt_population", libraries=mt_libraries, afterok=[*published, *fusion_jobs], build=build_mt_population)
+    if include_refresh and getattr(args, "_atac_refresh_completion", None):
+        body = shlex.join(["python3", "-B", core._identity_helper("atac_refresh.py"), "--config",
+                           args._atac_refresh_completion, "--worker", "publish", "--index", "0"])
+        graph.add("atac_refresh_publish", libraries=libraries, afterok=published,
+                  build=lambda resolve: core._write_identity_sbatch(
+                      "atac_refresh_publish", body, cpus=1, mem=args.atac_refresh_final_memory, time=args.atac_refresh_time))
+
+
+def schedule_identity_assessment(lib_nums, args, dep_job_ids=None, generated=None, aggregate_only=False):
+    from identity_plan_preview import JobPlan
+
+    graph = JobPlan()
+    parents = tuple(job for job in (dep_job_ids or ()) if job)
+    assessment = build_final_tail(
+        graph, lib_nums, args, parents, final_current=not parents, aggregate_only=aggregate_only,
+        include_refresh=False, pending_rna_inputs=bool(parents), generated=generated)
+    core.finish_plot_plan(graph, args, lib_nums)
+    return graph.execute(core, submit=args.submit).get(assessment)
+
+
+def check_assessment_checkpoint(libraries, args, aggregate_only):
+    from identity_release_receipts import require_validated_decisions
+
+    print("Checking validated identity inputs for the published assessment checkpoint.",
+          file=sys.stderr, flush=True)
+    root = Path(args.identity_reconciliation_root)
+    require_validated_decisions(root, libraries, args.identity_evidence_mode, require_mt=args.identity_require_mt)
+    required = [core._identity_helper("final_identity_assessment.py"),
+                root/"aggregate/identity_reconciliation_final_cells.tsv.gz"]
+    required.extend(core.get_identity_candidate_path(n, args) for n in libraries)
+    for path in required:
+        if not core.check_file_exists(path):
+            raise ValueError(f"IDENTITY_ASSESSMENT input missing: {path}")
+    if args.identity_evidence_mode == "rna-atac":
+        for n in libraries:
+            core.require_current_atac_stage(n, args, "axis" if aggregate_only else "finalized")
+
+
+def run_finalized_assessment(libraries, args, *, aggregate_only):
+    """Plan and dispatch the assessment of an already published identity release."""
+    from contextlib import nullcontext
+    from identity_chain_timing import save
+    from identity_file_checks import FileVerificationRequired, planning_reads
+    from identity_plan_preview import JobPlan
+    from identity_submission import claim
+
+    with (claim(core.AGGREGATE_ROOT, wait_for_reports=False) if args.submit else nullcontext()) as dispatch:
+        if dispatch:
+            writers = sorted(set(dispatch.predecessors) | set(dispatch.state["deferred"].values()))
+            if writers:
+                raise ValueError("Identity work is already active for this analysis: " + ", ".join(writers))
+        graph = JobPlan()
+        try:
+            cache = Path(core.get_identity_subdir(args, "timing")) / "verified_file_generations.json"
+            with planning_reads(cache, write_cache=args.submit):
+                check_assessment_checkpoint(libraries, args, aggregate_only)
+                print("Checking which assessment and report outputs can be reused.", file=sys.stderr, flush=True)
+                build_final_tail(graph, libraries, args, aggregate_only=aggregate_only, include_refresh=False)
+        except FileVerificationRequired as exc:
+            graph = JobPlan()
+            core._add_identity_tail_planner(graph, args, libraries, [], aggregate_only=aggregate_only,
+                                            reason=str(exc))
+        core.finish_plot_plan(graph, args, libraries)
+        plan = graph.describe()
+        if args.identity_evidence_plan:
+            print(json.dumps(plan, indent=2, sort_keys=True))
+            return 0
+        count = plan.get("downstream_tasks")
+        if count is None:
+            lower, upper = plan["downstream_task_bounds"]
+            print(f"Finalized checkpoint: {len(graph.jobs)} initial submission, {lower}–{upper} total tasks.")
+        else:
+            print(f"Finalized checkpoint: {len(graph.jobs)} submissions, {count} tasks.")
+        for job in graph.jobs:
+            scope = "libraries " + ",".join(map(str, job.array)) if job.array else f"{len(job.libraries)} libraries"
+            print(f"  {job.name} ({scope})")
+            if job.deferred:
+                print(f"    {job.deferred['reason']}. The compute job checks reuse before submitting dependent tasks.")
+        if not args.submit:
+            if count is not None:
+                graph.execute(core, submit=False)
+            return 0
+
+        status = None
+        stages = {}
+        def accepted(job, job_id, script):
+            nonlocal status
+            if status is None:
+                status = Path(core.get_identity_subdir(args, "timing")) / str(job_id)
+                print(f"  Chain timing: orchestrate_tetraploid_swap.py --identity-chain-status {shlex.quote(str(status))}",
+                      flush=True)
+            record = {"job": str(job_id), "script": Path(script).name}
+            if job.array:
+                record["array"] = ",".join(map(str, job.array))
+            save(status, str(job_id), record)
+            if job.deferred:
+                save(status, f"continuation_{job_id}", dict(record, journal=str(dispatch.root)))
+            stages[job.id] = str(job_id)
+            save(status, "submitted", stages)
+        graph.execute(core, on_accepted=accepted)
+        if status:
+            save(status, "dispatched", stages)
+    return 0
+
+
+def generate_identity_assessment_script(lib_num, args, dep_job_ids):
+    root = os.path.join(os.path.abspath(args.identity_reconciliation_root), "all_cell_axis")
+    spec = _assessment_spec(lib_num,args)
+    scratch = os.path.join(root,".worker",f"lib{lib_num}")
+    manifests = os.path.join(scratch, "manifests")
+    receipt_cmd = ["python3","-B",core._identity_helper("identity_tail_receipts.py")]
+    spec_args = ["--spec",json.dumps(spec,separators=(",",":")),"--scratch",scratch,"--plan-time",str(clock.time_ns())]
+    final_root = os.path.join(os.path.abspath(args.identity_reconciliation_root), "aggregate")
+    helper = core._identity_helper("final_identity_assessment.py")
+    manifest = os.path.join(manifests, f"lib{lib_num}.final_call_candidates.tsv.gz")
+    scorer = os.path.join(core.SOFTWARE_BIN, "tetra_score_calls")
+    lines = [
+        "mkdir -p -- "+shlex.quote(scratch),
+        "exec 9>"+shlex.quote(os.path.join(scratch,"worker.lock")),
+        "flock -x 9",
+        shlex.join([*receipt_cmd,"start",*spec_args]),
+        shlex.join(["python3", "-B", helper, "prepare", "--libraries", str(lib_num),
+                    "--candidate-root", core.get_identity_subdir(args, "candidates"),
+                    "--ledger-cache", os.path.join(root, "final_assignment_index.sqlite"),
+                    "--final-root", final_root, "--output-root", manifests]),
+    ]
+    if not getattr(args,"force",False):
+        warm = ["if "+shlex.join([*receipt_cmd,"verify",*spec_args])+"; then"]
+        if args.identity_evidence_mode=="rna-atac":
+            warm.append(_audited_stage_shell([lib_num],args,"axis",publish=True))
+        warm.extend(["  echo 'Reused verified per-library assessment'","  exit 0","fi"])
+        lines[3:3] = warm
+    inputs = [("RNA", core.get_demux_prefix(lib_num))]
+    if args.identity_evidence_mode == "rna-atac":
+        inputs.append(("ATAC", os.path.join(core.get_identity_atac_refresh_root(args),
+                                           f"lib{lib_num}", "demux", f"lib{lib_num}_atac_demuxed")))
+    for modality, prefix in inputs:
+        outdir = os.path.join(scratch, modality.lower())
+        cache = os.path.join(root, "cache", f"lib{lib_num}", modality.lower())
+        output = os.path.join(outdir, f"lib{lib_num}.final_call_axis_scores.tsv.gz")
+        command = [scorer, "--final-call-axis-output", output,
+                   "--candidate_manifest", manifest, "--samples", prefix + ".samples",
+                   "--pileup-sites", prefix + ".pileup_sites.tsv.gz",
+                   "--pileup-observations", prefix + ".pileup_obs.tsv.gz",
+                   "--candidate-axis-temp-dir", cache, "--libname", f"lib{lib_num}",
+                   "--modality", modality, "--threads", str(args.identity_assessment_cpus),
+                   "--final-call-axis-cache-prefix", os.path.join(cache, "evidence"),
+                   "--final-call-axis-memory-mb", str(args.identity_assessment_memory_mb),
+                   "--error_ref", "0.001" if modality == "RNA" else str(args.atac_demux_error_ref),
+                   "--error_alt", "0.001" if modality == "RNA" else str(args.atac_demux_error_alt),
+                   "--min_evidence", str(core.CANDIDATE_AXIS_MIN_EVIDENCE),
+                   "--poor-fit-residual", str(args.identity_poor_fit_residual)]
+        required = [prefix + suffix for suffix in (".samples",".pileup_sites.tsv.gz",".pileup_obs.tsv.gz")]
+        has_sites = " && ".join("[[ -s "+shlex.quote(path)+" ]]" for path in required)
+        if modality == "RNA":
+            ambient_prefix = core.get_contam_prefix(lib_num, core.AMBIENT_PLOT_DEFAULT_CONDITION, "demux")
+            original_fits = os.path.join(core.get_identity_subdir(args, "nuclear"), f"lib{lib_num}.ambient_candidate_fits.tsv")
+            fits = os.path.join(outdir, f"lib{lib_num}.ambient_candidate_fits.tsv")
+            profile = ambient_prefix + ".ambient_endpoint_profile.tsv"
+            state = ambient_prefix + ".ambient_selected_state.tsv"
+            original_menu = core.get_identity_candidate_path(lib_num, args)
+            fit_command = [os.path.join(core.SOFTWARE_BIN, "tet_contam_estimate"),
+                           "-o", ambient_prefix, "--selected-ambient-profile", profile,
+                           "--selected-ambient-state", state, "--candidate-fits-out", fits,
+                           "-T", str(args.identity_assessment_cpus)]
+            choose_source = [
+                "python3", "-B", "-c",
+                "import sys; sys.path.insert(0, " + repr(core.SOFTWARE_BIN) + "); "
+                "from final_identity_assessment import assessment_fit_source; "
+                "print(assessment_fit_source(*sys.argv[1:7], audited=sys.argv[7]=='rna-atac', estimator=sys.argv[8]))",
+                manifest, original_menu, original_fits, ambient_prefix, profile, state, args.identity_evidence_mode,fit_command[0]]
+            lines.extend([
+                "mkdir -p -- " + shlex.quote(outdir),
+                "if " + has_sites + " && [[ -s " + shlex.quote(profile) + " && -s " + shlex.quote(state) + " ]]; then",
+                "  fit_source=$(" + shlex.join(choose_source) + ")",
+                '  case "$fit_source" in',
+                "    published) cp -- " + shlex.join([original_fits, fits]) + " ;;",
+                "    original) " + shlex.join([*fit_command, "--fit-selected-candidates", original_menu]) + " ;;",
+                "    assessment) " + shlex.join([*fit_command, "--fit-selected-candidates", manifest]) + " ;;",
+                '    *) echo "Unexpected assessment fit source: $fit_source" >&2; exit 1 ;;',
+                "  esac",
+                "else",
+                f"  echo 'lib{lib_num} RNA: selected ambient endpoint unavailable; reference Brier retained' >&2",
+                "  rm -f -- " + shlex.quote(fits),
+                "fi",
+            ])
+        else:
+            fits = os.path.join(outdir, f"lib{lib_num}.ambient_candidate_fits.tsv")
+            profile = os.path.join(core.get_identity_subdir(args, "atac"), f"lib{lib_num}.ambient_endpoint_profile.tsv")
+            state = os.path.join(core.get_identity_subdir(args, "atac"), f"lib{lib_num}.ambient_selected_state.tsv")
+            fit_command = ["python3", "-B", core._identity_helper("atac_ambient.py"),
+                           "--fit-selected-candidates", manifest,
+                           "--root", os.path.join(core.get_identity_atac_refresh_root(args), f"lib{lib_num}"),
+                           "--identity-root", os.path.abspath(args.identity_reconciliation_root),
+                           "--output", fits, "--threads", str(args.identity_assessment_cpus)]
+            lines.extend([
+                "mkdir -p -- " + shlex.quote(outdir),
+                "if " + has_sites + " && [[ -s " + shlex.quote(profile) + " && -s " + shlex.quote(state) + " ]]; then",
+                "  " + shlex.join(fit_command),
+                "else",
+                f"  echo 'lib{lib_num} ATAC: selected ambient endpoint unavailable; reference Brier retained' >&2",
+                "  rm -f -- " + shlex.quote(fits),
+                "fi",
+            ])
+        command.extend(["--final-call-axis-expectations", fits,
+                        "--final-call-axis-ambient-profile", profile,
+                        "--final-call-axis-ambient-state", state])
+        lines.extend([
+            "mkdir -p -- " + shlex.join([outdir, cache]),
+            "if " + " && ".join("[[ -s " + shlex.quote(path) + " ]]" for path in required) + "; then",
+            "  axis_command=(" + shlex.join(command) + ")",
+            "  if [[ -s " + shlex.quote(prefix + ".pileup_molecules.tsv.gz") + " ]]; then",
+            "    axis_command+=(--pileup-molecules " + shlex.quote(prefix + ".pileup_molecules.tsv.gz") + ")",
+            "  fi",
+            '  "${axis_command[@]}"',
+            "else",
+            f"  echo 'lib{lib_num} {modality}: site evidence unavailable; all-cell aggregate retains explicit unavailable states' >&2",
+            # Old score files must not supply apparently current evidence when
+            # the selected input no longer exists.
+            "  rm -f -- " + shlex.quote(output),
+            "fi",
+        ])
+    lines.append(shlex.join([*receipt_cmd,"finish",*spec_args]))
+    if args.identity_evidence_mode == "rna-atac":
+        lines.insert(0, _audited_stage_shell([lib_num], args, "finalized"))
+        lines.append(_audited_stage_shell([lib_num], args, "axis", publish=True))
+    return core._write_identity_sbatch(
+        f"identity_assessment_lib{lib_num}", "\n".join(lines), dep_job_ids,
+        cpus=args.identity_assessment_cpus, mem=args.identity_assessment_memory,
+        modules=("miniforge/3", "genomics-base/latest", "htslib/1.20", "cellbouncer/dev"),
+        commands=("python3", "tetra_score_calls", "tet_contam_estimate"))
+
+
+def _assessment_figure_root(lib_nums, args):
+    figure_root = os.path.abspath(args.reconciliation_figure_root)
+    if set(lib_nums) != set(core.ALL_LIBRARIES):
+        figure_root = os.path.join(figure_root, "subset_" + "_".join(
+            f"lib{value}" for value in sorted(lib_nums)))
+    return figure_root
+
+
+def generate_identity_assessment_aggregate_script(lib_nums, args, dep_job_ids, *, source_handoff=None):
+    workers = _identity_validation_workers(lib_nums, args)
+    root = os.path.join(os.path.abspath(args.identity_reconciliation_root), "all_cell_axis")
+    final_root = os.path.join(os.path.abspath(args.identity_reconciliation_root), "aggregate")
+    command = ["python3", "-B", core._identity_helper("final_identity_assessment.py"),
+               "aggregate", "--libraries", *[str(value) for value in lib_nums],
+               "--ledger-cache", os.path.join(root, "final_assignment_index.sqlite"),
+               "--workers", str(workers),
+               "--final-root", final_root, "--rna-root", os.path.join(root, "rna"),
+               "--output-root", final_root]
+    with tempfile.NamedTemporaryFile(mode='w', prefix='assessment_inputs_',suffix='.json',
+                                     dir=core.get_script_dir(),delete=False) as file:
+        json.dump([_assessment_spec(n,args) for n in lib_nums],file,separators=(",",":"))
+        command.extend(["--worker-specs-file",file.name])
+    if args.identity_evidence_mode == "rna-atac":
+        command.extend(["--atac-root", os.path.join(root, "atac")])
+    figure_root = _assessment_figure_root(lib_nums, args)
+    command.extend(["--figure-root", figure_root])
+    if source_handoff:
+        command.extend(["--published-release-handoff", str(source_handoff)])
+    validation = ["python3", "-B", "-u", core._identity_helper("validate_identity_reconciliation.py"), "--workers", str(workers),
+                  "--libraries", *[str(value) for value in lib_nums],
+                  "--demux-root", core.get_demux_mapping_root(),
+                  "--metadata-root", core.get_identity_subdir(args, "metadata"),
+                  "--candidate-root", core.get_identity_subdir(args, "candidates"),
+                  "--nuclear-root", core.get_identity_subdir(args, "nuclear"),
+                  "--mt-root", core.get_identity_subdir(args, "mt"),
+                  "--atac-root", core.get_identity_subdir(args, "atac") if args.identity_evidence_mode == "rna-atac" else "",
+                  "--decisions-root", core.get_identity_subdir(args, "decisions"),
+                  "--reports-root", core.get_identity_subdir(args, "reports"),
+                  "--evidence-mode", args.identity_evidence_mode,
+                  "--final-root", os.path.abspath(args.identity_reconciliation_root),
+                  "--figure-root", figure_root,
+                  "--output-root", core.get_identity_subdir(args, "validation")]
+    body = ('export MPLCONFIGDIR="$TMPDIR/matplotlib"\nmkdir -p "$MPLCONFIGDIR"\n' +
+            shlex.join(command) + "\n" +
+            shlex.join(validation))
+    if args.identity_evidence_mode == "rna-atac":
+        body = (_audited_stage_shell(lib_nums, args, "axis") + "\n" + body + "\n" +
+                _audited_stage_shell(lib_nums, args, "assessed", publish=True))
+    validation_memory = _identity_cohort_memory(lib_nums, minimum_gib=max(12, 8 * workers), full_cohort_gib=64)
+    return core._write_identity_sbatch(
+        "identity_assessment_aggregate", body, dep_job_ids,
+        cpus=workers, mem=max((args.identity_assessment_memory, validation_memory), key=_slurm_memory_kib),
+        modules=("miniforge/3", "genomics-base/latest"), commands=("python3",))
 
 
 def generate_ambient_validation_profile_script(lib_num, plan, force):
@@ -3215,15 +4394,6 @@ export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 mkdir -p "{plan['profile_dir']}"
 {core._ambient_validation_plan_guard_shell(plan)}
 {skip_block}
-
-"{binary}" --help 2>&1 | grep -F -- "--profile_starts" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile lacks --profile_starts" >&2
-    exit 2
-}}
-"{binary}" --version 2>&1 | grep -F "v{core.AMBIENT_PROFILE_REQUIRED_VERSION}" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile must be v{core.AMBIENT_PROFILE_REQUIRED_VERSION}" >&2
-    exit 2
-}}
 
 {production_run}
 awk '
@@ -3420,6 +4590,7 @@ def generate_ambient_validation_aggregate_script(args, cond_list, plans, fixed_j
         })
     spec = {
         "worker_kind": "ambient_validation",
+        "defer_figures": True,
         "output_root": output_root,
         "libraries": libraries,
         "applicability": applicability,
@@ -3449,17 +4620,17 @@ set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 module purge
 {chr(10).join(f'module load {module}' for module in core.AMBIENT_PYTHON_MODULES)}
+module list 2>&1
 echo "Runtime host: $(hostname)"
 echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
 free -h || true
-export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID:-$$}}"
+mkdir -p -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}
+MPLCONFIGDIR=$(mktemp -d -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}/matplotlib_${{SLURM_JOB_ID:-manual}}.XXXXXX)
+export MPLCONFIGDIR
+trap 'rm -rf -- "$MPLCONFIGDIR"' EXIT
 mkdir -p "$MPLCONFIGDIR"
-python3 "{core.AMBIENT_FIGURES_SCRIPT}" --spec "{spec_path}"
+python3 {shlex.quote(os.path.join(core.SOFTWARE_PLOT, 'ambient_figures.py'))} --spec "{spec_path}"
 test -s "{os.path.join(output_root, 'fixed_profile_validation_summary.json')}"
-test -d "{os.path.join(output_root, 'figures')}"
-python3 "{os.path.abspath(core.__file__)}" --_publish-figure-shortcut \
-  ambient_validation "{os.path.join(output_root, 'figures')}" \
-  "{os.path.abspath(core.AGGREGATE_ROOT)}"
 '''
     os.makedirs(log_dir, exist_ok=True)
     core._ambient_write_text(script_path, script, executable=True)
@@ -3479,11 +4650,9 @@ def generate_ambient_swap_profile_script(lib_num, plan, force):
     os.makedirs(log_dir, exist_ok=True)
     os.makedirs(core.get_script_dir(), exist_ok=True)
     os.makedirs(plan["profile_dir"], exist_ok=True)
-    skip_block = ""
-    if not force and core.ambient_validation_profile_outputs_complete(plan):
-        skip_block = (
-            'echo "Matching candidate-roster profile already exists; skipping"\n'
-            "exit 0")
+    spec = plan["profile_spec"]
+    skip_block = "" if force else (
+        f'if {core._fit_receipt_command("reuse", spec)}; then echo "Using verified empty-drop profile"; exit 0; fi')
     script = f'''#!/bin/bash
 #SBATCH --job-name={job_name}
 #SBATCH --output={log_dir}/{job_name}_%j.out
@@ -3499,18 +4668,11 @@ set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 {core.module_block(core.AMBIENT_PYTHON_MODULES + ("htslib/1.20", "cellbouncer/dev"))}
 mkdir -p "{plan['profile_dir']}"
-{core._ambient_validation_plan_guard_shell(plan)}
+exec 9>"{spec['lock']}"
+flock -x 9
 {skip_block}
-
-"{binary}" --help 2>&1 | grep -F -- "--profile_starts" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile lacks --profile_starts" >&2
-    exit 2
-}}
-"{binary}" --version 2>&1 | grep -F "v{core.AMBIENT_PROFILE_REQUIRED_VERSION}" >/dev/null || {{
-    echo "ERROR: deployed tet_ambient_profile must be v{core.AMBIENT_PROFILE_REQUIRED_VERSION}" >&2
-    exit 2
-}}
-
+fit_key=$({core._fit_receipt_command("key", spec)})
+[[ "$fit_key" == "{plan['profile_key']}" ]] || {{ echo "Controlled profile inputs changed after planning" >&2; exit 1; }}
 echo "Fitting deterministic candidate-roster empty-drop profile"
 rm -f "{plan['fixed_profile']}" "{plan['fixed_diagnostics']}"
 "{binary}" -o "{plan['raw_prefix']}" \
@@ -3524,42 +4686,7 @@ rm -f "{plan['fixed_profile']}" "{plan['fixed_diagnostics']}"
   --diagnostics "{plan['fixed_diagnostics']}" \
   -T "${{SLURM_CPUS_PER_TASK}}"
 
-awk '
-    NR == FNR {{if (NF && $1 !~ /^#/) allowed[$1]=1; next}}
-    NF >= 2 {{
-        if (!($1 in allowed)) {{
-            printf "ERROR: non-roster donor %s entered fixed profile\\n", $1 > "/dev/stderr"
-            bad=1
-        }}
-        observed[$1]=1
-        mass += $2
-    }}
-    END {{
-        for (donor in allowed) if (!(donor in observed)) {{
-            printf "ERROR: roster donor %s is absent from fixed profile\\n", donor > "/dev/stderr"
-            bad=1
-        }}
-        if (!(mass > 0.999 && mass < 1.001)) {{
-            printf "ERROR: fixed profile mass sum is %.12g, expected 1\\n", mass > "/dev/stderr"
-            bad=1
-        }}
-        exit bad
-    }}
-' "{plan['production_roster']}" "{plan['fixed_profile']}"
-
-test -s "{plan['fixed_profile']}"
-test -s "{plan['fixed_diagnostics']}"
-profile_starts_successful=$(awk -F '\t' \
-  '$1 == "profile_starts_successful" {{print int($2); exit}}' \
-  "{plan['fixed_diagnostics']}")
-if [[ -z "$profile_starts_successful" ]] || \
-   (( profile_starts_successful < {core.AMBIENT_VALIDATION_PROFILE_MIN_SUCCESSFUL_STARTS} )); then
-    echo "ERROR: no successful ambient-profile optimization start was recorded" >&2
-    exit 1
-fi
-if (( profile_starts_successful < {core.AMBIENT_VALIDATION_PROFILE_STARTS} )); then
-    echo "WARNING: ambient profile completed with $profile_starts_successful of {core.AMBIENT_VALIDATION_PROFILE_STARTS} requested starts; using the best successful fit" >&2
-fi
+{core._fit_receipt_command("seal", spec)} "$fit_key"
 echo "AMBIENT_SWAP_TEST fixed profile complete for lib{lib_num}"
 '''
     core._ambient_write_text(script_path, script, executable=True)
@@ -3592,87 +4719,31 @@ def generate_ambient_swap_arm_script(lib_num, cond, plan, dep_job_id, force):
         profile_mode = arm_spec["profile_mode"]
         fixed_ambient = (
             plan["fixed_profile"] if profile_mode == "fixed" else None)
-        expected_fixed_flag = "true" if profile_mode == "fixed" else "false"
+        spec = core._ambient_arm_fit_spec(lib_num, cond, arm_key, plan=plan)
         command = core.build_contam_command(
             lib_num, cond, assignment_source="demux",
             out_prefix_override=prefix,
             fixed_ambient=fixed_ambient,
             input_overrides=input_overrides)
-        required_suffixes = [
-            ".contam_prof", ".contam_rate", ".allele_ratio",
-            ".contam_diagnostics.tsv", ".cell_source_profile.tsv",
-            ".profile_fit_diagnostics.tsv", ".condf_coverage.tsv",
-            ".run_contract.json", ".decontam.assignments",
-            ".model_fit.tsv",
-        ]
-        if cond.get("runner") == "geometry_gated":
-            required_suffixes.append(".geometry_gate_audit.tsv")
-        completion_tests = " && ".join(
-            f'[[ -s "{prefix}{suffix}" ]]'
-            for suffix in required_suffixes)
-        required_output_tests = "\n".join(
-            f'test -s "{prefix}{suffix}"'
-            for suffix in required_suffixes)
-        cleanup = (
-            f'rm -f {core._ambient_validation_output_cleanup(prefix)} '
-            f'"{prefix}.ambient_swap_test_arm.tsv"\n'
-            f'rm -f "{prefix}.geometry_base_endpoint".* '
-            f'"{prefix}.geometry_fallback_endpoint".*')
-        contract = prefix + ".ambient_swap_test_arm.tsv"
-        run_body = f'''{cleanup}
+        skip = "" if force else (
+            f'if {core._fit_receipt_command("reuse", spec)}; then echo "Using verified arm '
+            f'{arm_spec["arm"]}"; exit 0; fi')
+        blocks.append(f'''(
+mkdir -p "{os.path.dirname(prefix)}"
+exec 9>"{spec['lock']}"
+flock -x 9
+{skip}
+fit_key=$({core._fit_receipt_command("key", spec)})
+rm -f {core._ambient_validation_output_cleanup(prefix)} "{spec['receipt']}"
+rm -f "{prefix}.geometry_base_endpoint".* "{prefix}.geometry_fallback_endpoint".*
 ln -sfn "{plan['demux_prefix']}.counts" "{prefix}.counts"
 ln -sfn "{plan['demux_prefix']}.condf" "{prefix}.condf"
 ln -sfn "{plan['demux_prefix']}.samples" "{prefix}.samples"
-ln -sfn "{assignments}" "{prefix}.assignments"
+cp -- "{assignments}" "{prefix}.assignments.tmp"
+mv -fT -- "{prefix}.assignments.tmp" "{prefix}.assignments"
 {command}
-grep -q $'^ambient_profile_fixed\\t{expected_fixed_flag}$' "{prefix}.model_fit.tsv" || {{
-    echo "ERROR: unexpected ambient-profile mode for {arm_spec['arm']} ({profile_mode})" >&2
-    exit 3
-}}
-fixed_profile_sha256=$(sha256sum "{plan['fixed_profile']}" | awk '{{print $1}}')
-printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \
-  'library' 'condition' 'arm' 'arm_key' 'profile_mode' 'reference_fixed_profile' 'reference_fixed_profile_sha256' 'swap_test_plan_fingerprint' \
-  'lib{lib_num}' '{cond['abbrev']}' '{arm_spec['arm']}' '{arm_key}' '{profile_mode}' \
-  '{plan['fixed_profile']}' "$fixed_profile_sha256" '{plan['plan_fingerprint']}' > "{contract}"
-{required_output_tests}
-'''
-        if force:
-            execution = run_body
-        else:
-            execution = f'''if {completion_tests} && \
-   [[ -s "{contract}" ]] && \
-   grep -q $'^ambient_profile_fixed\\t{expected_fixed_flag}$' "{prefix}.model_fit.tsv"; then
-    current_fixed_sha256=$(sha256sum "{plan['fixed_profile']}" | awk '{{print $1}}')
-    if awk -F '\t' -v sha="$current_fixed_sha256" \
-        -v mode="{profile_mode}" -v fingerprint="{plan['plan_fingerprint']}" '
-        NR == 1 {{for (i=1; i<=NF; i++) col[$i]=i; next}}
-        NR == 2 {{
-            rows++
-            profile_col=(col["reference_fixed_profile_sha256"] ?
-                         col["reference_fixed_profile_sha256"] :
-                         col["fixed_profile_sha256"])
-            mode_ok=(col["profile_mode"] ?
-                     $(col["profile_mode"]) == mode : mode == "fixed")
-            ok=(mode_ok && profile_col && $(profile_col) == sha &&
-                col["swap_test_plan_fingerprint"] &&
-                $(col["swap_test_plan_fingerprint"]) == fingerprint)
-        }}
-        NR > 2 {{rows++}}
-        END {{exit !(ok && rows == 1)}}
-    ' "{contract}"; then
-        echo "Complete {arm_spec['short_label']} output uses the same plan; skipping"
-    else
-        echo "Existing {arm_spec['short_label']} output uses a stale plan; rebuilding"
-{run_body}
-    fi
-else
-{run_body}
-fi
-'''
-        blocks.append(f'''echo "Running {arm_spec['label']}"
-mkdir -p "{os.path.dirname(prefix)}"
-{execution}
-''')
+{core._fit_receipt_command("seal", spec)} "$fit_key"
+)''')
     script = f'''#!/bin/bash
 #SBATCH --job-name={job_name}
 #SBATCH --output={log_dir}/{job_name}_%j.out
@@ -3689,6 +4760,7 @@ set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 {core.module_block()}
 test -s "{plan['fixed_profile']}"
+{core._fit_receipt_command("verify", plan["profile_spec"])} || {{ echo "Invalid controlled donor profile" >&2; exit 1; }}
 {core._ambient_validation_plan_guard_shell(plan)}
 {chr(10).join(blocks)}
 echo "AMBIENT_SWAP_TEST rescoring complete for {cond['abbrev']} lib{lib_num}"
@@ -3697,11 +4769,8 @@ echo "AMBIENT_SWAP_TEST rescoring complete for {cond['abbrev']} lib{lib_num}"
     return script_path
 
 
-def generate_ambient_swap_aggregate_script(args, cond_list, plans, discovery, arm_job_ids):
+def generate_ambient_swap_aggregate_script(args, cond_list, plans, discovery, arm_job_ids, *, science_only=False, describe=False):
     discovery_id = core.ambient_swap_discovery_id(discovery)
-    run_root = core.get_ambient_swap_test_output_root(
-        args, cond_list, discovery_id)
-    output_root = os.path.join(run_root, "identity_reconciliation_figures")
     libraries = []
     applicability = []
     for lib_num, plan in sorted(plans.items()):
@@ -3734,25 +4803,48 @@ def generate_ambient_swap_aggregate_script(args, cond_list, plans, discovery, ar
             "plan_fingerprint": plan["plan_fingerprint"],
             "conditions": conditions,
         })
+        if science_only:
+            libraries[-1]["profile_contract"] = plan["profile_spec"]
+            libraries[-1]["fit_contracts"] = {
+                cond["abbrev"]: {arm["arm"]: core._ambient_arm_fit_spec(lib_num, cond, key, plan=plan)
+                                 for key, arm in core.AMBIENT_SWAP_TEST_ARMS.items()} for cond in cond_list}
     spec = {
         "schema_version": "ambient_swap_figure_input_V2",
-        "output_root": output_root,
-        "run_root": run_root,
-        "condition_short_names": {
-            condition["abbrev"]: core.AMBIENT_CONDITION_SHORT_NAMES.get(
-                condition["abbrev"], condition["abbrev"])
-            for condition in cond_list
-        },
         "identity_event_path": discovery["event_path"],
         "reconciliation_manifest": discovery["manifest_path"],
         "discovery_id": discovery_id,
         "libraries": libraries,
         "applicability": applicability,
     }
-    slug = hashlib.sha256(json.dumps(
-        spec, sort_keys=True).encode("utf-8")).hexdigest()[:10]
-    spec_path = os.path.join(
-        core.get_script_dir(), f"ambient_swap_test_{slug}.worker.json")
+    # The public directory and request ID predate extraction of the numerical
+    # worker. Keep their deployed spellings independent of future figure labels.
+    names = core.AMBIENT_CONDITION_PATH_NAMES if science_only else core.AMBIENT_CONDITION_SHORT_NAMES
+    run_root = core.get_ambient_swap_test_output_root(args, cond_list, discovery_id, names=names)
+    output_root = os.path.join(run_root, "identity_reconciliation_figures")
+    layout = dict(run_root=run_root, output_root=output_root, condition_short_names={
+        condition["abbrev"]: names.get(condition["abbrev"], condition["abbrev"]) for condition in cond_list
+    })
+    slug = hashlib.sha256(json.dumps(dict(spec, **layout), sort_keys=True).encode("utf-8")).hexdigest()[:10]
+    if not science_only:
+        spec.update(layout)
+    if science_only:
+        output = os.path.join(run_root, "identity_evidence_" + slug)
+        name = "identity_controlled_numeric_" + slug
+
+        def materialize(arm_job_ids=None):
+            spec_path = os.path.join(core.get_script_dir(), f"ambient_swap_test_{slug}.worker.json")
+            core._ambient_write_json(spec_path, spec)
+            command = ["python3", "-B", core._identity_helper("controlled_ambient_evidence.py"), spec_path, output]
+            script = core._write_identity_sbatch(
+                name, shlex.join(command), arm_job_ids, cpus=1, mem="8G",
+                modules=core.AMBIENT_PYTHON_MODULES, commands=("python3",))
+            return {"script": script, "spec": spec_path, "output_root": output}
+
+        if describe:
+            return {"spec": spec, "output_root": output, "name": name, "materialize": materialize}
+        return materialize(arm_job_ids)
+
+    spec_path = os.path.join(core.get_script_dir(), f"ambient_swap_test_{slug}.worker.json")
     core._ambient_write_json(spec_path, spec)
     job_name = f"ambS_aggregate_{slug}"
     log_dir = os.path.join(core.get_log_dir(), "AMBIENT_SWAP_TEST")
@@ -3774,10 +4866,14 @@ set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 module purge
 {chr(10).join(f'module load {module}' for module in core.AMBIENT_PYTHON_MODULES)}
+module list 2>&1
 echo "Runtime host: $(hostname)"
 echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
 free -h || true
-export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID:-$$}}"
+mkdir -p -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}
+MPLCONFIGDIR=$(mktemp -d -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}/matplotlib_${{SLURM_JOB_ID:-manual}}.XXXXXX)
+export MPLCONFIGDIR
+trap 'rm -rf -- "$MPLCONFIGDIR"' EXIT
 mkdir -p "$MPLCONFIGDIR"
 STAGING_ROOT="{output_root}.staging.${{SLURM_JOB_ID:-$$}}"
 python3 - "{run_root}" "{output_root}" "$STAGING_ROOT" <<'PY'
@@ -3834,7 +4930,7 @@ if backup_root.exists():
 PY
 test -s "{output_root}/ambient_swap_figure_summary.json"
 test -s "{output_root}/data/ambient_swap_figure_manifest.tsv"
-python3 "{os.path.abspath(core.__file__)}" --_publish-figure-shortcut \
+python3 {shlex.quote(core._identity_helper('orchestrate_tetraploid_swap.py'))} --_publish-figure-shortcut \
   ambient_swap_test "{output_root}" "{os.path.abspath(core.AGGREGATE_ROOT)}"
 '''
     os.makedirs(log_dir, exist_ok=True)
@@ -4160,7 +5256,7 @@ echo "GEX_AMBIENT summary complete: {summary_dir}"
     return script_path, spec_path
 
 
-def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggregate_root, plot_root, libraries, r_libraries, conditions, assignment_sources, script_dir, log_dir, upstream_job_ids, partition, library_prefix, demux_subdir, contamination_subdir, deployed_contam_r, r_array_parallelism, plot_formats, reference_condition, identity_ambient_candidate_set):
+def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggregate_root, plot_root, numerical_plot_root=None, libraries, r_libraries, conditions, assignment_sources, script_dir, log_dir, upstream_job_ids, partition, library_prefix, demux_subdir, contamination_subdir, deployed_contam_r, r_array_parallelism, plot_formats, reference_condition, identity_ambient_candidate_set, identity_evidence=False, render_reports=True, describe=False):
     """Generate the R array, aggregate worker spec, and aggregate sbatch.
 
     Missing optional inputs are recorded as SKIP in per-task status files.
@@ -4272,21 +5368,16 @@ def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggrega
         )
     if not requested_formats:
         requested_formats = ["pdf"]
-    validation_format = "pdf" if "pdf" in requested_formats else requested_formats[0]
 
     orchestrator_path = os.path.abspath(orchestrator_path)
+    if orchestrator_path == os.path.abspath(core.__file__):
+        orchestrator_path = core._identity_helper("orchestrate_tetraploid_swap.py")
     mapping_root = os.path.abspath(mapping_root)
     aggregate_root = os.path.abspath(aggregate_root)
     script_dir = os.path.abspath(script_dir)
     log_dir = os.path.abspath(log_dir)
     plot_root = os.path.abspath(
         plot_root or os.path.join(core.FIGURE_ROOT, "ambient_RNA"))
-    data_dir = os.path.join(plot_root, "data")
-    status_dir = os.path.join(plot_root, "contam_r", "status")
-    os.makedirs(script_dir, exist_ok=True)
-    os.makedirs(log_dir, exist_ok=True)
-    os.makedirs(data_dir, exist_ok=True)
-    os.makedirs(status_dir, exist_ok=True)
     run_name = core._ambient_condition_slug(os.path.basename(plot_root))
     run_token = (
         run_name[:36] + "_" + hashlib.sha1(plot_root.encode("utf-8")).hexdigest()[:8]
@@ -4301,7 +5392,7 @@ def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggrega
                 "plan", f"lib{library}.comparison_context.json",
             )
             try:
-                with open(context_path, "r", encoding="utf-8") as handle:
+                with core.plan_inputs.open_input(context_path) as handle:
                     context = json.load(handle)
             except (OSError, json.JSONDecodeError) as exc:
                 raise ValueError(
@@ -4324,7 +5415,7 @@ def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggrega
                     context.get("replacement_arm_skip_reason", "")),
             }
 
-    manifest_path = os.path.join(data_dir, "contam_r_tasks.tsv")
+    report_rows = []
     manifest_lines = [
         "library\tseries_key\tcondition\tassignment_source\tarm\tarm_key"
         "\tassignment_basis\troster_basis\tcandidate_set\tplan_fingerprint"
@@ -4372,43 +5463,141 @@ def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggrega
                 slug, prefixes[0],
                 prefixes[1], demux_prefix, output_prefix,
             ]
-            manifest_lines.append("\t".join(str(x) for x in values))
-    core._ambient_write_text(manifest_path, "\n".join(manifest_lines) + "\n")
+            values = list(map(str,values))
+            report_rows.append(dict(zip(manifest_lines[0].split("\t"),values)))
+            manifest_lines.append("\t".join(values))
+    manifest_text = "\n".join(manifest_lines) + "\n"
 
-    worker_spec_path = os.path.join(data_dir, "ambient_plot_worker_spec.json")
-    core._ambient_write_json(
-        worker_spec_path,
-        {
-            "schema_version": 3,
-            "mapping_root": mapping_root,
-            "aggregate_root": aggregate_root,
-            "plot_root": plot_root,
-            "libraries": libraries,
-            "conditions": conditions,
-            "assignment_sources": assignment_sources,
-            "series": series,
-            "library_prefix": library_prefix,
-            "demux_subdir": demux_subdir,
-            "contamination_subdir": contamination_subdir,
-            "plot_formats": requested_formats,
-            "reference_condition": reference_series,
-            "comparison_mode": (
+    worker_spec = {
+        "schema_version": 3,
+        "mapping_root": mapping_root,
+        "aggregate_root": aggregate_root,
+        "plot_root": plot_root,
+        "libraries": libraries,
+        "conditions": conditions,
+        "assignment_sources": assignment_sources,
+        "series": series,
+        "library_prefix": library_prefix,
+        "demux_subdir": demux_subdir,
+        "contamination_subdir": contamination_subdir,
+        "plot_formats": requested_formats,
+        "reference_condition": reference_series,
+        "comparison_mode": (
                 core.IDENTITY_AMBIENT_SELECTOR if four_arm_mode else "legacy"),
-            "identity_ambient_candidate_set": (
+        "identity_ambient_candidate_set": (
                 identity_ambient_candidate_set),
-            "identity_arm_applicability": identity_arm_applicability,
-        },
-    )
+        "identity_arm_applicability": identity_arm_applicability,
+    }
+    if four_arm_mode:
+        if numerical_plot_root and os.path.abspath(numerical_plot_root) != plot_root:
+            worker_spec["numerical_plot_root"] = os.path.abspath(numerical_plot_root)
+        worker_spec["software_bin"] = core.SOFTWARE_BIN
+        worker_spec["identity_arm_fit_specs"] = {
+            str(library): {
+                item["key"]: core._plot_arm_fit_spec(worker_spec,library,item)
+                for item in series if item["arm_key"] != "reconciled_replacement"
+                or identity_arm_applicability[str(library)]["replacement_arm_eligible"]
+            } for library in libraries
+        }
+    if identity_evidence and not four_arm_mode:
+        raise ValueError("Identity evidence requires a four-arm specification")
+    n_tasks = len(report_rows)
+    if n_tasks == 0:
+        raise ValueError("AMBIENT_PLOTS generated no applicable contam.R tasks")
+    dispatch = None
+    def materialize(*, render_reports=render_reports, script_dir=script_dir):
+        nonlocal dispatch
+        if dispatch is None:
+            os.makedirs(script_dir,exist_ok=True)
+            dispatch = tempfile.mkdtemp(prefix="ambient_dispatch_",dir=script_dir)
+        return _materialize_plot_bundle(worker_spec,manifest_text,n_tasks,run_token,script_dir=dispatch,
+                                        log_dir=log_dir,partition=partition,identity_evidence=identity_evidence,
+                                        render_reports=render_reports,deployed_contam_r=deployed_contam_r,
+                                        upstream_job_ids=upstream_job_ids,
+                                        orchestrator_path=orchestrator_path)
+    if describe:
+        return dict(worker_spec=worker_spec, report_rows=report_rows, n_r_tasks=n_tasks,
+                    plot_root=plot_root, renderer=deployed_contam_r, four_arm=four_arm_mode,
+                    numeric_name="ambN_"+run_token, report_name="ambR_"+run_token,
+                    aggregate_name="ambP_"+run_token, materialize=materialize)
+    return materialize()
 
+
+def _materialize_plot_bundle(worker_spec, manifest_text, n_tasks, run_token, *, script_dir, log_dir,
+                             partition, identity_evidence, render_reports, deployed_contam_r,
+                             upstream_job_ids, orchestrator_path):
+    plot_root = worker_spec["plot_root"]
+    aggregate_root = worker_spec["aggregate_root"]
+    formats = worker_spec["plot_formats"]
+    validation_format = "pdf" if "pdf" in formats else formats[0]
+    four_arm_mode = worker_spec["comparison_mode"] == core.IDENTITY_AMBIENT_SELECTOR
+    data_dir = os.path.join(plot_root, "data")
+    status_dir = os.path.join(plot_root, "contam_r", "status")
+    os.makedirs(log_dir, exist_ok=True)
+    manifest_path = os.path.join(script_dir, "contam_r_tasks.tsv")
+    worker_spec_path = os.path.join(script_dir, "ambient_plot_worker_spec.json")
+    if not os.path.isfile(worker_spec_path):
+        core._ambient_write_json(worker_spec_path,worker_spec)
+
+    python_module_lines = "\n".join(
+        f"module load {module}" for module in core.AMBIENT_PYTHON_MODULES
+    )
+    def aggregate_header(job_prefix):
+        return f'''#!/bin/bash
+#SBATCH --job-name={job_prefix}_{run_token}
+#SBATCH --output={log_dir}/ambient_plots_%j.out
+#SBATCH --error={log_dir}/ambient_plots_%j.err
+#SBATCH --chdir={core.AGGREGATE_ROOT}
+#SBATCH --time={core.SLURM_TIME}
+#SBATCH --cpus-per-task={core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['ambient_generate_plot_job_bundle.aggregate']['cpus']}
+#SBATCH --mem={core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['ambient_generate_plot_job_bundle.aggregate']['memory']}
+#SBATCH --partition={partition}
+#SBATCH --nodes=1
+
+set -euo pipefail
+export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
+module purge
+{python_module_lines}
+module list 2>&1
+echo "Runtime host: $(hostname)"
+echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
+free -h || true
+'''
+    render_receipt = os.path.join(data_dir, "ambient_render_spec.json")
+    numeric_script_path = None
+    numeric_view = None
+    if identity_evidence:
+        numeric_view = os.path.join(script_dir, "identity_evidence")
+        numeric_script_path = os.path.join(script_dir, f"ambient_numeric_{run_token}.sbatch")
+        numeric_script = aggregate_header("ambN") + (
+            f"python3 {shlex.quote(os.path.join(core.SOFTWARE_BIN, 'four_arm_evidence.py'))} "
+            f"--spec {shlex.quote(worker_spec_path)} "
+            f"--numeric-view {shlex.quote(numeric_view)}\n")
+        if not os.path.exists(numeric_script_path):
+            core._ambient_write_text(numeric_script_path, numeric_script, executable=True)
+    bundle = {
+        "renderer": os.path.abspath(deployed_contam_r),
+        "four_arm": four_arm_mode,
+        "numeric_sbatch": numeric_script_path,
+        "numeric_view": numeric_view,
+        "render_receipt": render_receipt,
+        "r_manifest": manifest_path,
+        "worker_spec": worker_spec_path,
+        "r_sbatch": None,
+        "aggregate_sbatch": None,
+        "plot_root": plot_root,
+        "n_r_tasks": n_tasks,
+    }
+    if not render_reports:
+        return bundle
+
+    # Only an explicit report request publishes plot inputs and array scripts.
+    os.makedirs(status_dir,exist_ok=True)
+    core._ambient_write_text(manifest_path,manifest_text)
+    core._ambient_write_text(os.path.join(data_dir,"contam_r_tasks.tsv"),manifest_text)
+    core._ambient_write_json(os.path.join(data_dir,"ambient_plot_worker_spec.json"),worker_spec)
     r_script_path = os.path.join(
         script_dir, f"ambient_plots_{run_token}_contam_r.sbatch")
-    n_tasks = len(manifest_lines) - 1
-    if n_tasks < 1:
-        raise ValueError("AMBIENT_PLOTS generated no applicable contam.R tasks")
-    array_limit = ""
-    if r_array_parallelism is not None:
-        r_array_parallelism = max(1, min(int(r_array_parallelism), n_tasks))
-        array_limit = f"%{r_array_parallelism}"
     r_dep_line = core._ambient_dependency_line(upstream_job_ids)
     r_script = f'''#!/bin/bash
 #SBATCH --job-name=ambR_{run_token}
@@ -4420,13 +5609,14 @@ def ambient_generate_plot_job_bundle(*, orchestrator_path, mapping_root, aggrega
 #SBATCH --mem={core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['ambient_generate_plot_job_bundle.r_array']['memory']}
 #SBATCH --partition={partition}
 #SBATCH --nodes=1
-#SBATCH --array=1-{n_tasks}{array_limit}
+#SBATCH --array=1-{n_tasks}
 {r_dep_line}
 
 set -euo pipefail
 export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
 module purge
 module load {core.AMBIENT_R_MODULE}
+module list 2>&1
 echo "Runtime host: $(hostname)"
 echo "SLURM job: ${{SLURM_JOB_ID:-not-set}} array task ${{SLURM_ARRAY_TASK_ID:-not-set}}"
 free -h || true
@@ -4436,29 +5626,40 @@ CONTAM_R={core._ambient_shell(os.path.abspath(deployed_contam_r))}
 PLOT_ROOT={core._ambient_shell(plot_root)}
 STATUS_DIR={core._ambient_shell(status_dir)}
 FOUR_ARM_MODE={1 if four_arm_mode else 0}
+IDENTITY_EVIDENCE={1 if identity_evidence else 0}
 
-row=$(awk -F '\t' -v n="$SLURM_ARRAY_TASK_ID" 'NR == n + 1 {{print; exit}}' "$MANIFEST")
+render_id=${{SLURM_ARRAY_JOB_ID:-${{SLURM_JOB_ID:-$$}}}}
+render_row() (
+index="$1"
+row=$(awk -F '\t' -v n="$index" 'NR == n + 1 {{print; exit}}' "$MANIFEST")
 if [ -z "$row" ]; then
-    echo "No manifest row for array task $SLURM_ARRAY_TASK_ID" >&2
+    echo "No manifest row for array task $index" >&2
     exit 1
 fi
 IFS=$'\t' read -r library series_key condition assignment_source_key arm arm_key assignment_basis roster_basis candidate_set plan_fingerprint condition_slug primary_prefix compat_prefix demux_prefix output_prefix <<< "$row"
 mkdir -p "$STATUS_DIR" "$(dirname "$output_prefix")" "$PLOT_ROOT/.staging"
 status_file="$STATUS_DIR/${{condition_slug}}.lib${{library}}.tsv"
 
+contract=(python3 -B {shlex.quote(core._identity_helper("identity_job_contracts.py"))}
+          --report-manifest "$MANIFEST" --index "$index" --plot-root "$PLOT_ROOT" --renderer "$CONTAM_R")
+
 write_status() {{
     local state="$1"
     local reason="$2"
     local source="${{3:-}}"
-    local tmp="${{status_file}}.tmp.${{SLURM_ARRAY_JOB_ID}}.${{SLURM_ARRAY_TASK_ID}}"
-    printf 'library\tcondition\tassignment_source\tseries_key\tstatus\treason\tsource_prefix\n%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$library" "$condition" "$assignment_source_key" "$series_key" "$state" "$reason" "$source" > "$tmp"
+    local tmp="${{status_file}}.tmp.$render_id.$index"
+    printf 'library\tcondition\tassignment_source\tseries_key\tstatus\treason\tsource_prefix\tplan_fingerprint\n%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$library" "$condition" "$assignment_source_key" "$series_key" "$state" "$reason" "$source" "$plan_fingerprint" > "$tmp"
     mv -f "$tmp" "$status_file"
 }}
 
 skip_task() {{
     echo "SKIP $condition lib$library: $1"
+    if [ "$IDENTITY_EVIDENCE" -eq 1 ]; then
+        fail_task "$1" "${{2:-}}"
+    fi
     write_status "SKIP" "$1" "${{2:-}}"
+    "${{contract[@]}}" --record-skip
     exit 0
 }}
 
@@ -4468,6 +5669,9 @@ fail_task() {{
     exit 1
 }}
 
+exec 8>"$status_file.lock"
+flock -x 8
+write_status "RUNNING" "started" ""
 source_prefix="$primary_prefix"
 if [ ! -s "${{source_prefix}}.contam_rate" ] && [ -s "${{compat_prefix}}.contam_rate" ]; then
     source_prefix="$compat_prefix"
@@ -4548,10 +5752,11 @@ if ! Rscript -e 'for (p in c("ggplot2", "ggsci", "cowplot")) if (!requireNamespa
     fail_task "missing_R_plot_dependency" "$source_prefix"
 fi
 
-stage_dir="$PLOT_ROOT/.staging/${{condition_slug}}.lib${{library}}.${{SLURM_ARRAY_JOB_ID}}.${{SLURM_ARRAY_TASK_ID}}"
+stage_dir="$PLOT_ROOT/.staging/${{condition_slug}}.lib${{library}}.$render_id.$index"
 rm -rf "$stage_dir"
 mkdir -p "$stage_dir"
 trap 'rm -rf "$stage_dir"' EXIT
+"${{contract[@]}}" --begin "$stage_dir/inputs"
 stage_prefix="$stage_dir/lib${{library}}"
 ln -s "${{source_prefix}}.contam_rate" "${{stage_prefix}}.contam_rate"
 ln -s "${{source_prefix}}.contam_prof" "${{stage_prefix}}.contam_prof"
@@ -4565,42 +5770,33 @@ for suffix in .contam.pdf .contam.png .contam.stats; do
 done
 
 for suffix in .contam.pdf .contam.png .contam.stats; do
-    publish_tmp="${{output_prefix}}${{suffix}}.tmp.${{SLURM_ARRAY_JOB_ID}}.${{SLURM_ARRAY_TASK_ID}}"
+    publish_tmp="${{output_prefix}}${{suffix}}.tmp.$render_id.$index"
     install -m 0644 "${{stage_prefix}}${{suffix}}" "$publish_tmp"
     mv -f "$publish_tmp" "${{output_prefix}}${{suffix}}"
 done
 write_status "PASS" "validated" "$source_prefix"
+"${{contract[@]}}" --finish "$stage_dir/inputs"
 echo "PASS $condition lib$library"
+)
+if (( $# )); then
+    for index in "$@"; do render_row "$index"; done
+else
+    render_row "${{SLURM_ARRAY_TASK_ID:?missing manifest row index}}"
+fi
 '''
-    core._ambient_write_text(r_script_path, r_script, executable=True)
+    if render_reports:
+        core._ambient_write_text(r_script_path, r_script, executable=True)
 
     aggregate_script_path = os.path.join(
         script_dir, f"ambient_plots_{run_token}_aggregate.sbatch")
-    python_module_lines = "\n".join(
-        f"module load {module}" for module in core.AMBIENT_PYTHON_MODULES
-    )
-    aggregate_script = f'''#!/bin/bash
-#SBATCH --job-name=ambP_{run_token}
-#SBATCH --output={log_dir}/ambient_plots_%j.out
-#SBATCH --error={log_dir}/ambient_plots_%j.err
-#SBATCH --chdir={core.AGGREGATE_ROOT}
-#SBATCH --time={core.SLURM_TIME}
-#SBATCH --cpus-per-task={core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['ambient_generate_plot_job_bundle.aggregate']['cpus']}
-#SBATCH --mem={core._RUN_PARAMETERS['project']['SBATCH_RESOURCES']['ambient_generate_plot_job_bundle.aggregate']['memory']}
-#SBATCH --partition={partition}
-#SBATCH --nodes=1
-
-set -euo pipefail
-export CELLBOUNCER_RUN_PARAMETERS={shlex.quote(core.RUN_PARAMETERS_PATH)}
-module purge
-{python_module_lines}
-echo "Runtime host: $(hostname)"
-echo "SLURM job: ${{SLURM_JOB_ID:-not-set}}"
-free -h || true
-export MPLCONFIGDIR="${{SLURM_TMPDIR:-/tmp}}/matplotlib-${{SLURM_JOB_ID}}"
+    aggregate_script = aggregate_header("ambP") + f'''
+mkdir -p -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}
+MPLCONFIGDIR=$(mktemp -d -- {shlex.quote(os.path.join(core.AGGREGATE_ROOT, 'tmp'))}/matplotlib_${{SLURM_JOB_ID:-manual}}.XXXXXX)
+export MPLCONFIGDIR
+trap 'rm -rf -- "$MPLCONFIGDIR"' EXIT
 mkdir -p "$MPLCONFIGDIR"
 
-python3 {core._ambient_shell(core.AMBIENT_FIGURES_SCRIPT)} --spec {core._ambient_shell(worker_spec_path)}
+python3 {core._ambient_shell(os.path.join(core.SOFTWARE_PLOT, 'ambient_figures.py'))} --spec {core._ambient_shell(worker_spec_path)}
 test -s {core._ambient_shell(os.path.join(data_dir, 'ambient_rate_metrics.tsv'))}
 test -s {core._ambient_shell(os.path.join(plot_root, 'kde', f'kde_all_libraries.{validation_format}'))}
 {chr(10).join('test -s ' + core._ambient_shell(path) for path in ([
@@ -4620,16 +5816,25 @@ python3 {core._ambient_shell(orchestrator_path)} --_publish-figure-shortcut \
   {core._ambient_shell(os.path.abspath(aggregate_root))}
 echo "AMBIENT_PLOTS aggregate outputs validated: {plot_root}"
 '''
-    core._ambient_write_text(aggregate_script_path, aggregate_script, executable=True)
+    if four_arm_mode:
+        verify = ("import sys; sys.path.insert(0,sys.argv[1]); import orchestrate_tetraploid_swap as cb; "
+                  "sys.exit(0 if cb._ambient_figures().report_current(sys.argv[2]) else 'Unverified four-arm report generation')")
+        # Verify the selected immutable generation, independent of the public report pointer.
+        start = aggregate_script.index("test -s ",aggregate_script.index(" --spec "))
+        end = aggregate_script.index("echo \"AMBIENT_PLOTS aggregate outputs validated",start)
+        aggregate_script = (aggregate_script[:start] + shlex.join(
+            ["python3","-B","-c",verify,core.SOFTWARE_BIN,worker_spec_path]) + "\n" + aggregate_script[end:])
+    else:
+        contract = shlex.join(["python3","-B",core._identity_helper("identity_job_contracts.py"),
+                    "--legacy-render",worker_spec_path,manifest_path,os.path.join(core.SOFTWARE_PLOT,"ambient_figures.py")])
+        target = "python3 " + core._ambient_shell(os.path.join(core.SOFTWARE_PLOT,"ambient_figures.py"))
+        aggregate_script = aggregate_script.replace(target, "exec 8>" + shlex.quote(os.path.join(data_dir,"legacy_render.lock")) +
+            "\nflock -x 8\n"+contract+' --begin "$MPLCONFIGDIR/inputs"\n'+target,1)
+        aggregate_script += contract + ' --finish "$MPLCONFIGDIR/inputs"\n'
+    if render_reports:
+        core._ambient_write_text(aggregate_script_path, aggregate_script, executable=True)
 
-    return {
-        "r_manifest": manifest_path,
-        "worker_spec": worker_spec_path,
-        "r_sbatch": r_script_path,
-        "aggregate_sbatch": aggregate_script_path,
-        "plot_root": plot_root,
-        "n_r_tasks": n_tasks,
-    }
+    return dict(bundle,r_sbatch=r_script_path,aggregate_sbatch=aggregate_script_path)
 
 
 def _asatac_script(root, config, stage, commands, imports, dependencies, array, native, hal, hal_stats, script_name, dependency_kind):

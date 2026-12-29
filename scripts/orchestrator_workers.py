@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """GEX computation and result-maintenance workers.
 
-Implementation module for orchestrate_tetraploid.py. The public orchestrator
+Implementation module for orchestrate_tetraploid_swap.py. The public orchestrator
 owns live run configuration and preserves the established command interface.
 """
 import argparse
 import atexit
 import csv
 import gzip
-import hashlib
 import json
 import math
 import os
@@ -17,8 +16,15 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+from identity_release_receipts import (_audited_file_stamp, audited_identity_stage_current,
+                                       bind_repaired_mt_score, record_audited_identity_stage,
+                                       require_audited_identity_stage, require_mt_repairable_audit)
+from mt_pairwise_contract import mt_scores_cover_candidates
+from identity_reconciliation_common import identity_scores_cover_candidates
 
 # Bound once by the public entry point. Reading that live module avoids stale
 # copies of paths changed by configure_runtime_roots() and run().
@@ -28,6 +34,48 @@ core = None
 def bind_context(context):
     global core
     core = context
+
+
+def reusable_native_mt(library, candidate, score, inputs, index, binary, *, record=False):
+    """Require candidate coverage, source freshness and equivalent barcode semantics."""
+    from mt_pairwise_contract import capture_policy_sources, inspect_legacy_mt, known_mt_input_changed
+    inputs = list(map(Path, inputs))
+    if not mt_scores_cover_candidates(candidate, score, [p for p in inputs if p.is_file()],
+                                      require_native=True, record=record):
+        return False
+    if known_mt_input_changed(candidate, score, inputs):
+        return False
+    try:
+        provenance = capture_policy_sources(candidate, score)
+    except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, csv.Error):
+        provenance = None
+    if provenance is not None:
+        if not provenance:
+            return True
+        bam, panel, sites, pairwise = inputs
+        if provenance[1:] == [p.absolute() for p in (bam, Path(index), panel, sites, pairwise)]:
+            return True
+    # An old exact-key scorer may have silently missed known group-1 reads.
+    # Only a read-only inspection of the original indexed MT inputs can
+    # distinguish those cases from true zero depth. Never reinterpret group 2.
+    if not all(p.is_file() for p in [*inputs, Path(index), Path(binary)]):
+        return False
+    return inspect_legacy_mt(library, candidate, score, inputs, index, binary, record=record)
+
+
+def same_reduced_table(left, right):
+    """Compare small generated tables without gzip header/time differences."""
+    opener = gzip.open if str(left).endswith('.gz') else open
+    try:
+        with opener(left, 'rb') as first, opener(right, 'rb') as second:
+            while True:
+                a, b = first.read(1024 * 1024), second.read(1024 * 1024)
+                if a != b:
+                    return False
+                if not a:
+                    return True
+    except (OSError, EOFError):
+        return False
 
 
 def _cleanup_nonempty_file(path):
@@ -253,7 +301,17 @@ def cleanup_results_worker(spec_path):
             any(top.name.startswith(name) for name in recognized_names)
         )
 
-    if top_children and not (latest_plot or latest_validation or latest_swap):
+    # Scientific dispatches can point at any retained generation, including a
+    # subset that never requested figures. Report completion is independent.
+    protected_science = set()
+    for top in top_children:
+        for selection in (top, *top.glob("auto_*")):
+            if any(p.is_dir() for p in selection.glob("identity_evidence*")):
+                protected_science.add(selection.resolve())
+                keep_tops.add(top.resolve())
+                kept.append(("IDENTITY_EVIDENCE", str(selection)))
+
+    if top_children and not (latest_plot or latest_validation or latest_swap or protected_science):
         raise RuntimeError(
             "ambient_rna contains directories but no completed result marker; "
             "refusing to delete any aggregate result")
@@ -270,7 +328,8 @@ def cleanup_results_worker(spec_path):
         if keep_swap_generation is not None:
             for generation in sorted(top.glob("auto_*")):
                 if (generation.is_dir() and not generation.is_symlink() and
-                        generation.resolve() != keep_swap_generation):
+                        generation.resolve() != keep_swap_generation and
+                        generation.resolve() not in protected_science):
                     remove_tree(
                         generation, ambient_root, "aggregate_results",
                         "older AMBIENT_SWAP_TEST generation")
@@ -328,7 +387,7 @@ def cleanup_results_worker(spec_path):
         for root_text, dirnames, filenames in os.walk(current_plot):
             dirnames[:] = [
                 name for name in dirnames
-                if not Path(root_text, name).is_symlink()]
+                if not Path(root_text, name).is_symlink() and not name.startswith("identity_evidence")]
             for filename in filenames:
                 if not filename.lower().endswith((".pdf", ".png")):
                     continue
@@ -342,6 +401,7 @@ def cleanup_results_worker(spec_path):
     if ambient_root.is_dir():
         stale_dirs = []
         for root_text, dirnames, _ in os.walk(ambient_root):
+            dirnames[:] = [name for name in dirnames if not name.startswith("identity_evidence")]
             for name in list(dirnames):
                 if (name == ".staging" or ".staging." in name or
                         ".previous." in name or
@@ -443,7 +503,7 @@ def cleanup_results_worker(spec_path):
         for root_text, dirnames, filenames in os.walk(log_root):
             dirnames[:] = [
                 name for name in dirnames
-                if not Path(root_text, name).is_symlink()]
+                if not Path(root_text, name).is_symlink() and not name.startswith("identity_evidence")]
             relative_root = str(Path(root_text).resolve().relative_to(log_root))
             for filename in filenames:
                 extension = Path(filename).suffix.lower()

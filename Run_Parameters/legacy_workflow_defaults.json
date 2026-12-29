@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "defaults": {
+    "joint_doublet_output_root": null,
+    "joint_doublet_source_output_root": null,
+    "joint_doublet_validation_root": null,
+    "joint_doublet_task_search_root": "/mnt/beegfs/home/b/Doublet_ATAC_RNA/task_scratch",
+    "joint_doublet_targeted_output_root": "/mnt/beegfs/tetraploid_multiome_cis_trans/3P/analysis/aggregate_library_analysis/joint_doublet_validation_20260920_v4/proposed_targeted_validation_optimized_unsubmitted_v3",
+    "joint_doublet_calibration_library": 25,
+    "joint_doublet_heldout_libraries": [],
+    "joint_doublet_regression_libraries": [],
+    "joint_doublet_evidence_mode": "SITE_AND_MOLECULE",
+    "joint_doublet_frozen_spec": null,
+    "joint_doublet_targeted_input_manifest": null,
+    "joint_doublet_frozen_comparisons": null,
+    "joint_doublet_repair_plan": null,
+    "joint_doublet_repair_cpus": 40,
+    "joint_doublet_repair_threads": 32,
+    "joint_doublet_repair_memory": "256G",
+    "joint_doublet_repair_max_concurrent": 0,
+    "joint_doublet_score_max_concurrent": 0,
+    "joint_doublet_validation_worker_cpus": 8,
+    "joint_doublet_validation_worker_memory": "32G",
+    "joint_doublet_validation_max_concurrent": 0,
+    "joint_doublet_temp_root": null,
+    "joint_doublet_action": "FULL",
+    "joint_doublet_rna_score_job_id": null,
+    "joint_doublet_atac_score_job_id": null,
+    "joint_doublet_gather_job_id": null,
+    "joint_doublet_partial_output_root": null,
+    "joint_doublet_analysis_output_root": null,
+    "joint_doublet_trim_modality": "ATAC",
+    "joint_doublet_min_running_hours": 4.0,
+    "joint_doublet_protected_libraries": [
+      25
+    ],
+    "joint_doublet_ambient_assignment_source": "demux",
+    "joint_doublet_max_runner_ups": 8,
+    "joint_doublet_uncertain_llr": 20.0,
+    "joint_doublet_min_evidence": 10,
+    "joint_doublet_max_second_fraction": 0.95,
+    "joint_doublet_folds": 5,
+    "joint_doublet_rna_error_ref": 0.001,
+    "joint_doublet_rna_error_alt": 0.001,
+    "joint_doublet_atac_error_ref": 0.005,
+    "joint_doublet_atac_error_alt": 0.005,
+    "joint_doublet_atac_threads": 32,
+    "joint_doublet_prepare_cpus": 1,
+    "joint_doublet_atac_cpus": 40,
+    "joint_doublet_score_cpus": 8,
+    "joint_doublet_gather_cpus": 1,
+    "joint_doublet_analysis_cpus": 1,
+    "joint_doublet_prepare_memory": "8G",
+    "joint_doublet_atac_memory": "256G",
+    "joint_doublet_score_memory": "32G",
+    "joint_doublet_gather_memory": "256G",
+    "joint_doublet_analysis_memory": "64G",
+    "joint_doublet_time": "7-00:00:00"
+  },
+  "legacy_arguments": {
+    "benchmark_pilot_root": "/mnt/beegfs/home/b/CellBouncer_Pilot_7_19_12.bQFOJj",
+    "benchmark_output_root": "/mnt/beegfs/home/b/CellBouncer_ATAC_Score_Benchmark_lib12"
+  },
+  "presets": {
+    "identity_pilot": {
+      "libraries": [
+        "7",
+        "19",
+        "12"
+      ],
+      "stage": "IDENTITY_RECONCILIATION",
+      "output_suffix": "pilot_7_19_12",
+      "message": "Identity pilot: libraries 7, 19, 12; library 8 supplies existing reciprocal context only."
+    },
+    "lib19_full_test": {
+      "libraries": [
+        "19"
+      ],
+      "stage": "CONDF,DEMUX,EMPTY_DROPS,CONTAM,PLOIDY_NN,TETRA_REFINE,POSTHOC,HYBRID",
+      "with_posthoc": true,
+      "with_hybrid": true
+    }
+  },
+  "identity_runner": {
+    "output_root": "/mnt/beegfs/home/b/CellBouncer_Identity_Workflow_20261210/runs/round01"
+  }
+}

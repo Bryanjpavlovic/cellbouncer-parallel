@@ -260,7 +260,6 @@ export MPLBACKEND=Agg
 
 
 def render_import_script(args: argparse.Namespace, paths: dict[str, Path], task_count: int) -> str:
-    concurrency = min(args.array_concurrency, task_count)
     force = " --force" if args.force else ""
     exclusions = ",".join(args.exclude_chrom)
     return sbatch_header(
@@ -271,7 +270,7 @@ def render_import_script(args: argparse.Namespace, paths: dict[str, Path], task_
         memory=args.import_memory,
         duration=args.time,
         working_directory=paths["analysis_root"],
-        array=f"0-{task_count - 1}%{concurrency}",
+        array=f"0-{task_count - 1}",
     ) + f"""
 TASK_TABLE={quote(paths['task_table'])}
 WORKER={quote(paths['worker'])}
@@ -463,7 +462,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--partition", default="compute")
     parser.add_argument("--time", default="7-00:00:00")
-    parser.add_argument("--array-concurrency", type=positive_int, default=12)
+    parser.add_argument("--array-concurrency", type=int, help="Legacy option. Slurm controls array concurrency.")
     parser.add_argument("--import-cpus", type=positive_int, default=8)
     parser.add_argument("--import-memory", default="96G")
     parser.add_argument("--atac-cpus", type=positive_int, default=32)
