@@ -4606,6 +4606,8 @@ def identity_reconciliation_readiness(lib_nums, args, write_report=True):
                 {"schema_version": "identity_site_fold_scores_v3_nearest_rival"})
         rna_fit_ok = _identity_table_contract(paths["RNA ambient candidate fits"],
             ("model_version", "fit_status"), {"model_version": "native_conditional_common_receiver_basis_v2"})
+        from atac_ambient import model_version
+        atac_mode = getattr(args, "atac_ambient_model", "three-component")
         atac_ok = (args.identity_evidence_mode != "rna-atac" or
                    _identity_table_contract(paths["ATAC candidate scores"],
                        ("schema_version", "atac_comparison_model", "atac_nearest_rival_status", "atac_competition_scope",
@@ -4613,8 +4615,8 @@ def identity_reconciliation_readiness(lib_nums, args, write_report=True):
                         "atac_competition_rival_count", "atac_competition_min_discriminating_fragments",
                         "atac_winner_hypothesis_id", "atac_winner_donor_genotype",
                         "atac_winner_discriminating_fragments", "atac_winner_comparison_status"),
-                       {"schema_version": "ATAC_LINKED_CK_V4",
-                        "atac_comparison_model": "ATAC_LINKED_CK_FIXED_PROFILE_V4"}))
+                       {"schema_version": model_version(atac_mode),
+                        "atac_comparison_model": model_version(atac_mode, fixed=True)}))
         assessment_ok = lib_num in aggregate_libraries and lib_num not in unassessed_libraries
         mt_ok = check_file_exists(paths["MT identity scores"])
         audit_ok = not with_atac or identity_audit_current(lib_num, args)
@@ -10774,6 +10776,9 @@ Named condition sets:
     refresh_group.add_argument("--atac-ambient-min-profile-barcodes", type=int, default=_run_default('atac_ambient_min_profile_barcodes'))
     refresh_group.add_argument("--atac-ambient-min-cell-fragments", type=int, default=_run_default('atac_ambient_min_cell_fragments'))
     refresh_group.add_argument("--atac-ambient-support-delta", type=float, default=_run_default('atac_ambient_support_delta'))
+    refresh_group.add_argument("--atac-ambient-model", choices=("three-component", "two-component"),
+                               default=_RUN_PARAMETERS['defaults'].get('atac_ambient_model', 'three-component'),
+                               help="Fit c and r (three-component default) or fix r=0.5 for distinct pairs (two-component).")
     refresh_group.add_argument("--atac-ambient-source-file", default=_run_default('atac_ambient_source_file'),
                                help="Optional additional atomic source roster/template; default reuses the RNA ambient roster when available")
     refresh_group.add_argument("--atac-refresh-background-sample-modulus", type=int, default=_run_default('atac_refresh_background_sample_modulus'))

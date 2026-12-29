@@ -33,7 +33,8 @@ import atac_posthoc
 VERSION = 'atac_refresh_template_v4'
 EVIDENCE_VERSION = 'atac_fragment_evidence_v6'
 RNA_FIT_VERSION = 'native_conditional_common_receiver_basis_v2'
-ATAC_FIT_VERSION = 'ATAC_LINKED_CK_V4_CAPTURE_OWNERSHIP_1'
+from atac_ambient import BALANCE_FIELDS, DEFAULT_MODEL, NATIVE_OPTIMIZER, fit_fields, model_version, native_outputs_current
+ATAC_FIT_VERSION = model_version() + '_CAPTURE_OWNERSHIP_1'
 DEMUX_SUFFIXES = ('.counts', '.samples', '.assignments', '.summary', '.diagnostics.gz', '.runner_ups.gz')
 SCORE_FIELDS = ('library', 'barcode', 'hypothesis_id', 'state_notation', 'donor_genotype',
                 'atac_log_likelihood', 'atac_delta_ll_vs_current', 'atac_informative_depth',
@@ -49,7 +50,7 @@ SCORE_FIELDS = ('library', 'barcode', 'hypothesis_id', 'state_notation', 'donor_
                 'atac_competition_min_discriminating_fragments',
                 'atac_winner_hypothesis_id', 'atac_winner_donor_genotype',
                 'atac_winner_discriminating_fragments', 'atac_winner_comparison_status',
-                'atac_evidence_unit', 'schema_version')
+                'atac_evidence_unit', 'schema_version') + tuple('atac_' + name for name in BALANCE_FIELDS)
 
 
 def say(message):
@@ -506,7 +507,9 @@ def refresh_fit_signature(config, task):
         if path.exists():
             st = path.stat(); inputs.append([str(path), st.st_size, st.st_mtime_ns])
         else: inputs.append([str(path), 'missing'])
-    return {'model': VERSION, 'rna_fit_model': RNA_FIT_VERSION, 'atac_fit_model': ATAC_FIT_VERSION,
+    return {'model': VERSION, 'rna_fit_model': RNA_FIT_VERSION, 'atac_fit_model': model_version(
+                config.get('atac_ambient_model', DEFAULT_MODEL)) + '_CAPTURE_OWNERSHIP_1',
+            'atac_fit_method': NATIVE_OPTIMIZER,
             'evidence_model': EVIDENCE_VERSION, 'called_generation': called_generation(Path(task['root']) / 'evidence'),
             'inputs': inputs, 'min_fragments': config['min_fragments'],
             'support_delta': config['support_delta'], 'site_folds': config.get('site_folds'),
@@ -529,7 +532,8 @@ def completed_fit_status(config, task):
     if not all(path.is_file() and path.stat().st_size for path in required):
         return None
     try:
-        if not axis_publication_ready(root):
+        if (not axis_publication_ready(root) or not native_outputs_current(
+                root / 'ambient_model' / 'model', config.get('atac_ambient_model', DEFAULT_MODEL))):
             return None
         if config.get('refresh_candidates'):
             from orchestrator_workers import audited_identity_stage_current
@@ -734,7 +738,7 @@ def worker(config_path, stage, index, already_locked=False, evidence_locked=Fals
     root.mkdir(parents=True, exist_ok=True)
     with ExitStack() as phase_locks:
         if not already_locked:
-            phase_locks.enter_context(locked(root / ('.' + stage + '.lock')))
+            phase_locks.enter_context(locked(root / ('.' + stage + '.lock'), blocking=stage == 'fit'))
         planned = config.get('task_inputs', {}).get(str(task['library']), {}).get(stage) if task else None
         if planned is not None and not phase_matches(planned, phase_inputs(config, task, stage)):
             raise ValueError(f'ATAC {stage} inputs changed after scheduling: {root}')
@@ -808,6 +812,9 @@ def worker(config_path, stage, index, already_locked=False, evidence_locked=Fals
             from atac_ambient import publish_axis_evidence
             publish_axis_evidence(root)
         elif stage == 'fit':
+            if 'fit' not in replacement_stages(config, task) and completed_fit_status(config, task):
+                say('REUSE completed ATAC fit: ' + str(root))
+                return
             # Invalidate completion before work: an exception must not leave a
             # previous attempt's receipt attached to partially replaced outputs.
             (root / 'fit_complete.json').unlink(missing_ok=True)
@@ -929,16 +936,24 @@ def write_final_rates(config):
             candidate_rates[key] = row
         def final_rates():
             for row in table(Path(task['root']) / 'ambient_rates.tsv.gz'):
-                cb = row['barcode']; g = final_identities.get(cb)
+                cb = capture_key(row['barcode']); g = final_identities.get(cb)
                 result = dict(row, final_identity='+'.join(g) if g else 'NA',
                               assignment_source='RECONCILED' if g else 'NO_RNA_IDENTITY')
                 candidate = candidate_rates.get((cb, g)) if g else None
                 if candidate:
                     result.update(ambient_fraction=candidate['atac_ambient_fraction'],
                                   ci_low=candidate['atac_ambient_ci_low'], ci_high=candidate['atac_ambient_ci_high'],
-                                  status=candidate['atac_ambient_status'])
+                                  status=candidate['atac_ambient_status'],
+                                  log_likelihood=candidate['atac_log_likelihood'],
+                                  profile_id=candidate['atac_ambient_profile_id'],
+                                  informative_fragments=candidate['atac_informative_units'],
+                                  **fit_fields({k: candidate['atac_' + k] for k in BALANCE_FIELDS},
+                                               config.get('atac_ambient_model', DEFAULT_MODEL), '+'.join(g)))
                 elif g and g != genotype(row['current_identity']):
-                    result.update(ambient_fraction='NA', ci_low='NA', ci_high='NA', status='FINAL_IDENTITY_NOT_SCORED')
+                    result.update(ambient_fraction='NA', ci_low='NA', ci_high='NA', status='FINAL_IDENTITY_NOT_SCORED',
+                                  log_likelihood='NA', profile_id='unavailable',
+                                  **fit_fields(None, config.get('atac_ambient_model', DEFAULT_MODEL),
+                                               failure='FINAL_IDENTITY_NOT_SCORED'))
                 yield result
         write_table(Path(task['root']) / 'ambient_rates_final.tsv.gz', final_rates())
     write_table(Path(config['root']) / 'cohort_accounting.tsv', accounting)
@@ -1184,6 +1199,7 @@ def _run_evidence_task_locked(orchestrator, args, library, phase):
               'sample_modulus': args.atac_refresh_background_sample_modulus,
               'chunk_groups': args.atac_refresh_chunk_groups,
               'min_fragments': args.atac_ambient_min_cell_fragments,
+              'atac_ambient_model': getattr(args, 'atac_ambient_model', DEFAULT_MODEL),
               'support_delta': args.atac_ambient_support_delta,
               'error_ref': args.atac_demux_error_ref, 'error_alt': args.atac_demux_error_alt, 'replace_stages': []}
     config.update({key: getattr(args, 'atac_demux_' + key) for key in demux_settings(config)})
@@ -1360,6 +1376,7 @@ def run_refresh(orchestrator, args, libraries):
               'min_background_fragments': args.atac_ambient_min_profile_fragments,
               'min_background_barcodes': args.atac_ambient_min_profile_barcodes,
               'min_fragments': args.atac_ambient_min_cell_fragments,
+              'atac_ambient_model': getattr(args, 'atac_ambient_model', DEFAULT_MODEL),
               'support_delta': args.atac_ambient_support_delta, 'max_rho': 1.0,
               'error_ref': args.atac_demux_error_ref, 'error_alt': args.atac_demux_error_alt,
               'chunk_groups': args.atac_refresh_chunk_groups,
@@ -1477,11 +1494,8 @@ def run_refresh(orchestrator, args, libraries):
                 try: evidence_parts(tr / 'evidence', 'called'); ready = axis_publication_ready(tr)
                 except (OSError, ValueError, IndexError): ready = False
             else:
-                from atac_ambient import native_outputs_current
                 status = completed_fit_status(config, task)
-                ready = status is not None and native_outputs_current(tr / 'ambient_model' / 'model')
-                if status is not None and not ready:
-                    say(f"lib{task['library']}: optimizer updated; refitting existing fragment evidence")
+                ready = status is not None
                 if ready:
                     say(f"lib{task['library']} fit: worker=COMPLETED; profiles={status['profile_usability']}; "
                         f"endpoint_status={json.dumps(status['profile_status_by_endpoint'], sort_keys=True)}")

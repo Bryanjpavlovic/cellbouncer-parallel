@@ -502,6 +502,7 @@
     "atac_ambient_min_profile_barcodes": 10,
     "atac_ambient_min_cell_fragments": 20,
     "atac_ambient_support_delta": 8.0,
+    "atac_ambient_model": "three-component",
     "atac_ambient_source_file": null,
     "atac_refresh_background_sample_modulus": 16,
     "atac_refresh_chunk_groups": 1000000,

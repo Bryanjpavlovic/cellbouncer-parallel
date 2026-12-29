@@ -13,7 +13,7 @@
 static const char* FINAL_AXIS_SCHEMA = "final_call_candidate_axis_v1";
 static const char* FINAL_AXIS_RANKING = "RAW_BRIER_ASCENDING_ALL_LEGAL_CANDIDATE_COMMON_SITES_V1";
 // Semantic cache generation, independent of harmless compiler/rebuild changes.
-static const char* FINAL_AXIS_COMPUTATION = "FINAL_CALL_AXIS_V5_CAPTURE_LINKAGE";
+static const char* FINAL_AXIS_COMPUTATION = "FINAL_CALL_AXIS_V6_ATAC_PARENTAL_BALANCE";
 
 struct FinalAxisCandidate {
     string library, barcode, id, donor, final_donor, origin, admissibility;
@@ -32,7 +32,8 @@ struct FinalAxisData {
 };
 
 struct FinalAxisAmbientFit {
-    string profile_id,status,donor,model_version;long double c=NAN,r=NAN;
+    string profile_id,status,donor,model_version;long double c=NAN,r=NAN,prediction_c=NAN,prediction_r=NAN;
+    bool scoreable=false;
 };
 struct FinalAxisAmbient {
     bool requested=false,available=false;
@@ -60,25 +61,42 @@ static FinalAxisAmbient final_axis_ambient(const string& fit_path,const string& 
         if(get("library")!=library)throw runtime_error("ambient candidate fit library mismatch");
         FinalAxisAmbientFit fit;fit.profile_id=get("profile_id");fit.status=get("fit_status");fit.donor=get("donor_genotype");
         fit.model_version=cols.count("model_version")?get("model_version"):"NATIVE_SELECTED_CANDIDATE_FIT_VERSION_UNSPECIFIED";
-        if(fit.status=="PASS"){
+        const bool native_state=cols.count("scoring_c")&&cols.count("scoring_r");
+        if(fit.status=="PASS" || (native_state && (fit.status=="UPPER_BOUNDARY" ||
+                fit.status=="WEAKLY_IDENTIFIED" || fit.status=="UNIDENTIFIABLE"))){
             try{
-                fit.c=strict_ld(get("contamination_fraction"),"ambient candidate c");
-                if(fit.c<0||fit.c>1)throw runtime_error("ambient candidate c outside [0,1]");
-                // A valid native likelihood may not identify a heterotypic
-                // parental fraction. Keep its fitted contamination diagnostic,
-                // but do not invent a site expectation from r=1 (or r=0.5).
+                const auto parameter=[&](const string& name,bool nullable){
+                    const string value=get(name);
+                    if(nullable&&(value=="NA"||value=="nan"||value=="NaN"))return (long double)NAN;
+                    const long double number=strict_ld(value,"ambient "+name);
+                    if(number<0||number>1)throw runtime_error("ambient parameter outside [0,1]");
+                    return number;
+                };
+                fit.c=parameter("contamination_fraction",cols.count("scoring_c"));
+                fit.prediction_c=cols.count("scoring_c")?parameter("scoring_c",false):fit.c;
+                // Keep the estimated parameter separate from the native
+                // representative used to predict under an unidentifiable fit.
                 if(cols.count("parental_fraction_status")&&get("parental_fraction_status")=="unidentifiable"){
-                    fit.status="PARENTAL_FRACTION_UNIDENTIFIABLE";
+                    if(cols.count("scoring_r")){
+                        fit.prediction_r=parameter("scoring_r",false);
+                    }else fit.status="PARENTAL_FRACTION_UNIDENTIFIABLE";
                 }else if(cols.count("parental_fraction_status")&&get("parental_fraction_status")=="fixed_composition"){
                     // The matched selected-state composition supplies the
                     // endogenous vector in predict(); there is no fitted r.
                     fit.r=NAN;
                 }else{
-                    fit.r=strict_ld(get("parental_fraction"),"ambient candidate parental fraction");
-                    if(fit.r<0||fit.r>1)throw runtime_error("ambient candidate r outside [0,1]");
+                    fit.r=parameter("parental_fraction",cols.count("scoring_r"));
+                    fit.prediction_r=cols.count("scoring_r")?parameter("scoring_r",false):fit.r;
                 }
-            }catch(const exception&){fit.status="INVALID_FITTED_PARAMETERS";fit.c=fit.r=NAN;}
-            const auto parts=split(fit.donor,'+');if(parts.size()==2&&parts[0]>parts[1]&&isfinite(fit.r))fit.r=1-fit.r;
+                fit.scoreable=isfinite(fit.prediction_c)&&(isfinite(fit.prediction_r)||
+                    (cols.count("parental_fraction_status")&&get("parental_fraction_status")=="fixed_composition"));
+            }catch(const exception&){fit.status="INVALID_FITTED_PARAMETERS";fit.c=fit.r=fit.prediction_c=fit.prediction_r=NAN;}
+            auto parts=split(fit.donor,'+');
+            if(parts.size()==2&&cols.count("parent1")&&cols.count("parent2"))parts={get("parent1"),get("parent2")};
+            if(parts.size()==2&&parts[0]>parts[1]){
+                if(isfinite(fit.r))fit.r=1-fit.r;
+                if(isfinite(fit.prediction_r))fit.prediction_r=1-fit.prediction_r;
+            }
         }
         if(!result.fits.emplace(make_pair(get("barcode"),get("hypothesis_id")),fit).second)
             throw runtime_error("duplicate ambient candidate fit key");
@@ -655,7 +673,7 @@ static vector<vector<string>> final_axis_cell(const FinalAxisData& data,unsigned
         bool donors_available=false;
         long double parental_fraction=0;
         long double endogenous_by_dosage[3][3];
-        bool valid_atac_ratio=false, use_composition=false;
+        bool valid_prediction=false, use_composition=false;
     };
     vector<CandidateBinding> bindings(menu.size());
     for(size_t j=0;j<menu.size();++j){
@@ -669,7 +687,7 @@ static vector<vector<string>> final_axis_cell(const FinalAxisData& data,unsigned
         }
         if(!ambient||!background_available)continue;
         const auto fit=ambient->fits.find({candidate.barcode,candidate.id});
-        if(fit!=ambient->fits.end()&&fit->second.status=="PASS"&&
+        if(fit!=ambient->fits.end()&&fit->second.scoreable&&
                 fit->second.profile_id==ambient_state->profile_id&&
                 final_axis_canonical(fit->second.donor)==candidate.donor)
             bindings[j].fit=&fit->second;
@@ -681,11 +699,11 @@ static vector<vector<string>> final_axis_cell(const FinalAxisData& data,unsigned
             if (!binding.fit) continue;
             const auto& candidate=data.candidates[menu[j]];
             const bool distinct_pair=candidate.identity.b>=0 && candidate.identity.a!=candidate.identity.b;
-            const long double r=distinct_pair ? binding.fit->r : 1;
+            const long double r=distinct_pair ? binding.fit->prediction_r : 1;
             binding.parental_fraction=r;
-            binding.valid_atac_ratio=!(modality=="ATAC" && distinct_pair && fabsl(r-.5L)>1e-12L);
             binding.use_composition=selected_identity==candidate.donor && !ambient_state->composition_override.empty();
-            if (!binding.valid_atac_ratio || binding.use_composition) continue;
+            binding.valid_prediction=binding.use_composition||isfinite(r);
+            if (!binding.valid_prediction || binding.use_composition) continue;
             // Each ordinary nuclear genotype is one of three dosages. The
             // fitted parental mixture is the same at any site with this pair.
             for (int ga=0; ga<=2; ++ga) for (int gb=0; gb<=2; ++gb)
@@ -716,7 +734,7 @@ static vector<vector<string>> final_axis_cell(const FinalAxisData& data,unsigned
         const int ga=site.genotype.at(binding.first);
         const int gb=candidate.identity.b<0?ga:site.genotype.at(binding.second);
         if(ga<0||gb<0)return false;
-        if (!binding.valid_atac_ratio) return false;
+        if (!binding.valid_prediction) return false;
         if(!background_status[source_row]){
             long double value=0;bool callable=true;
             for(const auto& source:background){
@@ -745,7 +763,7 @@ static vector<vector<string>> final_axis_cell(const FinalAxisData& data,unsigned
             const long double r=binding.parental_fraction;
             endogenous=(r*ga+(1-r)*gb)/2.0L;
         }
-        p=(1-fit.c)*endogenous+fit.c*p_ambient;
+        p=(1-fit.prediction_c)*endogenous+fit.prediction_c*p_ambient;
         return p>=0&&p<=1;
     };
     vector<size_t> eligible;bool unscoreable_legal=false;
@@ -929,12 +947,12 @@ static vector<vector<string>> final_axis_cell(const FinalAxisData& data,unsigned
         const auto& binding=bindings[j];
         AxisAmbientEndpoint stream;
         const bool ordinary=ambient && background_available && binding.fit &&
-            binding.donors_available && binding.valid_atac_ratio && !binding.use_composition;
+            binding.donors_available && binding.valid_prediction && !binding.use_composition;
         if (ordinary){
             stream.first=binding.first;
             stream.second=binding.second;
             stream.r=binding.parental_fraction;
-            stream.c=binding.fit->c;
+            stream.c=binding.fit->prediction_c;
             stream.endogenous=binding.endogenous_by_dosage;
             stream.background=background_values.data();
             stream.source_rows=common_rows.data();

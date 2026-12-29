@@ -21,7 +21,8 @@ struct SelectedAmbientState {
     std::set<int> excluded_source_indices;
     double source_exclusion_strength = 0, denominator = 0;
     double c = NAN, c_se = NAN, r = NAN, r_se = NAN, error_ref = 0, error_alt = 0;
-    bool available() const { return selected_rate_status == "finite" && std::isfinite(c); }
+    double scoring_c = NAN, scoring_r = NAN;
+    bool available() const { return std::isfinite(scoring_c) || (selected_rate_status == "finite" && std::isfinite(c)); }
 };
 class SelectedAmbientProfiles {
 public:
@@ -54,6 +55,7 @@ public:
         return row[c->second];
     }
     static double number(const std::string& value) {
+        if(value=="NA")return NAN;
         size_t n=0; double out=std::stod(value,&n);
         if(n!=value.size()) throw std::runtime_error("Invalid compact ambient number");
         return out;
@@ -103,6 +105,8 @@ public:
             st.denominator=number(f("scoring_profile_renormalization_denominator"));
             st.c=number(f("selected_c")); st.c_se=number(f("selected_c_se"));
             st.r=number(f("selected_r")); st.r_se=number(f("selected_r_se"));
+            st.scoring_c=cols.count("scoring_c")?number(f("scoring_c")):NAN;
+            st.scoring_r=cols.count("scoring_r")?number(f("scoring_r")):NAN;
             st.error_ref=number(f("error_ref")); st.error_alt=number(f("error_alt"));
             for(const auto& item:split(f("excluded_source_indices"),';'))
                 if(!item.empty()) st.excluded_source_indices.insert(integer(item));
@@ -114,8 +118,9 @@ public:
                    !st.composition_override.emplace(index,mass).second)
                     throw std::runtime_error("Invalid/duplicate ambient composition component");
             }
-            if(st.selected_rate_status=="finite"){
-                if(!st.available() || st.c<0 || st.c>1 || profiles.count(st.profile_id)==0 ||
+            if(st.selected_rate_status=="finite" || st.available()){
+                if(!st.available() || st.c<0 || st.c>1 || st.scoring_c<0 || st.scoring_c>1 ||
+                   st.scoring_r<0 || st.scoring_r>1 || profiles.count(st.profile_id)==0 ||
                    !std::isfinite(st.source_exclusion_strength)||st.source_exclusion_strength<0||
                    st.source_exclusion_strength>1 || !std::isfinite(st.denominator)||st.denominator<=0 ||
                    !std::isfinite(st.error_ref)||st.error_ref<0||st.error_ref>1 ||

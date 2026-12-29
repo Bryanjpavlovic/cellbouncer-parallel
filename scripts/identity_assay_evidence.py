@@ -513,7 +513,7 @@ def release_pair_votes(decisions_root, library, *, candidate_audit=None):
     left even when neither endpoint is the original demux assignment.
     """
     from evidence_files import persistent_stamp
-    from atac_ambient import FIXED_PROFILE_VERSION
+    from atac_ambient import MODELS, model_version
     from identity_reconciliation import (_capture_assay_tables, _assay_barcode_index, _align_assay_barcode_keys,
                                          _demux_donor_anchors, capture_roster, metadata_map)
     from identity_reconciliation_common import capture_barcode_key, iter_tsv, _diploid_capture_rivals, read_assignments
@@ -696,7 +696,8 @@ def release_pair_votes(decisions_root, library, *, candidate_audit=None):
                 return False
             if assay == "rna":
                 return bool(clean(record.get("rna_candidate_fit_status")))
-            return (record.get("atac_comparison_model") == FIXED_PROFILE_VERSION
+            atac_model = record.get("atac_model_mode")
+            return (atac_model in MODELS and record.get("atac_comparison_model") == model_version(atac_model, fixed=True)
                     and bool(clean(record.get("atac_ambient_profile_id")))
                     and bool(clean(record.get("atac_ambient_status")))
                     and 0 <= number(record, "atac_ambient_fraction") <= 1)

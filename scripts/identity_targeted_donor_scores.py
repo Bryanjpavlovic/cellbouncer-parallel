@@ -13,6 +13,7 @@ import subprocess
 import sys
 from tempfile import TemporaryFile
 
+from atac_ambient import BALANCE_FIELDS, DEFAULT_MODEL, NATIVE_OPTIMIZER, model_version
 from evidence_files import atomic_json, persistent_stamp, raw_digest
 from final_identity_assessment import (AMBIENT_MODEL, MANIFEST_FIELDS, REFERENCE_MODEL,
                                        _native_locations, _replay_score_sources)
@@ -25,7 +26,32 @@ from identity_replay_context import active as replay_active
 METHOD = "fixed_background_targeted_pairwise_v1"
 FIT_FIELDS = ("library", "barcode", "hypothesis_id", "donor_genotype", "contamination_fraction",
               "parental_fraction", "profile_id", "fit_status", "model_version", "parental_fraction_status")
-MODELS = {"rna": "native_conditional_common_receiver_basis_v2", "atac": "ATAC_LINKED_CK_FIXED_PROFILE_V4"}
+MODELS = {"rna": "native_conditional_common_receiver_basis_v2", "atac": model_version(fixed=True)}
+
+
+def fit_columns(assay):
+    if assay == "rna":
+        return FIT_FIELDS
+    return tuple(dict.fromkeys((*FIT_FIELDS, *BALANCE_FIELDS, "native_fit_status", "log_likelihood",
+                                "informative_fragments", "contamination_ci_low", "contamination_ci_high")))
+
+
+def method(assay):
+    return METHOD if assay == "rna" else "fixed_background_targeted_pairwise_atac_v5"
+
+
+def expected_model(assay, profile, atac_mode=None):
+    if assay == "atac" and atac_mode:
+        return model_version(atac_mode, fixed=True)
+    if assay == "atac" and profile.startswith(model_version("two-component") + "_"):
+        return model_version("two-component", fixed=True)
+    return MODELS[assay]
+
+
+def current_fit(row, assay, profile, atac_mode=None):
+    return (row["model_version"] == expected_model(assay, profile, atac_mode)
+            and (assay == "rna" or (row.get("fit_method_version") == NATIVE_OPTIMIZER
+                                    and set(BALANCE_FIELDS) <= row.keys())))
 
 
 def _identity(request):
@@ -48,7 +74,7 @@ def _published(request, verify):
             _require_requested_coverage(request, path)
         return {assay: (path, None)}
     receipt = json.loads((folder / "targeted_scores.json").read_bytes())
-    if receipt["method"] != METHOD or receipt["request"] != _identity(request):
+    if receipt["method"] != method(request["assay"]) or receipt["request"] != _identity(request):
         raise ValueError(f"Targeted scores belong to a different request: {folder}")
     members = receipt["products"]
     if request["assay"] not in MODELS or set(members) != {request["assay"]}:
@@ -180,7 +206,7 @@ def _manifest(request, dest):
 
 
 def by_genotype(row):
-    # Preserve the ordered spelling: the RNA fitted fraction belongs to the first parent.
+    # Preserve the ordered spelling: the fitted fraction belongs to the first parent.
     return capture_barcode_key(row["barcode"], row["library"]), row["donor_genotype"]
 
 
@@ -192,7 +218,7 @@ def say(assay, message):
     print(f"[{assay.upper()}] {message}", flush=True)
 
 
-def saved_and_missing(manifest, old_fits, old_hash, assay, directory, library, profile_by_cell=None):
+def saved_and_missing(manifest, old_fits, old_hash, assay, directory, library, profile_by_cell=None, atac_mode=None):
     wanted = {}
     with manifest.open() as f:
         rows = csv.DictReader(f, delimiter="\t")
@@ -221,19 +247,19 @@ def saved_and_missing(manifest, old_fits, old_hash, assay, directory, library, p
             with Path(source).open("rb") as handle:
                 yield from csv.DictReader(lines(handle), delimiter="\t")
     with saved.open("w", newline="") as target:
-        out = writer(target, FIT_FIELDS if assay == "rna" else FIT_FIELDS[:-1])
+        out = writer(target, fit_columns(assay))
         out.writeheader()
         for row in records():
             if row["library"] != library:
                 raise ValueError(f"Unexpected library in {old_fits}")
             key = by_genotype(row)
-            if key not in wanted or key in saved_keys or row["model_version"] != MODELS[assay]:
+            if key not in wanted or key in saved_keys or not current_fit(row, assay, row["profile_id"], atac_mode):
                 continue
             if profile_by_cell is not None:
                 profile = profile_by_cell.get(key[0], "unavailable")
                 if row.get("profile_id") != profile:
                     continue
-            if assay == "rna" and not row.get("parental_fraction_status"):
+            if not row.get("parental_fraction_status"):
                 continue
             row["barcode"], row["hypothesis_id"] = wanted[key]
             status = row["fit_status"].upper()
@@ -266,7 +292,7 @@ def combine(directory, wanted, sources, assay, library):
     path = directory / f"{library}.ambient_candidate_fits.tsv"
     tmp = path.with_suffix(".tmp")
     with tmp.open("w", newline="") as f:
-        out = writer(f, FIT_FIELDS if assay == "rna" else FIT_FIELDS[:-1])
+        out = writer(f, fit_columns(assay))
         out.writeheader()
         for source in sources:
             with source.open() as inp:
@@ -408,9 +434,12 @@ def score(request, receipt_path, worker, expected, manifest, assay, bin_dir, thr
     lib = "lib" + str(request["library"])
     output = work / (assay + ".tsv.gz")
     trusted = replay_active()
-    signature = ({"method": METHOD, "assay": assay, "request": _identity(request)} if trusted else
-                 {"method": METHOD, "manifest": raw_digest(manifest), "source": raw_digest(receipt_path),
+    signature = ({"method": method(assay), "assay": assay, "request": _identity(request)} if trusted else
+                 {"method": method(assay), "manifest": raw_digest(manifest), "source": raw_digest(receipt_path),
                   "assay": assay, "request": _identity(request)})
+    if assay == "atac":
+        mode = worker["sources"]["settings"].get("atac_ambient_model", DEFAULT_MODEL)
+        signature.update(atac_model=model_version(mode, fixed=True), optimizer=NATIVE_OPTIMIZER)
     samples, sites, obs, mol, profile, state, ambient, stamps = check_inputs(worker, receipt_path, assay)
     fits = work / f"{lib}.ambient_candidate_fits.tsv"
     fit_receipt = work / "fits.json"
@@ -425,7 +454,8 @@ def score(request, receipt_path, worker, expected, manifest, assay, bin_dir, thr
             old_fits = [old_fits, fits, *(Path(p) for p in request.get("fit_sources", ()))]
         wanted, reused, saved, missing = saved_and_missing(manifest, old_fits,
                     worker.get("products", {}).get(member), assay, work, lib,
-                    profile_by_cell=_selected_profiles(state, lib) if trusted else None)
+                    profile_by_cell=_selected_profiles(state, lib) if trusted or assay == "atac" else None,
+                    atac_mode=mode if assay == "atac" else None)
         additional = len(wanted) - reused
         say(assay, f"Reusing {reused:,} fits; computing {additional:,} additional fixed-profile endpoints")
         parts = [saved]
@@ -443,7 +473,7 @@ def score(request, receipt_path, worker, expected, manifest, assay, bin_dir, thr
                 helper = Path(__file__).resolve().with_name("atac_ambient.py") if trusted else bin_dir / "atac_ambient.py"
                 command = [sys.executable, "-B", "-u", helper, "--fit-selected-candidates",
                            missing, "--root", ambient, "--identity-root", recorded_id,
-                           "--output", extra, "--threads", threads]
+                           "--output", extra, "--threads", threads, "--model", mode]
                 if trusted:
                     command.extend(["--binary", bin_dir / "atac_ambient_model"])
                 run(command)
@@ -494,7 +524,7 @@ def measure(request, bin_dir, threads, memory_mb):
         expected = _manifest(request, manifest)
         product = score(request, path, worker, expected, manifest, assay, bin_dir, threads, memory_mb)
         atomic_json(directory / "targeted_scores.json",
-                    {"method": METHOD, "request": _identity(request),
+                    {"method": method(assay), "request": _identity(request),
                      "worker_sha256": None if replay_active() else raw_digest(path),
                      "provenance_verification": "skipped" if replay_active() else "verified",
                      "products": {assay: product}, "cells": len(expected),

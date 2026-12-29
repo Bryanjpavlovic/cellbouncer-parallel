@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Native called-cell ATAC ambient adapter, with linked-fragment evidence.
 
-ATAC_LINKED_CK_V4 retains the complete source likelihood vector per physical
+The three-component (default) and two-component models retain the complete source likelihood vector per physical
 fragment. The assignment/source-keyed views are identical lossless views here;
 the RNA 0.05 + K*(0.95/K) budget therefore reduces algebraically to one likelihood.
 This is a separately named fragment extension, not RNA allele-bin replay.
@@ -18,16 +18,59 @@ from pathlib import Path
 import shutil
 import tempfile
 from contextlib import nullcontext
+from decimal import Decimal
 
 from identity_reconciliation_common import canonical_genotype
 
-VERSION = 'ATAC_LINKED_CK_V4'
-FIXED_PROFILE_VERSION = 'ATAC_LINKED_CK_FIXED_PROFILE_V4'
-NATIVE_OPTIMIZER = 'ATAC_PROFILE_BFGS_V1'
+MODELS = ('three-component', 'two-component')
+DEFAULT_MODEL = MODELS[0]
+NATIVE_OPTIMIZER = 'ATAC_PROFILE_BFGS_V2'
+BALANCE_FIELDS = (
+    'parent1', 'parent2', 'parental_fraction', 'parental_fraction_status',
+    'parental_ci_low', 'parental_ci_high', 'contamination_status', 'effective_identity',
+    'scoring_c', 'scoring_r', 'model_mode', 'fit_method_version', 'interval_method',
+)
+
+
+def model_version(mode=DEFAULT_MODEL, fixed=False):
+    tag = {'three-component': '3C', 'two-component': '2C'}[mode]
+    return 'ATAC_LINKED_CK_' + ('FIXED_PROFILE_' if fixed else '') + 'V5_' + tag
+
+
+VERSION = model_version()
+FIXED_PROFILE_VERSION = model_version(fixed=True)
+
+
+def fit_fields(fit, mode, genotype='', failure='UNAVAILABLE'):
+    """Expose measured parameters separately from the scoring representative.
+
+    Native inputs use canonical donor tokens. When restoring the requested
+    label, orient both the estimate and the representative to its first donor.
+    """
+    if not fit:
+        return dict.fromkeys(BALANCE_FIELDS, 'NA') | dict(
+            parental_fraction_status=failure, contamination_status=failure,
+            model_mode=mode, fit_method_version=NATIVE_OPTIMIZER)
+    result = {key: fit[key] for key in BALANCE_FIELDS}
+    if result['model_mode'] != mode or result['fit_method_version'] != NATIVE_OPTIMIZER:
+        raise ValueError('Mismatched ATAC model or optimizer in native fits')
+    parts = genotype.split('[', 1)[-1].rstrip(']').split('+')
+    a, b = result['parent1'], result['parent2']
+    if a != b and parts == [b, a]:
+        result.update(parent1=b, parent2=a)
+        for dst, src in (('parental_fraction', 'parental_fraction'), ('scoring_r', 'scoring_r'),
+                         ('parental_ci_low', 'parental_ci_high'), ('parental_ci_high', 'parental_ci_low')):
+            value = finite(fit[src])
+            # Complement the serialized decimal directly. Two binary64
+            # subtractions can make exact aliases appear inconsistent.
+            result[dst] = 'NA' if value is None else format(1 - Decimal(str(fit[src])), 'f')
+    return result
+
+
 GOOD_FITS = {'PASS', 'UPPER_BOUNDARY', 'WEAKLY_IDENTIFIED', 'UNIDENTIFIABLE'}
 
 
-def native_outputs_current(prefix):
+def native_outputs_current(prefix, mode=DEFAULT_MODEL):
     """Reuse fits only after the current optimizer has written their completion marker."""
     prefix = str(prefix)
     outputs = [Path(prefix + suffix) for suffix in
@@ -35,7 +78,8 @@ def native_outputs_current(prefix):
     if not all(path.is_file() and path.stat().st_size for path in outputs):
         return False
     with outputs[0].open() as handle:
-        return handle.readline().rstrip('\n').endswith('|optimizer=' + NATIVE_OPTIMIZER)
+        fields = handle.readline().strip().split('|')
+        return fields[0] == model_version(mode) and fields[-1] == 'optimizer=' + NATIVE_OPTIMIZER
 
 
 def finite(value):
@@ -267,6 +311,9 @@ def publish_axis_evidence(root, *, demux_locked=False):
 
 
 def fit_library(config, task):
+    mode = config.get('atac_ambient_model', DEFAULT_MODEL)
+    version, fixed_version = model_version(mode), model_version(mode, fixed=True)
+    ratio_mode = 'fit_nonambient_parent1_share' if mode == DEFAULT_MODEL else 'fixed_genomic_copy_ratio'
     import numpy as np
     import atac_refresh as refresh
     root = Path(task['root']); evidence = root / 'evidence'
@@ -348,7 +395,7 @@ def fit_library(config, task):
     # fragments are excluded from profile training rather than receiving an
     # invented biological assignment.
     native_cells = {r['barcode'] for r in native_rows}
-    input_id = {'model': VERSION, 'evidence_contract': (evidence / 'part.000000.state').read_text().splitlines()[0],
+    input_id = {'model': version, 'fit_method_version': NATIVE_OPTIMIZER, 'evidence_contract': (evidence / 'part.000000.state').read_text().splitlines()[0],
                 'called_generation': generation, 'parts': [_identity(p) for p, _ in chunks],
                 'sources': sorted(allowed_sources), 'samples': samples,
                 'rows_digest': hashlib.sha256(json.dumps(native_rows, sort_keys=True).encode()).hexdigest(),
@@ -357,11 +404,16 @@ def fit_library(config, task):
     state = destination / 'inputs.json'
     previous = json.loads(state.read_text()) if state.exists() else None
     if previous != input_id:
-        # A missing/old receipt cannot authenticate inherited sorted buckets.
-        # Publish the replacement identity only after successful invalidation.
-        clear_native_fit(root)
+        # The per-fragment donor vectors depend on extraction, panel order and
+        # included cells, not on the ambient model, candidate order or solver.
         sorted_cache = destination / 'sorted'
-        if sorted_cache.exists():
+        previous_menu = destination / 'candidates.tsv'
+        same_vectors = (previous and previous_menu.is_file()
+                        and all(previous.get(k) == input_id[k] for k in
+                                ('evidence_contract', 'called_generation', 'parts', 'samples'))
+                        and {row['barcode'] for row in refresh.table(previous_menu)} == native_cells)
+        clear_native_fit(root)
+        if sorted_cache.exists() and not same_vectors:
             shutil.rmtree(sorted_cache)
         refresh.write_json(state, input_id)
         refresh.say('ATAC model input generation initialized; rebuilding dependent fits')
@@ -388,8 +440,8 @@ def fit_library(config, task):
         manifest.append(str(dest) + '\t' + str(dest.stat().st_size // dtype.itemsize) + '\n')
     _atomic_text(destination / 'evidence.tsv', ''.join(manifest))
     prefix = destination / 'model'
-    if not native_outputs_current(prefix):
-        refresh.command([Path(config['bin']) / 'atac_ambient_model', '--samples', destination / 'samples.txt',
+    if not native_outputs_current(prefix, mode):
+        refresh.command([Path(config['bin']) / 'atac_ambient_model', '--model', mode, '--samples', destination / 'samples.txt',
                          '--sources', destination / 'sources.txt', '--candidates', destination / 'candidates.tsv',
                          '--evidence', destination / 'evidence.tsv', '--out', prefix,
                          '--threads', config['fit_workers'], '--max-iterations', input_id['iterations'],
@@ -399,6 +451,8 @@ def fit_library(config, task):
     profile_contract = {row['endpoint']: (row['profile_id'], row['profile_fit_status']) for row in profiles}
     by_candidate = defaultdict(dict)
     for row in refresh.table(str(prefix) + '.candidate_fits.tsv'):
+        if row['model_version'] != version:
+            raise ValueError('Unexpected model generation in ATAC native fits')
         if profile_contract.get(row.get('endpoint')) != (row.get('profile_id'), row.get('profile_fit_status')):
             raise ValueError('ATAC candidate fit does not match its endpoint profile')
         key = (row['barcode'], row['hypothesis_id'])
@@ -435,19 +489,21 @@ def fit_library(config, task):
         excludes = ';'.join(str(donor_index[d]) for d in fitted.split('+') if d in donor_index)
         receiver_c = receiver.get('contamination_fraction', 'NA') if receiver else 'NA'
         receiver_status = receiver['fit_status'] if receiver else 'SELECTED_ENDPOINT_UNAVAILABLE'
-        state_row = dict(barcode=cb, capture_barcode=owners[cb], profile_id=receiver['profile_id'] if receiver else 'unavailable',
+        balance = fit_fields(receiver, mode, failure=receiver_status)
+        state_row = dict(**balance, model_version=version, barcode=cb, capture_barcode=owners[cb], profile_id=receiver['profile_id'] if receiver else 'unavailable',
                          selected_endpoint=chosen, identity=fitted, fitted_identity=fitted, identity_index=-1,
                          composition_override='', excluded_source_indices=excludes,
                          source_exclusion_strength=1 if chosen == 'SX1' else 0,
                          global_profile_mass_sum=1, scoring_profile_mass_sum=1 if receiver else 'nan',
                          scoring_profile_renormalization_denominator=receiver.get('scoring_profile_renormalization_denominator', 'nan') if receiver else 'nan',
                          scoring_profile_status=receiver.get('source_exclusion_status', 'unavailable') if receiver else 'unavailable',
-                         selected_c=receiver_c if finite(receiver_c) is not None else 'nan', selected_c_se='nan', selected_r=.5, selected_r_se=0,
-                         selected_rate_status='finite' if finite(receiver_c) is not None else 'failed',
+                         selected_c=receiver_c, selected_c_se='NA', selected_r=balance['parental_fraction'], selected_r_se='NA',
+                         selected_rate_status=('finite' if finite(receiver_c) is not None else
+                                               'unidentifiable' if finite(balance['scoring_c']) is not None else 'failed'),
                          fit_status=receiver_status, selection_reason=reason,
-                         profile_variant=VERSION, error_ref=config.get('error_ref', .005),
+                         profile_variant=version, error_ref=config.get('error_ref', .005),
                          error_alt=config.get('error_alt', .005), error_model='fixed_asymmetric_allele_error', assay='atac',
-                         parental_ratio_mode='fixed_genomic_copy_ratio', candidate_keyed_rows=1,
+                         parental_ratio_mode=ratio_mode, candidate_keyed_rows=1,
                          candidate_keyed_split=.05, profile_training_holdout=0,
                          geometry_gate_triggered=int(gate), geometry_gate_version='ATAC_FRAGMENT_GEOMETRY_V2')
         selected_states.append(state_row)
@@ -460,19 +516,24 @@ def fit_library(config, task):
                                  barcode=external_candidate.get(key, row)['barcode'],
                                  donor_genotype=external_candidate.get(key, row)['donor_genotype'],
                                  contamination_fraction=fit.get('contamination_fraction', 'NA') if fit else 'NA',
-                                 parental_fraction=.5, profile_id=state_row['profile_id'],
+                                 **fit_fields(fit, mode, external_candidate.get(key, row)['donor_genotype'], status),
+                                 log_likelihood=fit.get('log_likelihood', 'NA') if fit else 'NA',
+                                 informative_fragments=fit.get('informative_fragments', 0) if fit else 0,
+                                 profile_id=state_row['profile_id'],
                                  fit_status='PASS' if fit and status in {'PASS', 'UPPER_BOUNDARY'} and finite(fit.get('contamination_fraction')) is not None else status,
                                  native_fit_status=status,
                                  contamination_ci_low=fit.get('ci_low', 'NA') if fit else 'NA',
                                  contamination_ci_high=fit.get('ci_high', 'NA') if fit else 'NA',
                                  selected_endpoint=chosen, selection_reason=reason,
-                                 model_version=VERSION, evidence_unit='physical_fragment',
-                                 expected_vector_model=FIXED_PROFILE_VERSION))
+                                 model_version=version, evidence_unit='physical_fragment',
+                                 expected_vector_model=fixed_version))
     # Fit rows and state rows use candidate keys, never only a barcode/gate bit.
     for row in unsupported:
         fit_rows.append(dict(row, library=f"lib{task['library']}", fit_status='CAPTURE_KEY_UNRESOLVED',
                              native_fit_status='CAPTURE_KEY_UNRESOLVED', contamination_fraction='NA',
-                             contamination_ci_low='NA', contamination_ci_high='NA', model_version=VERSION))
+                             contamination_ci_low='NA', contamination_ci_high='NA', model_version=version,
+                             log_likelihood='NA', informative_fragments=0,
+                             **fit_fields(None, mode, failure='CAPTURE_KEY_UNRESOLVED')))
     refresh.write_table(output / f"lib{task['library']}.ambient_candidate_fits.tsv", fit_rows)
     refresh.write_table(output / f"lib{task['library']}.ambient_endpoint_profile.tsv", profiles)
     refresh.write_table(output / f"lib{task['library']}.ambient_selected_state.tsv", selected_states,
@@ -520,7 +581,9 @@ def fit_library(config, task):
                 score_status, fit_status = 'PASS', 'PASS'
                 status = ('ATAC_SUPPORTS_ALTERNATIVE' if delta >= config['support_delta'] else
                           'ATAC_SUPPORTS_CURRENT' if delta <= -config['support_delta'] else 'ATAC_NONDISCRIMINATING')
-            public.append(dict(row, atac_log_likelihood=ll if ll is not None else 'NA',
+            public.append(dict(row, **{'atac_' + k: v for k, v in
+                                        fit_fields(fit, mode, row['donor_genotype'], detail).items()},
+                               atac_log_likelihood=ll if ll is not None else 'NA',
                                atac_delta_ll_vs_current=delta if delta is not None else 'NA',
                                atac_raw_delta_ll_vs_current='NA', atac_informative_depth=n,
                                atac_informative_units=n, atac_score_status=score_status, atac_fit_status=fit_status,
@@ -543,14 +606,17 @@ def fit_library(config, task):
                                atac_ambient_profile_id=fit['profile_id'] if fit else 'unavailable',
                                atac_selected_endpoint=fit['endpoint'] if fit else 'UNAVAILABLE',
                                atac_scoring_profile_status=fit['source_exclusion_status'] if fit else 'unavailable',
-                               atac_comparison_model=FIXED_PROFILE_VERSION,
+                               atac_comparison_model=fixed_version,
                                atac_ambient_fraction=fit['contamination_fraction'] if fit else 'NA',
                                atac_ambient_ci_low=fit['ci_low'] if fit else 'NA',
                                atac_ambient_ci_high=fit['ci_high'] if fit else 'NA',
                                atac_ambient_status=detail,
                                atac_barcode_mode='explicit_map' if task.get('barcode_map') else 'direct',
-                               atac_evidence_unit='physical_fragment', schema_version=VERSION))
-        rates.append({'barcode': declared[cb], 'current_identity': '+'.join(g) or 'NA',
+                               atac_evidence_unit='physical_fragment', schema_version=version))
+        rates.append({**fit_fields(curfit, mode, '+'.join(g)), 'model_version': version,
+                      'profile_id': curfit['profile_id'] if curfit else 'unavailable',
+                      'log_likelihood': curfit['log_likelihood'] if curfit else 'NA',
+                      'barcode': declared[cb], 'current_identity': '+'.join(g) or 'NA',
                       'informative_fragments': curfit.get('informative_fragments', 0) if curfit else 0,
                       'informative_site_observations': curfit.get('informative_site_observations', 0) if curfit else 0,
                       'ambient_fraction': curfit.get('contamination_fraction', 'NA') if curfit else 'NA',
@@ -560,36 +626,38 @@ def fit_library(config, task):
                       'denominator': 'genetically_informative_physical_fragments'})
     for row in unsupported:
         public.append(dict(row, library=f"lib{task['library']}", atac_score_status='UNAVAILABLE',
-                           atac_status='ATAC_UNAVAILABLE', atac_fit_status='CAPTURE_KEY_UNRESOLVED',
+                           **{'atac_' + k: v for k, v in fit_fields(None, mode, failure='CAPTURE_KEY_UNRESOLVED').items()},
+                           atac_comparison_model=fixed_version, atac_status='ATAC_UNAVAILABLE', atac_fit_status='CAPTURE_KEY_UNRESOLVED',
                            atac_ambient_status='CAPTURE_KEY_UNRESOLVED', atac_requested='TRUE',
                            atac_log_likelihood='NA', atac_delta_ll_vs_current='NA', atac_informative_depth=0,
-                           atac_informative_units=0, schema_version=VERSION))
+                           atac_informative_units=0, schema_version=version))
     refresh.write_table(output / f"lib{task['library']}.atac_identity_scores.tsv.gz", public, refresh.SCORE_FIELDS)
     refresh.write_table(root / 'ambient_rates.tsv.gz', rates)
     summary = {'worker_status': 'COMPLETED', **usability,
                'selected_endpoint_counts': dict(Counter(row['selected_endpoint'] for row in selected_states)),
                'identity_score_status_counts': dict(Counter(row['atac_score_status'] for row in public)),
                'usable_identity_comparisons': sum(row['atac_score_status'] == 'PASS' for row in public)}
-    refresh.write_json(root / 'ambient_fit.json', {**summary, 'model': VERSION, 'primary_population': 'called_cells',
+    refresh.write_json(root / 'ambient_fit.json', {**summary, 'model': version, 'primary_population': 'called_cells',
                        'evidence_unit': 'physical_fragment', 'source_origin': 'one_draw_for_all_linked_sites',
                        'within_donor_unphased_site_model': 'conditional_independence',
                        'error_model': 'fixed_asymmetric_allele_error',
                        'error_ref': config.get('error_ref', .005), 'error_alt': config.get('error_alt', .005),
                        'candidate_keyed_observation_budget': {'assignment': .05, 'source_keyed': .95, 'collapsed_total': 1},
-                       'parental_ratio_mode': 'fixed_genomic_copy_ratio', 'called_cells': len(cells),
+                       'parental_ratio_mode': ratio_mode, 'model_mode': mode, 'fit_method_version': NATIVE_OPTIMIZER, 'called_cells': len(cells),
                        'profile_training_cells': len(native_cells), 'source_donors': sorted(allowed_sources),
                        'selected_endpoint_state': str(output / f"lib{task['library']}.ambient_selected_state.tsv"),
                        'geometry_gate_version': 'ATAC_FRAGMENT_GEOMETRY_V2',
                        'geometry_axis_anchor': 'parent_with_greater_global_source_mass',
                        'interval': 'conditional_approximate_95_percent_profile_likelihood',
                        'source_exclusion_estimand': 'distinguishable_nonreceiver_contamination_unless_global_fallback'})
-    refresh.say(f"ATAC fit lib{task['library']}: worker=COMPLETED; profiles={usability['profile_usability']}; "
+    refresh.say(f"ATAC {mode} fit lib{task['library']}: worker=COMPLETED; profiles={usability['profile_usability']}; "
                 f"endpoint_status={json.dumps(usability['profile_status_by_endpoint'], sort_keys=True)}; "
                 f"usable_identity_comparisons={summary['usable_identity_comparisons']}")
     return summary
 
 
-def fit_selected_candidates(manifest, root, identity_root, output, threads=1, binary=None):
+def fit_selected_candidates(manifest, root, identity_root, output, threads=1, binary=None,
+                            mode=DEFAULT_MODEL, held_out_evidence=None):
     """Extend a final candidate menu without retraining its selected background."""
     from contextlib import nullcontext
     import fcntl
@@ -598,7 +666,7 @@ def fit_selected_candidates(manifest, root, identity_root, output, threads=1, bi
     root, identity_root, output = Path(root), Path(identity_root), Path(output)
     work = output.parent / (output.name + '.work')
     producer_lock = root / '.fit.lock'
-    with refresh.locked(work / '.adapter.lock'):
+    with refresh.locked(work / '.adapter.lock', blocking=True):
         try:
             input_lock = producer_lock.open('rb')
         except FileNotFoundError:
@@ -612,11 +680,12 @@ def fit_selected_candidates(manifest, root, identity_root, output, threads=1, bi
                     raise RuntimeError('ATAC ambient inputs are being replaced: ' + str(root)) from exc
             return _fit_selected_candidates_locked(
                 manifest, root, identity_root, output, work, threads, binary,
-                check_for_new_producer=handle is None)
+                mode, held_out_evidence, check_for_new_producer=handle is None)
 
 
 def _fit_selected_candidates_locked(manifest, root, identity_root, output, work, threads, binary,
-                                    check_for_new_producer):
+                                    mode, held_out_evidence, check_for_new_producer):
+    fixed_version = model_version(mode, fixed=True)
     import atac_refresh as refresh
     lib = root.name
     model = root / 'ambient_model'
@@ -654,10 +723,13 @@ def _fit_selected_candidates_locked(manifest, root, identity_root, output, work,
         if not linked or len(endpoints) != 1:
             result.append(dict(library=row.get('library', lib), barcode=cell, hypothesis_id=row['hypothesis_id'],
                                donor_genotype=row['donor_genotype'], contamination_fraction='NA',
-                               parental_fraction='NA', profile_id='unavailable', fit_status='CAPTURE_KEY_UNRESOLVED',
+                               **fit_fields(None, mode, failure='CAPTURE_KEY_UNRESOLVED'),
+                               informative_fragments=0, profile_id='unavailable', fit_status='CAPTURE_KEY_UNRESOLVED',
                                log_likelihood='NA', contamination_ci_low='NA', contamination_ci_high='NA',
-                               native_fit_status='CAPTURE_KEY_UNRESOLVED', model_version=FIXED_PROFILE_VERSION))
+                               native_fit_status='CAPTURE_KEY_UNRESOLVED', model_version=fixed_version))
             continue
+        if endpoints[0].get('model_version') != model_version(mode):
+            raise ValueError(f"{lib}: recorded ATAC background does not match {mode}. Refresh its fits.")
         mapped_states[stem] = dict(endpoints[0], barcode=stem)
         original[stem, row['hypothesis_id']] = row
         normalized_rows.append({'barcode': stem, 'hypothesis_id': row['hypothesis_id'],
@@ -674,7 +746,9 @@ def _fit_selected_candidates_locked(manifest, root, identity_root, output, work,
             '\t'.join(row[field] for field in columns) + '\n' for row in mapped_states.values()))
         prefix = work / 'selected'
         executable = Path(binary) if binary else Path(__file__).resolve().parent / 'atac_ambient_model'
-        refresh.command([executable, '--samples', model / 'samples.txt', '--sources', model / 'sources.txt',
+        refresh.command([executable, '--model', mode,
+                         *(['--held-out-evidence', held_out_evidence] if held_out_evidence else []),
+                         '--samples', model / 'samples.txt', '--sources', model / 'sources.txt',
                          '--evidence', model / 'evidence.tsv', '--candidates', work / 'candidates.tsv',
                          '--selected-profile', profile, '--selected-state', work / 'states.tsv', '--out', prefix,
                          '--threads', threads])
@@ -683,6 +757,9 @@ def _fit_selected_candidates_locked(manifest, root, identity_root, output, work,
             row = original.pop(key, None)
             if row is None:
                 raise ValueError('Native selected ATAC fit emitted an unexpected/duplicate candidate')
+            if fitted['model_version'] != fixed_version:
+                raise ValueError('Unexpected native ATAC fixed-profile model')
+            fitted.update(fit_fields(fitted, mode, row['donor_genotype']))
             result.append(dict(fitted, library=row.get('library', lib), barcode=row['barcode'],
                                donor_genotype=row['donor_genotype']))
         if original:
@@ -691,7 +768,23 @@ def _fit_selected_candidates_locked(manifest, root, identity_root, output, work,
         raise RuntimeError('ATAC ambient input generation changed during selected fitting: ' + str(root))
     refresh.write_table(output, result, ['library', 'barcode', 'hypothesis_id', 'donor_genotype',
         'contamination_fraction', 'parental_fraction', 'profile_id', 'fit_status', 'log_likelihood',
-        'contamination_ci_low', 'contamination_ci_high', 'native_fit_status', 'model_version'])
+        'contamination_ci_low', 'contamination_ci_high', 'native_fit_status', 'model_version',
+        'informative_fragments', *(k for k in BALANCE_FIELDS if k != 'parental_fraction')])
+    held_path = Path(str(output) + '.held_out_scores.tsv')
+    if held_out_evidence and normalized_rows:
+        # The native batch uses canonical parent and DNA16 labels. Keep the
+        # held-out scores in exactly the orientation exported for discovery.
+        discovery = {(refresh.normalized(r['barcode']), r['hypothesis_id']): r for r in result
+                     if r['fit_status'] != 'CAPTURE_KEY_UNRESOLVED'}
+        def held_rows():
+            for held in refresh.table(str(prefix) + '.held_out_scores.tsv'):
+                fitted = discovery[held['barcode'], held['hypothesis_id']]
+                for key in ('barcode', 'donor_genotype', 'parent1', 'parent2', 'scoring_r'):
+                    held[key] = fitted[key]
+                yield held
+        refresh.write_table(held_path, held_rows())
+    else:
+        held_path.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':
@@ -703,6 +796,8 @@ if __name__ == '__main__':
     parser.add_argument('--output', required=True)
     parser.add_argument('--threads', type=int, default=1)
     parser.add_argument('--binary', default='')
+    parser.add_argument('--model', choices=MODELS, default=DEFAULT_MODEL)
+    parser.add_argument('--held-out-evidence', help='Disjoint evaluation manifest. Score after discovery, without refitting.')
     args = parser.parse_args()
     fit_selected_candidates(args.fit_selected_candidates, args.root, args.identity_root,
-                            args.output, args.threads, args.binary or None)
+                            args.output, args.threads, args.binary or None, args.model, args.held_out_evidence)

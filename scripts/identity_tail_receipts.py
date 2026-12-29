@@ -21,7 +21,7 @@ COHORT_MEMBERS = ('libraries.tsv', 'droplets.tsv.gz', 'rna_pairs.tsv', 'lines.ts
 # These versions describe scientific outputs. A change to an estimator, its
 # input convention, or its output meaning must bump the affected version.
 ASSESSMENT_METHOD = 1
-DROPLET_METHOD = 1
+DROPLET_METHOD = 2
 
 _ASSESSMENT_SETTINGS = {'mode', 'poor_fit', 'min_evidence', 'atac_error_ref', 'atac_error_alt'}
 _DROPLET_SCRIPTS = (
@@ -260,7 +260,7 @@ def droplet_report_inputs_current(summary_path, summary, current_paths=None):
     return droplet_snapshots_match(saved, current)
 
 
-def droplet_current(output, lib, sources, producer_roots=None):
+def droplet_current(output, lib, sources, producer_roots=None, mode='three-component'):
     from droplet_cohort import LIMITED
 
     root = Path(output)
@@ -270,7 +270,7 @@ def droplet_current(output, lib, sources, producer_roots=None):
     summary_path = report/'summary.json'
     summary = json.loads(summary_path.read_bytes())
     status = summary.get('status')
-    if (summary.get('library') != lib or not summary.get('library_type')
+    if (summary.get('atac_ambient_model') != mode or summary.get('library') != lib or not summary.get('library_type')
             or (status != 'complete' and summary.get('reason') not in LIMITED.get(status, ()))):
         return False
     array = summary.get('array_job')

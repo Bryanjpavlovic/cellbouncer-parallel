@@ -118,7 +118,7 @@ def _bucket_manifest(name, expected_sha, commit):
     if tuple(persistent_stamp(name)) != commit or hashlib.sha256(contents).hexdigest() != expected_sha:
         return {}
     fields = contents.decode().rstrip("\n").split("|")
-    if fields[0] != "ATAC_LINKED_CK_V4":
+    if fields[0] not in {"ATAC_LINKED_CK_V4", "ATAC_LINKED_CK_V5_3C", "ATAC_LINKED_CK_V5_2C"}:
         return {}
     items = fields[6:-1] if fields[-1].startswith("optimizer=") else fields[6:]
     observed = {}

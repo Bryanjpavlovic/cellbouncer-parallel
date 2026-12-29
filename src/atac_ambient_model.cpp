@@ -2,7 +2,7 @@
 // The complete donor likelihood vector is retained for each fragment. Re-keying
 // that same vector by assignment or source does not change it: 0.05 + K*(0.95/K)
 // is exactly one observation, not K independent fragments. Each candidate has
-// its own profiled contamination fraction and fixed genomic donor dosage.
+// its own profiled contamination fraction and, for distinct parents, balance.
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -22,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -33,9 +34,11 @@
 #include <omp.h>
 #include "ambient_selected_profile.h"
 using namespace std;
-static const char *VERSION="ATAC_LINKED_CK_V4";
-static const char *OPTIMIZER_VERSION="ATAC_PROFILE_BFGS_V1";
-static const char *FIXED_PROFILE_VERSION="ATAC_LINKED_CK_FIXED_PROFILE_V4";
+static bool three_component=true;
+static const char *VERSION="ATAC_LINKED_CK_V5_3C";
+static const char *OPTIMIZER_VERSION="ATAC_PROFILE_BFGS_V2";
+static const char *FIXED_PROFILE_VERSION="ATAC_LINKED_CK_FIXED_PROFILE_V5_3C";
+static const char *mode(){return three_component?"three-component":"two-component";}
 static void need(bool ok,const string& s) {
   if(!ok)throw runtime_error(s);
 }
@@ -75,7 +78,8 @@ struct Candidate {
   vector<int> donors;
   const SourceMask *source=nullptr;
   size_t equivalent=0;
-  bool current=false, valid=true, decision_eligible=true;
+  bool current=false, valid=true, decision_eligible=true, reversed=false;
+  bool pair() const {return valid && donors.size()==2 && donors.front()!=donors.back();}
 };
 struct Cell {
   string barcode;
@@ -83,6 +87,8 @@ struct Cell {
   vector<int> projected_donors, donor_column;
 };
 struct Fit {
+  double r=1,rlo=0,rhi=1,min_c=0;
+  string r_status="NO_CALLABLE_FRAGMENTS";
   double rho=0,ll=0,lo=0,hi=1,z=1,alpha=numeric_limits<double>::quiet_NaN(),orth=numeric_limits<double>::quiet_NaN();
   uint64_t n=0,sites=0,pair_fragments=0;
   string status="NO_CALLABLE_FRAGMENTS",exclusion="global_profile_no_exclusion";
@@ -113,7 +119,7 @@ struct Bucket {
   vector<CellRange> cells;
 };
 struct Options {
-  string samples,evidence,candidates,sources,out,selected_profile,selected_state;
+  string samples,evidence,candidates,sources,out,selected_profile,selected_state,held_out;
   int threads=1,iterations=200,restarts=3;
   double tolerance=1e-7;
   uint64_t cell_bytes=256ULL*1024*1024;
@@ -437,10 +443,261 @@ template<bool Bounded> static Fit fraction(const FragmentColumn<Bounded>&h,const
   }
   return f;
 }
+
+// The cell likelihood is concave in ((1-c)*r, (1-c)*(1-r), c). At fixed c
+// the feasible slice is a line. Its maximized likelihood is concave in c.
+// At fixed r the slice is also a line, giving both likelihood profiles.
+template<bool Bounded> class LinkedPair {
+  typedef FragmentColumn<Bounded> Column;
+  const Column &a, &d, &b;
+  const size_t n;
+  struct Point {
+    double c=0,r=0,g=0,info=0,gc=0,gr=0,cc=0,cross=0;
+  };
+  template<class Use> void each(Use use) const {
+    for(size_t i=0;i<n;) {
+      const double *x=a.row(i),*y=d.row(i),*z=b.row(i);
+      size_t end=min(a.block_end(),min(d.block_end(),b.block_end()));
+      for(size_t k=0;k<end-i;++k)use(x[k],y[k],z[k]);
+      i=end;
+    }
+  }
+  double likelihood(double c,double r) const {
+    double sum=0;
+    each([&](double x,double y,double z) {
+      sum+=log(max(1e-300,(1-c)*(r*x+(1-r)*y)+c*z));
+    });
+    need(isfinite(sum),"Nonfinite ATAC pair likelihood");
+    return sum;
+  }
+  // Newton accelerates a derivative-sign bracket, with bisection for
+  // extreme curvature. Require a 1e-13 bracket or a stationary root.
+  Point line(bool fixed_c,double fixed,double initial) const {
+    auto evaluate=[&](double t) {
+      Point p;
+      p.c=fixed_c?fixed:t; p.r=fixed_c?t:fixed;
+      each([&](double x,double y,double z){
+        double h=p.r*x+(1-p.r)*y;
+        double inv=1./max(1e-300,(1-p.c)*h+p.c*z);
+        double dc=(z-h)*inv, slope=fixed_c?(1-p.c)*(x-y)*inv:dc;
+        p.g+=slope; p.info+=slope*slope;
+        if(fixed_c){p.gc+=dc;p.cc+=dc*dc;p.cross+=slope*dc;}
+        else p.gr+=(1-p.c)*(x-y)*inv;
+      });
+      return p;
+    };
+    Point p=evaluate(0);
+    if(p.g<=0)return p;
+    p=evaluate(1);
+    if(p.g>=0)return p;
+    double lo=0,hi=1,t=initial>0&&initial<1?initial:.5;
+    for(int iter=0;iter<96;++iter){
+      p=evaluate(t);
+      if(p.g==0 || hi-lo<=1e-13)return p;
+      if(p.g>0)lo=t;else hi=t;
+      const double step=p.g/p.info;
+      if(isfinite(p.info)&&abs(step)<1e-13&&abs(p.g)<1e-11*n)return p;
+      const double next=t+step;
+      t=(iter<36 && next>lo && next<hi)?next:(lo+hi)/2;
+    }
+    throw runtime_error("ATAC conditional fit did not converge");
+  }
+  Point optimum() const {
+    Point p=line(true,0,.5);
+    if(p.gc<=0)return p;
+    // At c=1, use the larger of the two feasible gains toward the parents.
+    double left=0,right=0;
+    each([&](double x,double y,double z){left+=(x-z)/z;right+=(y-z)/z;});
+    if(max(left,right)<=0){p.c=1;p.r=.5;return p;}
+    double lo=0,hi=1,c=.1;
+    for(int iter=0;iter<96;++iter){
+      p=line(true,c,p.r);
+      if(p.gc==0 || hi-lo<=1e-13)return p;
+      if(p.gc>0)lo=c;else hi=c;
+      // Schur complement after maximizing the endogenous split.
+      double info=p.cc;
+      if(p.r>0&&p.r<1&&p.info>0)info-=(p.cross/p.info)*p.cross;
+      const double step=p.gc/info;
+      if(info>0&&isfinite(info)&&abs(step)<1e-13&&abs(p.gc)<1e-11*n)return p;
+      const double next=c+step;
+      c=(iter<36 && info>0 && next>lo && next<hi)?next:(lo+hi)/2;
+    }
+    throw runtime_error("ATAC joint fit did not converge");
+  }
+  // If background = donor2 + lambda*(donor1-donor2), all predictions
+  // depend only on t=(1-c)*r+lambda*c. Intersect that exact line with
+  // the simplex. Rank one does not imply a nonunique extremal vertex.
+  bool collinear(double &lambda) const {
+    double span=0;
+    each([&](double x,double y,double z){
+      const double delta=abs(x-y)/max(x,y);
+      if(delta>span){span=delta;lambda=(z-y)/(x-y);}
+    });
+    if(!span)return false;
+    bool flat=true;
+    each([&](double x,double y,double z){
+      if(abs((z-y)-lambda*(x-y))>1e-12*max(z,max(x,y)))flat=false;
+    });
+    return flat;
+  }
+  // Keep the largest ambient mass among tied solutions. It gives the
+  // maximum directional derivative whenever that derivative is positive.
+  void ridge(Fit& f,double lambda) const {
+    double low=0;
+    if(lambda>1 || lambda<0) {
+      f.r=lambda>1?0:1;
+      f.rho=line(false,f.r,.1).c;
+      double distance=lambda>1?lambda:1-lambda;
+      low=max(0.,(distance*f.rho-1)/(distance-1));
+      if(f.rho==1)low=1;
+    } else {
+      const double t=line(true,0,.5).r;
+      if(t==lambda){f.rho=1;f.r=.5;}
+      else if(t<lambda){f.rho=t/lambda;f.r=0;}
+      else {f.rho=(1-t)/(1-lambda);f.r=1;}
+    }
+    if(f.rho>low+64*numeric_limits<double>::epsilon()){
+      f.min_c=low;
+      f.status="UNIDENTIFIABLE";
+      f.r_status="UNIDENTIFIABLE";
+    }
+  }
+  // Project the conditional likelihood-ratio support onto both axes.
+  // A fixed split traces a ray from the ambient vertex. The likelihood
+  // superlevel set is convex, so projected support is a single interval.
+  void limits(bool fixed_c,double center,double nuisance,double cutoff,double& low,double& high) const {
+    auto end=[&](double edge){
+      double inside=center,outside=edge;
+      double t=edge;
+      for(int iter=0;iter<60;++iter){
+        Point p=line(fixed_c,t,nuisance);
+        const double v=likelihood(p.c,p.r);
+        if(v>=cutoff){
+          if(iter==0)return edge;
+          inside=t;
+        } else outside=t;
+        if(abs(v-cutoff)<1e-11 || abs(inside-outside)<1e-12)return t;
+        nuisance=fixed_c?p.r:p.c;
+        const double next=t+(cutoff-v)/(fixed_c?p.gc:p.gr);
+        t=iter<18 && next>min(inside,outside)&&next<max(inside,outside)
+           ?next:(inside+outside)/2;
+      }
+      return t;
+    };
+    low=end(0);high=end(1);
+  }
+public:
+  LinkedPair(const Column& first,const Column& second,const Column& ambient):
+      a(first),d(second),b(ambient),n(first.size()) {}
+  Fit fit(bool intervals,uint64_t slots) const {
+    Fit f;f.n=n;
+    if(!n)return f;
+    bool equal=true;
+    for(size_t j=0;j<n&&equal;++j)equal=abs(a[j]-d[j])<=1e-12*max(a[j],d[j]);
+    if(equal){
+      f=fraction(a,b,intervals,slots);
+      f.r=.5;
+      f.r_status=f.rho==1?"ALL_AMBIENT":"UNIDENTIFIABLE";
+      if(f.status=="UNIDENTIFIABLE")f.rho=1;
+      f.ll=likelihood(f.rho,f.r);
+      return f;
+    }
+    f.status=f.r_status="PASS";
+    double lambda=0;
+    if(collinear(lambda))ridge(f,lambda);
+    else {
+      Point point=optimum();
+      f.r=point.r;f.rho=point.c;
+      // Match constituent scores exactly on the same receiver background.
+      if(f.rho<1 && (f.r==0 || f.r==1))
+        f.rho=fraction(f.r==1?a:d,b,false,slots).rho;
+    }
+    f.ll=likelihood(f.rho,f.r);
+    if(f.status=="UNIDENTIFIABLE")return f;
+    if(f.rho==1){f.status="UPPER_BOUNDARY";f.r_status="ALL_AMBIENT";}
+    if(intervals){
+      const double cutoff=f.ll-1.920729410347062;
+      limits(true,f.rho,f.r,cutoff,f.lo,f.hi);
+      if(f.hi-f.lo>=.8)f.status="WEAKLY_IDENTIFIED";
+      if(f.rho<1){
+        limits(false,f.r,f.rho,cutoff,f.rlo,f.rhi);
+        if(f.rhi-f.rlo>=.8)f.r_status="WEAKLY_IDENTIFIED";
+      }
+    }
+    return f;
+  }
+};
+
+template<bool Bounded> static Fit fit_candidate(
+    const FragmentColumn<Bounded>&first,const FragmentColumn<Bounded>&second,
+    const FragmentColumn<Bounded>&background,bool distinct,bool intervals,
+    uint64_t slots,double *background_ll) {
+  if(distinct && three_component)
+    return LinkedPair<Bounded>(first,second,background).fit(intervals,slots);
+  // first is the canonical equal-contribution column for legacy pairs.
+  Fit fit=fraction(first,background,intervals,slots,background_ll);
+  if(three_component && fit.status=="UNIDENTIFIABLE"){
+    fit.rho=1;
+    fit.ll=0;
+    for(size_t j=0;j<fit.n;++j)fit.ll+=log(background[j]);
+  }
+  fit.r=distinct?.5:1;
+  fit.r_status=!distinct?"NOT_APPLICABLE":fit.rho==1?"ALL_AMBIENT":"FIXED_50_50";
+  return fit;
+}
+
+
+
+// Internal columns follow sorted panel order. Publish the order in the
+// input genotype, including the complement of both interval endpoints.
+static double reported_r(const Candidate& candidate,const Fit& f){
+  return candidate.reversed?1-f.r:f.r;
+}
+static bool measurable_r(const Fit& f){
+  return f.r_status=="PASS" || f.r_status=="WEAKLY_IDENTIFIED";
+}
+static const char *fit_fields=
+  "\tparent1\tparent2\tcontamination_status\tparental_fraction_status"
+  "\tparental_ci_low\tparental_ci_high\teffective_identity\tscoring_c\tscoring_r"
+  "\tmodel_mode\tfit_method_version\tinterval_method";
+static void put_value(ostream& out,bool valid,double value){
+  if(valid)out<<value;else out<<"NA";
+}
+static void put_balance(ostream& out,const Candidate& ca,const Fit& f,bool valid){
+  put_value(out,valid && (measurable_r(f)||f.r_status=="FIXED_50_50"),reported_r(ca,f));
+}
+static void put_details(ostream& out,const Candidate& ca,const Fit& f,const string& failure){
+  auto names=split(ca.identity,'+');
+  string parent1=names.empty()?"NA":names.front(),parent2=names.size()==2?names.back():"NA";
+  const bool valid=f.n&&failure.empty();
+  const string status=!failure.empty()?failure:f.status;
+  const double r=reported_r(ca,f);
+  string effective="UNAVAILABLE";
+  if(valid){
+    if(f.status=="UNIDENTIFIABLE")effective="UNIDENTIFIABLE";
+    else if(f.rho==1)effective="ALL_AMBIENT";
+    else if(!ca.pair())effective=parent1;
+    else if(f.r_status=="UNIDENTIFIABLE")effective="PARENTS_UNIDENTIFIABLE";
+    else effective=r==1?parent1:r==0?parent2:ca.identity;
+  }
+  out<<'\t'<<parent1<<'\t'<<parent2<<'\t'<<status<<'\t'<<(valid?f.r_status:status)<<'\t';
+  put_value(out,valid&&measurable_r(f),ca.reversed?1-f.rhi:f.rlo);
+  out<<'\t';
+  put_value(out,valid&&measurable_r(f),ca.reversed?1-f.rlo:f.rhi);
+  out<<'\t'<<effective<<'\t';
+  // scoring_c and scoring_r are for prediction only, including a
+  // deterministic representative when a public estimate is unavailable.
+  put_value(out,valid,f.rho);out<<'\t';put_value(out,valid,r);
+  out<<'\t'<<mode()<<'\t'<<OPTIMIZER_VERSION<<'\t'
+     <<(valid&&f.status!="UNIDENTIFIABLE"?"CONDITIONAL_PROFILE_LR95_FIXED_CANDIDATE_BACKGROUND":"NA");
+}
+
+
 struct Evaluation {
   double ll=0;
   uint64_t n=0;
-  vector<double> gradient;
+  vector<double> gradient,bonus;
+  vector<size_t> branch;
   vector<vector<Fit>> fits;
   vector<string>receivers;
 };
@@ -522,12 +779,12 @@ class Model {
     preparation_seconds=chrono::duration<double>(chrono::steady_clock::now()-begun).count();
   }
   template<bool Bounded> struct Workspace {
-    FragmentColumn<Bounded> q,global_bg,h,b,besth,bestb;
+    FragmentColumn<Bounded> q,global_bg,h,b,second,bestb;
   };
 
   template<bool Bounded> void evaluate_cell(Workspace<Bounded> &workspace,Mapping &data,
       LikelihoodCache &likelihood,const vector<double>&w,int sx,bool details,const CellRange &range,
-      Evaluation &out,double &bucket_ll,uint64_t &bucket_n,vector<double> &gradient) const {
+      Evaluation &out,double &bucket_ll,uint64_t &bucket_n,vector<double> &gradient,vector<double>& bonus) const {
     const Cell&cell=cells[range.cell];
     const size_t n=range.end-range.start;
     const uint64_t sites=range.sites;
@@ -537,7 +794,7 @@ class Model {
     // the run index after reserving the input window. One SIMD tile is indivisible.
     const uint64_t slots=(o.cell_bytes-Mapping::window_bytes(o.cell_bytes))/sizeof(double)/8;
     auto &q=workspace.q, &global_bg=workspace.global_bg, &h=workspace.h, &b=workspace.b;
-    auto &besth=workspace.besth, &bestb=workspace.bestb;
+    auto &second=workspace.second, &bestb=workspace.bestb;
     q.reset(n,width,slots,[&](size_t first,size_t last,double *dest) {
       for(size_t f=first;f<last;++f) {
         const unsigned char *record=data.row(range.start+f);
@@ -548,16 +805,22 @@ class Model {
         }
       }
     });
-    const auto cell_expectation=[&](size_t f,const Candidate &candidate) {
+    const auto cell_expectation=[&](size_t f,const Candidate &candidate,double r) {
       const double *row=q.row(f);
-      if(candidate.donors.size()==1)return row[column[candidate.donors[0]]];
-      return row[column[candidate.donors[0]]]/2+row[column[candidate.donors[1]]]/2;
+      const double x=row[column[candidate.donors.front()]];
+      if(!candidate.pair())return x;
+      const double y=row[column[candidate.donors.back()]];
+      return r*x+(1-r)*y;
     };
-    const auto genotype_column=[&](FragmentColumn<Bounded> &target,const Candidate &candidate) {
+    const auto parental_columns=[&](const Candidate &candidate) {
       const Candidate *genotype=&candidate;
-      target.reset(n,1,slots,[&,genotype](size_t first,size_t last,double *dest) {
-        for(size_t f=first;f<last;++f)*dest++=cell_expectation(f,*genotype);
+      h.reset(n,1,slots,[&,genotype](size_t first,size_t last,double *dest) {
+        for(size_t f=first;f<last;++f)*dest++=cell_expectation(f,*genotype,three_component?1:.5);
       });
+      if(three_component && candidate.pair())
+        second.reset(n,1,slots,[&,genotype](size_t first,size_t last,double *dest) {
+          for(size_t f=first;f<last;++f)*dest++=cell_expectation(f,*genotype,0);
+        });
     };
     global_bg.reset(n,1,slots,[&](size_t first,size_t last,double *dest) {
       for(size_t f=first;f<last;++f) {
@@ -593,16 +856,19 @@ class Model {
         z=1;
         if(sx)exclusion="degenerate_all_mass_excluded_fallback_global";
       }
-      genotype_column(h,candidate);
+      parental_columns(candidate);
       if(excluded) {
         const SourceMask *mask=candidate.source;
         b.reset(n,1,slots,[&,mask,z](size_t first,size_t last,double *dest) {
           for(size_t f=first;f<last;++f) {
             // Resolve the global column before taking a pointer into the
             // donor window; refilling the former may move the latter.
-            double bg=z<1e-4?0:global_bg[f];
+            // Summing retained donors directly prevents cancellation if
+            // excluded parents explain virtually all fragment likelihood.
+            const bool direct=three_component||z<1e-4;
+            double bg=direct?0:global_bg[f];
             const double *row=q.row(f);
-            if(z<1e-4) {
+            if(direct) {
               for(int d:mask->allowed)bg+=w[d]*row[column[d]]/z;
             } else {
               for(int d:mask->excluded)bg-=w[d]*row[column[d]];
@@ -612,7 +878,9 @@ class Model {
           }
         });
       }
-      Fit fit=candidate.equivalent==c?fraction(h,excluded?b:global_bg,false,slots,excluded?nullptr:&global_ll):fits[candidate.equivalent];
+      Fit fit=candidate.equivalent==c?
+          fit_candidate(h,second,excluded?b:global_bg,candidate.pair(),false,slots,excluded?nullptr:&global_ll)
+          :fits[candidate.equivalent];
       if(details) {
         fit.z=z;
         fit.exclusion=exclusion;
@@ -622,7 +890,6 @@ class Model {
       if(fit.ll>bestll+1e-10||(abs(fit.ll-bestll)<=1e-10&&candidate.current)) {
         bestll=fit.ll;
         best=c;
-        swap(besth,h);
         best_global=!excluded;
         if(excluded)swap(bestb,b);
         bestallowed=*allowed;
@@ -630,6 +897,44 @@ class Model {
       }
     }
     const auto &receiver_background=best_global?global_bg:bestb;
+    const double fitted_c=fits.empty()?0:fits[best].rho;
+    const double fitted_r=fits.empty()?1:fits[best].r;
+    if(three_component&&!details&&!fits.empty()){
+      out.branch[range.cell]=cell.candidates[best].equivalent;
+      // At a tie the directional derivative is the maximum over active
+      // branches, not the derivative of an arbitrary tie-break. For a
+      // normalized profile g.w=0, hence g[d] is the gain toward vertex d.
+      // Compute the extra possible gain only when the maximum is nonsmooth.
+      bool tie=fits[best].status=="UNIDENTIFIABLE";
+      for(size_t j=0;j<fits.size()&&!tie;++j)
+        tie=cell.candidates[j].equivalent!=cell.candidates[best].equivalent &&
+            abs(fits[j].ll-bestll)<=1e-10 && (fitted_c>0||fits[j].rho>0);
+      if(tie){
+        vector<double> chosen(w.size(),0),maximum(w.size(),-numeric_limits<double>::infinity());
+        for(size_t j=0;j<fits.size();++j){
+          const auto& ca=cell.candidates[j];
+          if(ca.equivalent!=j || abs(fits[j].ll-bestll)>1e-10)continue;
+          const auto& f=fits[j];
+          bool masked=sx&&ca.source->retained_mass>1e-12;
+          const auto& allowed=masked?ca.source->allowed:active;
+          double z=masked?ca.source->retained_mass:1;
+          vector<double> g(w.size(),0);
+          if(f.rho>0)for(size_t k=0;k<n;++k){
+            double h=cell_expectation(k,ca,f.r),bg=0;
+            const double *row=q.row(k);
+            for(int d:allowed)bg+=w[d]*row[column[d]]/z;
+            double factor=f.rho/max(1e-300,(1-f.rho)*h+f.rho*bg)/z;
+            for(int d:allowed)g[d]+=factor*(row[column[d]]-bg);
+          }
+          if(j==cell.candidates[best].equivalent)chosen=g;
+          for(int d:active){
+            if(f.status=="UNIDENTIFIABLE"&&g[d]<0)g[d]*=f.min_c/f.rho;
+            maximum[d]=max(maximum[d],g[d]);
+          }
+        }
+        for(int d:active)bonus[d]+=maximum[d]-chosen[d];
+      }
+    }
     if(details&&!fits.empty()) {
       Fit &selected_fit=fits[best];
       const Candidate &candidate=cell.candidates[best];
@@ -667,11 +972,9 @@ class Model {
       // native receiver; they are not silently called a shared-profile contrast.
       out.receivers[range.cell]=cell.candidates[best].identity;
       const Fit receiver=fits[best];
-      FragmentColumn<Bounded> current_h;
       bool have_current=false;
       size_t current=cell.candidates.size();
       for(size_t c=0;c<cell.candidates.size();++c)if(cell.candidates[c].current) {
-        genotype_column(current_h,cell.candidates[c]);
         have_current=true;
         current=c;
         break;
@@ -682,16 +985,21 @@ class Model {
           fits[c]=fits[cell.candidates[c].equivalent];
           continue;
         }
-        genotype_column(h,cell.candidates[c]);
-        Fit controlled=fraction(h,receiver_background,true,slots,&receiver_ll);
+        const auto &hypothesis=cell.candidates[c];
+        parental_columns(hypothesis);
+        Fit controlled=fit_candidate(h,second,receiver_background,hypothesis.pair(),true,slots,&receiver_ll);
         controlled.z=receiver.z;
         controlled.exclusion=receiver.exclusion;
         controlled.sites=sites;
         controlled.alpha=receiver.alpha;
         controlled.orth=receiver.orth;
-        if(have_current)for(size_t f=0;f<n;++f)if(distinguishing_fragment(h[f],current_h[f]))++controlled.pair_fragments;
         fits[c]=controlled;
       }
+      if(have_current)for(size_t c=0;c<cell.candidates.size();++c)
+        for(size_t f=0;f<n;++f)
+          if(distinguishing_fragment(cell_expectation(f,cell.candidates[c],fits[c].r),
+                                     cell_expectation(f,cell.candidates[current],fits[current].r)))
+            ++fits[c].pair_fragments;
       vector<size_t> order;
       for(size_t c=0;c<cell.candidates.size();++c)
         if(cell.candidates[c].decision_eligible)order.push_back(c);
@@ -710,8 +1018,8 @@ class Model {
           if(current_top)fit.winner_fragments=fit.pair_fragments;
           else if(cell.candidates[c].equivalent!=c)fit.winner_fragments=fits[cell.candidates[c].equivalent].winner_fragments;
           else if(!same_dosage(cell.candidates[top],cell.candidates[c]))for(size_t f=0;f<n;++f) {
-            const double h=cell_expectation(f,cell.candidates[top]);
-            const double other=cell_expectation(f,cell.candidates[c]);
+            const double h=cell_expectation(f,cell.candidates[top],fits[top].r);
+            const double other=cell_expectation(f,cell.candidates[c],fits[c].r);
             if(distinguishing_fragment(h,other))++fit.winner_fragments;
           }
         }
@@ -778,11 +1086,14 @@ class Model {
     if(!fits.empty()) {
       bucket_ll+=bestll;
       bucket_n+=n;
-      const Fit&f=fits[best];
-      if(f.status!="UNIDENTIFIABLE") {
+      // Use the winning native branch before the controlled comparisons.
+      // Evaluate nonsmooth candidate switches with a new maximum on each
+      // trial profile. The derivative here is for the active branch only.
+      if(fitted_c>0) {
         for(size_t j=0;j<n;++j) {
-          const double foreground=besth[j],background=receiver_background[j];
-          double factor=f.rho/max(1e-300,(1-f.rho)*foreground+f.rho*background)/bestz;
+          const double background=receiver_background[j];
+          const double foreground=cell_expectation(j,cell.candidates[best],fitted_r);
+          double factor=fitted_c/max(1e-300,(1-fitted_c)*foreground+fitted_c*background)/bestz;
           const double *row=q.row(j);
           for(int d:bestallowed)gradient[d]+=factor*(row[column[d]]-background);
         }
@@ -800,13 +1111,15 @@ class Model {
     }
     Evaluation out;
     out.gradient.assign(w.size(),0);
+    out.bonus.assign(w.size(),0);
+    if(!details&&three_component)out.branch.resize(cells.size());
     if(details) {
       out.fits.resize(cells.size());
       out.receivers.resize(cells.size());
     }
     vector<double>lls(buckets.size());
     vector<uint64_t>ns(buckets.size());
-    vector<vector<double>>gs(buckets.size(),vector<double>(w.size(),0));
+    vector<vector<double>>gs(buckets.size(),vector<double>(w.size(),0)),bs=gs;
     vector<string> errors(buckets.size());
 #pragma omp parallel for num_threads(o.threads) schedule(dynamic,1)
     for(size_t bi=0;bi<buckets.size();++bi) {
@@ -824,8 +1137,8 @@ class Model {
             else blocked=Workspace<true>();
             using_dense=fits;
           }
-          if(fits)evaluate_cell(dense,data,likelihood,w,sx,details,range,out,lls[bi],ns[bi],gs[bi]);
-          else evaluate_cell(blocked,data,likelihood,w,sx,details,range,out,lls[bi],ns[bi],gs[bi]);
+          if(fits)evaluate_cell(dense,data,likelihood,w,sx,details,range,out,lls[bi],ns[bi],gs[bi],bs[bi]);
+          else evaluate_cell(blocked,data,likelihood,w,sx,details,range,out,lls[bi],ns[bi],gs[bi],bs[bi]);
         }
       }
       catch(const exception&e) {
@@ -836,10 +1149,11 @@ class Model {
       need(errors[bi].empty(),errors[bi]);
       out.ll+=lls[bi];
       out.n+=ns[bi];
-      for(size_t d=0;d<w.size();++d)out.gradient[d]+=gs[bi][d];
+      for(size_t d=0;d<w.size();++d){out.gradient[d]+=gs[bi][d];out.bonus[d]+=bs[bi][d];}
     }
     if(out.n) {
       for(double&g:out.gradient)g/=out.n;
+      for(double&g:out.bonus)g/=out.n;
     }
     evaluation_seconds+=chrono::duration<double>(chrono::steady_clock::now()-begun).count();
     return out;
@@ -961,10 +1275,19 @@ static Endpoint train(Model&m,int sx,int restart,const string&contract) {
   }
   if(e.converged)return e;
   Evaluation fit=m.evaluate(e.w,sx,false);if(!fit.n)return e;e.ll=fit.ll;
+  auto tied_ascent=[&](const Evaluation& v){
+    int vertex=-1;
+    double gain=m.o.tolerance;
+    for(int d:m.active)if(v.bonus[d]>0 && v.gradient[d]+v.bonus[d]>gain){
+      gain=v.gradient[d]+v.bonus[d];vertex=d;
+    }
+    return vertex;
+  };
   for(;e.iteration<m.o.iterations;++e.iteration) {
     double residual=projected_residual(e.w,fit.gradient,m.active),change=0,alpha=0;
     bool accepted=false;
-    if(residual<=m.o.tolerance)e.converged=true;
+    int vertex=residual<=m.o.tolerance?tied_ascent(fit):-1;
+    if(residual<=m.o.tolerance&&vertex<0)e.converged=true;
     else {
       vector<double>w(n),g(n),direction;
       for(size_t j=0;j<n;++j){w[j]=e.w[m.active[j]];g[j]=-fit.gradient[m.active[j]];}
@@ -977,6 +1300,11 @@ static Endpoint train(Model&m,int sx,int restart,const string&contract) {
         for(size_t j=0;j<n;++j)direction[j]=projected[m.active[j]]-w[j];
       }
       double slope=-dot(g,direction);alpha=1;
+      if(vertex>=0){
+        for(size_t j=0;j<n;++j)direction[j]=(m.active[j]==vertex?1.:0.)-w[j];
+        slope=fit.gradient[vertex]+fit.bonus[vertex];
+        residual=max(residual,slope);
+      }
       // Approach boundary optima without imposing a permanent positive floor.
       for(size_t j=0;j<n;++j)if(direction[j]<0&&w[j]>0)alpha=min(alpha,.995*w[j]/-direction[j]);
       Evaluation candidate;vector<double>proposal;
@@ -993,13 +1321,15 @@ static Endpoint train(Model&m,int sx,int restart,const string&contract) {
       if(accepted) {
         vector<double>s(n),y(n);for(size_t j=0;j<n;++j){s[j]=proposal[m.active[j]]-w[j];y[j]=fit.gradient[m.active[j]]-candidate.gradient[m.active[j]];}
         const auto Bs=multiply(B,s);const double sBs=dot(s,Bs),sy=dot(s,y);
-        if(sBs>1e-24&&isfinite(sBs)&&isfinite(sy)) {
+        // A switch is not curvature information for the previous branch.
+        if(vertex>=0 || candidate.branch!=fit.branch)B=identity_matrix(n);
+        else if(sBs>1e-24&&isfinite(sBs)&&isfinite(sy)) {
           if(sy<.2*sBs){const double theta=.8*sBs/(sBs-sy);for(size_t j=0;j<n;++j)y[j]=theta*y[j]+(1-theta)*Bs[j];}
           const double sty=dot(s,y);
           if(sty>0&&isfinite(sty))for(size_t i=0;i<n;++i)for(size_t j=0;j<n;++j)B[i*n+j]+=y[i]*y[j]/sty-Bs[i]*Bs[j]/sBs;
         }
         e.w=std::move(proposal);fit=std::move(candidate);e.ll=fit.ll;
-        residual=projected_residual(e.w,fit.gradient,m.active);e.converged=residual<=m.o.tolerance;
+        residual=projected_residual(e.w,fit.gradient,m.active);e.converged=residual<=m.o.tolerance&&tied_ascent(fit)<0;
       } else cerr<<"PROFILE line search stalled SX"<<sx<<" start="<<restart<<'\n';
     }
     const string tmp=checkpoint+".tmp";ofstream f(tmp);
@@ -1015,11 +1345,161 @@ static Endpoint train(Model&m,int sx,int restart,const string&contract) {
   return e;
 }
 
+
+// Read the completed discovery table, never the training optimizer. The
+// caller partitions by physical fragment/block before donor likelihoods
+// are encoded: the native record has no read name or genomic position.
+static void score_held_out(const Model &m,const SelectedAmbientProfiles *selected) {
+  if(m.o.held_out.empty())return;
+  map<string,size_t> samples;
+  for(size_t i=0;i<m.samples.size();++i)samples[m.samples[i]]=i;
+  map<string,vector<double>> profiles;
+  if(!selected){
+    for(const auto& line:lines(m.o.out+".ambient_endpoint_profile.tsv")){
+      auto row=split(line);
+      if(row.front()=="profile_id")continue;
+      auto& w=profiles[row.at(0)];
+      if(w.empty())w.resize(samples.size());
+      w.at(stoul(row.at(1)))=stod(row.at(3));
+    }
+  }
+  using File=pair<dev_t,ino_t>;
+  auto physical=[](const string& path){
+    struct stat s;
+    need(stat(path.c_str(),&s)==0,"Cannot read fragment bucket "+path);
+    return File(s.st_dev,s.st_ino);
+  };
+  set<File> discovery;
+  for(const auto& bucket:m.buckets)discovery.insert(physical(bucket.path));
+  vector<Bucket> buckets;
+  // The index stores only offsets, just as in discovery. Open a single
+  // evaluation window on demand, independent of total fragment count.
+  map<string,CellRange> ranges;
+  for(const string& line:lines(m.o.held_out)){
+    auto v=split(line);
+    if(v[0]=="path")continue;
+    need(v.size()==2,"Held-out manifest needs path and rows");
+    need(!discovery.count(physical(v[0])),"Discovery bucket reused as held-out evidence: "+v[0]);
+    const size_t n=stoull(v[1]);
+    need(n<=numeric_limits<size_t>::max()/m.stride,"Held-out bucket size overflow");
+    Mapping data(v[0],n,m.stride,m.o.cell_bytes);
+    for(size_t i=0;i<n;){
+      string key((const char*)data.row(i),16);
+      size_t j=i+1;
+      while(j<n&&!memcmp(key.data(),data.row(j),16))++j;
+      need(ranges.emplace(key,CellRange{i,j,0,buckets.size()}).second,"Repeated held-out cell: "+key);
+      i=j;
+    }
+    buckets.push_back({v[0],n,{}});
+  }
+  ifstream fits(m.o.out+".candidate_fits.tsv");
+  const string path=m.o.out+".held_out_scores.tsv";
+  ofstream out(path+".tmp");
+  string line;
+  need(bool(getline(fits,line)),"No discovery fit table");
+  const auto header=SelectedAmbientProfiles::columns(line);
+  out<<setprecision(17)<<"barcode\thypothesis_id\tdonor_genotype\tprofile_id\tendpoint\tfitted_identity"
+    "\tsource_exclusion_status\tscoring_profile_renormalization_denominator\tparent1\tparent2"
+    "\teffective_identity\tscoring_c\tscoring_r\tmodel_version\tmodel_mode\tfit_method_version"
+    "\tcontamination_status\tparental_fraction_status\tdiscovery_log_likelihood"
+    "\theld_out_fragments\theld_out_log_likelihood\theld_out_status\n";
+  struct Frozen {
+    vector<string> row;
+    size_t a=0,d=0;
+    double c=0,r=0,ll=0;
+    bool valid=false;
+  };
+  vector<Frozen> block;
+  size_t open_index=buckets.size();
+  unique_ptr<Mapping> data;
+  LikelihoodCache expq;
+  vector<double> q(samples.size());
+  auto flush=[&]() {
+    if(block.empty())return;
+    const auto& head=block.front().row;
+    auto value=[&](const string& field)->const string&{return head.at(header.at(field));};
+    const string& cb=value("barcode");
+    const SelectedAmbientState* st=selected?selected->find(cb):nullptr;
+    const string endpoint=st?st->selected_endpoint:selected?"NA":value("endpoint");
+    const string receiver=st?st->identity:selected?"NA":value("fitted_identity");
+    const string mask=st?st->scoring_profile_status:selected?"NA":value("source_exclusion_status");
+    const double z=st?st->denominator:selected?NAN:stod(value("scoring_profile_renormalization_denominator"));
+    auto range=ranges.find(cb);
+    const bool available=any_of(block.begin(),block.end(),[](const Frozen& f){return f.valid;});
+    size_t count=0;
+    if(range!=ranges.end()&&available){
+      vector<double> w(samples.size(),0);
+      if(selected){
+        need(st&&st->available(),"Missing frozen receiver state");
+        for(const auto& item:selected->scoring_profile_indices(*st))
+          if(item.second>0)w.at(item.first)=item.second;
+      }else{
+        w=profiles.at(value("profile_id"));
+        if(mask=="hard_source_exclusion"){
+          for(const auto& name:split(receiver,'+'))w.at(samples.at(name))=0;
+          for(double& weight:w)weight/=z;
+        }
+      }
+      const auto& span=range->second;
+      if(span.cell!=open_index){
+        data.reset();
+        open_index=span.cell;
+        const auto& b=buckets.at(open_index);
+        data.reset(new Mapping(b.path,b.rows,m.stride,m.o.cell_bytes));
+      }
+      for(size_t i=span.start;i<span.end;++i){
+        const unsigned char *record=data->row(i);
+        double bg=0;
+        for(size_t j=0;j<w.size();++j){
+          float x;
+          memcpy(&x,record+20+4*j,4);
+          need(isfinite(x)&&x<=1e-4,"Invalid held-out donor likelihood");
+          q[j]=expq(x);bg+=w[j]*q[j];
+        }
+        for(auto& f:block)if(f.valid)
+          f.ll+=log(max(1e-300,(1-f.c)*(f.r*q[f.a]+(1-f.r)*q[f.d])+f.c*bg));
+        ++count;
+      }
+    }
+    for(const Frozen& fit:block){
+      auto get=[&](const string& field)->const string&{return fit.row.at(header.at(field));};
+      out<<cb<<'\t'<<get("hypothesis_id")<<'\t'<<get("donor_genotype")<<'\t'
+         <<get("profile_id")<<'\t'<<endpoint<<'\t'<<receiver<<'\t'<<mask<<'\t'<<z;
+      for(const char *field:{"parent1","parent2","effective_identity","scoring_c","scoring_r",
+                    "model_version","model_mode","fit_method_version","contamination_status",
+                    "parental_fraction_status","log_likelihood"})out<<'\t'<<get(field);
+      out<<'\t'<<(fit.valid?count:0)<<'\t';
+      put_value(out,fit.valid&&count,fit.ll);
+      out<<'\t'<<(!fit.valid?"DISCOVERY_UNAVAILABLE":!count?"NO_HELD_OUT_FRAGMENTS":"PASS")<<'\n';
+    }
+    block.clear();
+  };
+  while(getline(fits,line)){
+    Frozen f;
+    f.row=split(line);
+    const auto get=[&](const string& field)->const string&{return f.row.at(header.at(field));};
+    if(!block.empty()&&(block.front().row[header.at("barcode")]!=get("barcode") ||
+        block.front().row[header.at("profile_id")]!=get("profile_id")))flush();
+    f.valid=get("scoring_c")!="NA"&&get("scoring_r")!="NA";
+    if(f.valid){
+      f.c=stod(get("scoring_c"));f.r=stod(get("scoring_r"));
+      f.a=samples.at(get("parent1"));
+      f.d=get("parent2")=="NA"?f.a:samples.at(get("parent2"));
+    }
+    block.push_back(std::move(f));
+  }
+  flush();out.close();
+  need(bool(out)&&fits.eof(),"Held-out score publication failed");
+  publish(path+".tmp",path);
+}
+
+
+
 struct SelectedWriterLock {
   int fd;
   explicit SelectedWriterLock(const string &path):fd(open(path.c_str(),O_CREAT|O_RDWR|O_CLOEXEC,0664)) {
     need(fd>=0,"Cannot open selected fit lock: "+path);
-    if(flock(fd,LOCK_EX|LOCK_NB)!=0) {
+    if(flock(fd,LOCK_EX)!=0) {
       close(fd);
       throw runtime_error("Cannot acquire selected fit lock: "+path);
     }
@@ -1031,7 +1511,7 @@ struct SelectedWriterLock {
 
 static bool selected_row_matches(const string &line,const Cell &cell,const Candidate &candidate) {
   const string key=cell.barcode+'\t'+candidate.id+'\t'+candidate.identity+'\t';
-  return line.compare(0,key.size(),key)==0 && count(line.begin(),line.end(),'\t')==11 &&
+  return line.compare(0,key.size(),key)==0 && count(line.begin(),line.end(),'\t')==24 &&
          line.substr(line.rfind('\t')+1)==FIXED_PROFILE_VERSION;
 }
 
@@ -1063,7 +1543,7 @@ static bool selected_shard_coverage(const string &path,const string &saved_rows,
 }
 
 template<bool Bounded> struct SelectedColumns {
-  FragmentColumn<Bounded> q,b,h;
+  FragmentColumn<Bounded> q,b,h,second;
 };
 
 template<bool Bounded,class Emit> static void fit_selected_cell(
@@ -1071,7 +1551,7 @@ template<bool Bounded,class Emit> static void fit_selected_cell(
     uint64_t budget,const vector<double> &w,const Cell &cell,const SelectedAmbientState *state,
     const string &failure,ostream &output,Emit &emit) {
   auto &q=columns.q, &b=columns.b, &h=columns.h;
-  const uint64_t slots=(budget-Mapping::window_bytes(budget))/sizeof(double)/4;
+  const uint64_t slots=(budget-Mapping::window_bytes(budget))/sizeof(double)/5;
   if(failure.empty()) {
     q.reset(n,w.size(),slots,[&](size_t first,size_t last,double *dest) {
       for(size_t f=first;f<last;++f) {
@@ -1102,9 +1582,16 @@ template<bool Bounded,class Emit> static void fit_selected_cell(
     string reason=candidate.valid?failure:"CANDIDATE_OUTSIDE_PANEL";
     if(reason.empty()) {
       h.reset(n,1,slots,[&](size_t first,size_t last,double *dest) {
-        for(size_t f=first;f<last;++f)*dest++=expectation(q.row(f),candidate);
+        for(size_t f=first;f<last;++f){
+          const double *row=q.row(f);
+          *dest++=three_component?row[candidate.donors.front()]:expectation(row,candidate);
+        }
       });
-      fit=fraction(h,b,true,slots,&background_ll);
+      if(three_component && candidate.pair())
+        columns.second.reset(n,1,slots,[&](size_t first,size_t last,double *dest) {
+          for(size_t f=first;f<last;++f)*dest++=q.row(f)[candidate.donors.back()];
+        });
+      fit=fit_candidate(h,columns.second,b,candidate.pair(),true,slots,&background_ll);
     }
     emit(output,cell,candidate,fit,state,reason);
   }
@@ -1184,15 +1671,19 @@ static int fit_selected(Model &m) {
   vector<unsigned char> seen(m.cells.size(),0);
   auto emit = [&](ostream &out, const Cell &cell, const Candidate &candidate,
                   const Fit &fit, const SelectedAmbientState *state, const string &failure) {
-    const bool usable = failure.empty() && fit.n && fit.status != "UNIDENTIFIABLE";
+    const bool valid=failure.empty() && fit.n;
+    const bool usable=valid && fit.status!="UNIDENTIFIABLE";
     string status = !failure.empty() ? failure : !fit.n ? "NO_CALLABLE_FRAGMENTS" :
                     fit.status == "UPPER_BOUNDARY" ? "PASS" : fit.status;
     out << cell.barcode << '\t' << candidate.id << '\t' << candidate.identity << '\t';
-    if(usable) out << fit.rho; else out << "NA";
-    out << "\t0.5\t" << (state ? state->profile_id : "unavailable") << '\t' << status << '\t';
-    if(fit.n && failure.empty()) out << fit.ll; else out << "NA";
-    out << '\t' << fit.lo << '\t' << fit.hi << '\t' << fit.status
-        << '\t' << FIXED_PROFILE_VERSION << '\n';
+    put_value(out,usable,fit.rho);out<<'\t';
+    put_balance(out,candidate,fit,valid);
+    out << '\t' << (state ? state->profile_id : "unavailable") << '\t' << status << '\t';
+    put_value(out,valid,fit.ll);out<<'\t';
+    put_value(out,usable,fit.lo);out<<'\t';put_value(out,usable,fit.hi);
+    out<<'\t'<<fit.status<<'\t'<<fit.n;
+    put_details(out,candidate,fit,failure);
+    out<<'\t'<<FIXED_PROFILE_VERSION<<'\n';
   };
 #pragma omp parallel for num_threads(m.o.threads) schedule(dynamic,1)
   for(size_t bi=0; bi<m.buckets.size(); ++bi) {
@@ -1278,7 +1769,7 @@ static int fit_selected(Model &m) {
   for(const string&error:errors)need(error.empty(),error);
   const string target=m.o.out+".candidate_fits.tsv";
   ofstream out(target+".tmp");
-  out<<setprecision(17)<<"barcode\thypothesis_id\tdonor_genotype\tcontamination_fraction\tparental_fraction\tprofile_id\tfit_status\tlog_likelihood\tcontamination_ci_low\tcontamination_ci_high\tnative_fit_status\tmodel_version\n";
+  out<<setprecision(17)<<"barcode\thypothesis_id\tdonor_genotype\tcontamination_fraction\tparental_fraction\tprofile_id\tfit_status\tlog_likelihood\tcontamination_ci_low\tcontamination_ci_high\tnative_fit_status\tinformative_fragments"<<fit_fields<<"\tmodel_version\n";
   for(size_t bi=0;bi<m.buckets.size();++bi){
     ifstream part(m.o.out+".bucket"+to_string(bi)+".tsv");
     need(bool(part),"Fixed-profile candidate shard absent");
@@ -1299,6 +1790,7 @@ static int fit_selected(Model &m) {
   }
   for(size_t c=0;c<m.cells.size();++c)if(!seen[c])for(const Candidate &candidate:m.cells[c].candidates)emit(out,m.cells[c],candidate,Fit(),profiles.find(m.cells[c].barcode),"NO_CALLABLE_FRAGMENTS");
   out.close();need(bool(out),"Fixed-profile candidate output failed");publish(target+".tmp",target);
+  score_held_out(m,&profiles);
   if(count(changed_build.begin(),changed_build.end(),1))
     cerr<<"Warning: ATAC fitter build changed; reused shards with matching method and scientific inputs.\n";
   cerr<<"Fixed-profile shards: reused="<<count(reused.begin(),reused.end(),1)
@@ -1313,13 +1805,21 @@ int main(int argc,char**argv) {
     for(int i=1;i<argc;++i) {
       string k=argv[i];
       if(k=="--help") {
-        cout<<VERSION<<" optimizer="<<OPTIMIZER_VERSION<<" --samples TXT --evidence MANIFEST --candidates TSV --sources TXT --out PREFIX [--threads N --max-iterations N --restarts N --max-cell-bytes BYTES]\n"
+        cout<<VERSION<<" optimizer="<<OPTIMIZER_VERSION<<" --samples TXT --evidence MANIFEST --candidates TSV --sources TXT --out PREFIX [--model three-component|two-component] [--held-out-evidence MANIFEST] [--threads N --max-iterations N --restarts N --max-cell-bytes BYTES]\n"
+            <<"Default: three-component. Held-out fragments are scored without refitting.\n"
             <<"Cells exceeding the dense workspace use the bounded fragment evaluator.\n";
         return 0;
       }
       need(i+1<argc,"Missing value "+k);
       string v=argv[++i];
-      if(k=="--samples")m.o.samples=v;
+      if(k=="--model"){
+        need(v=="three-component" || v=="two-component","--model requires three-component or two-component");
+        three_component=v=="three-component";
+        VERSION=three_component?"ATAC_LINKED_CK_V5_3C":"ATAC_LINKED_CK_V5_2C";
+        FIXED_PROFILE_VERSION=three_component?"ATAC_LINKED_CK_FIXED_PROFILE_V5_3C":"ATAC_LINKED_CK_FIXED_PROFILE_V5_2C";
+      }
+      else if(k=="--held-out-evidence")m.o.held_out=v;
+      else if(k=="--samples")m.o.samples=v;
       else if(k=="--evidence")m.o.evidence=v;
       else if(k=="--candidates")m.o.candidates=v;
       else if(k=="--sources")m.o.sources=v;
@@ -1406,20 +1906,22 @@ int main(int argc,char**argv) {
       }
       need(!m.o.selected_profile.empty()||(!c.donors.empty()&&c.donors.size()<=2),"ATAC DNA candidate requires one or two donor copies");
       if(c.donors.empty()||c.donors.size()>2)c.valid=false;
-    sort(c.donors.begin(), c.donors.end());
+      c.reversed=c.pair()&&c.donors.front()>c.donors.back();
+      sort(c.donors.begin(), c.donors.end());
       m.cells[ci].candidates.push_back(c);
     }
     vector<string>().swap(crows);
-    cerr<<VERSION<<" cells="<<m.cells.size()<<" donors="<<m.samples.size()<<" sources="<<m.active.size()<<" buckets="<<m.buckets.size()<<" threads="<<m.o.threads<<" evidence_budget=1_per_fragment max_cell_working_bytes="<<m.o.cell_bytes<<'\n';
+    cerr<<VERSION<<" model="<<mode()<<" cells="<<m.cells.size()<<" donors="<<m.samples.size()<<" sources="<<m.active.size()<<" buckets="<<m.buckets.size()<<" threads="<<m.o.threads<<" evidence_budget=1_per_fragment max_cell_working_bytes="<<m.o.cell_bytes<<'\n';
     if(!m.o.selected_profile.empty() || !m.o.selected_state.empty()) {
       need(!m.o.selected_profile.empty() && !m.o.selected_state.empty(), "Both selected profile and state are required");
       return fit_selected(m);
     }
+    SelectedWriterLock writer(m.o.out+".lock");
     m.prepare();
     string profiletmp=m.o.out+".ambient_endpoint_profile.tsv.tmp",fitstmp=m.o.out+".candidate_fits.tsv.tmp";
     ofstream profiles(profiletmp),fits(fitstmp);
     profiles<<setprecision(17)<<"profile_id\tsource_index\tsource_label\tglobal_profile_mass\tendpoint\tprofile_fit_status\n";
-    fits<<setprecision(17)<<"barcode\thypothesis_id\tdonor_genotype\tendpoint\tcontamination_fraction\tlog_likelihood\tci_low\tci_high\tfit_status\tprofile_id\tsource_exclusion_status\tscoring_profile_renormalization_denominator\tfitted_identity\tinformative_fragments\tinformative_site_observations\tgeometry_alpha\tgeometry_orthogonal_norm\tdominant_parent_source_mass\tpair_discriminating_fragments\tprofile_fit_status\tnearest_rival_hypothesis_id\tnearest_rival_donor_genotype\tdelta_ll_vs_nearest_rival\tnearest_rival_discriminating_fragments\tnearest_rival_status\tcompetition_scope\tcompetition_status\tcompetition_expected_rival_count\tcompetition_rival_count\tcompetition_min_discriminating_fragments\twinner_hypothesis_id\twinner_donor_genotype\twinner_discriminating_fragments\twinner_comparison_status\n";
+    fits<<setprecision(17)<<"barcode\thypothesis_id\tdonor_genotype\tendpoint\tcontamination_fraction\tlog_likelihood\tci_low\tci_high\tfit_status\tprofile_id\tsource_exclusion_status\tscoring_profile_renormalization_denominator\tfitted_identity\tinformative_fragments\tinformative_site_observations\tgeometry_alpha\tgeometry_orthogonal_norm\tdominant_parent_source_mass\tpair_discriminating_fragments\tprofile_fit_status\tnearest_rival_hypothesis_id\tnearest_rival_donor_genotype\tdelta_ll_vs_nearest_rival\tnearest_rival_discriminating_fragments\tnearest_rival_status\tcompetition_scope\tcompetition_status\tcompetition_expected_rival_count\tcompetition_rival_count\tcompetition_min_discriminating_fragments\twinner_hypothesis_id\twinner_donor_genotype\twinner_discriminating_fragments\twinner_comparison_status\tparental_fraction"<<fit_fields<<"\tmodel_version\n";
     for(int sx=0;sx<2;++sx) {
       Endpoint best;
       bool selected=false;
@@ -1451,10 +1953,15 @@ int main(int argc,char**argv) {
           fits<<'\t';
           if(f.n)fits<<f.ll;
           else fits<<"NA";
-          fits<<'\t'<<f.lo<<'\t'<<f.hi<<'\t'<<status<<'\t'<<id<<'\t'<<f.exclusion<<'\t'<<f.z<<'\t'<<fitted<<'\t'<<f.n<<'\t'<<f.sites<<'\t'<<f.alpha<<'\t'<<f.orth<<'\t'<<mass<<'\t'<<f.pair_fragments<<'\t'<<ps
+          const bool measured=f.n&&f.status!="UNIDENTIFIABLE"&&best.converged;
+          fits<<'\t';put_value(fits,measured,f.lo);fits<<'\t';put_value(fits,measured,f.hi);
+          fits<<'\t'<<status<<'\t'<<id<<'\t'<<f.exclusion<<'\t'<<f.z<<'\t'<<fitted<<'\t'<<f.n<<'\t'<<f.sites<<'\t'<<f.alpha<<'\t'<<f.orth<<'\t'<<mass<<'\t'<<f.pair_fragments<<'\t'<<ps
               <<'\t'<<f.rival_id<<'\t'<<f.rival_identity<<'\t'<<f.rival_delta<<'\t'<<f.rival_fragments<<'\t'<<(best.converged?f.rival_status:"UNAVAILABLE")
               <<"\tALL_NON_EQUIVALENT\t"<<(best.converged?f.competition_status:"UNAVAILABLE")<<'\t'<<f.competition_expected<<'\t'<<f.competition_tested<<'\t'<<f.competition_min_fragments
-              <<'\t'<<f.winner_id<<'\t'<<f.winner_identity<<'\t'<<f.winner_fragments<<'\t'<<(best.converged?f.winner_status:"UNAVAILABLE")<<'\n';
+              <<'\t'<<f.winner_id<<'\t'<<f.winner_identity<<'\t'<<f.winner_fragments<<'\t'<<(best.converged?f.winner_status:"UNAVAILABLE")<<'\t';
+          put_balance(fits,ca,f,f.n&&best.converged);
+          put_details(fits,ca,f,f.n&&!best.converged?ps:"");
+          fits<<'\t'<<VERSION<<'\n';
         }
       }
     }
@@ -1463,6 +1970,7 @@ int main(int argc,char**argv) {
     need(bool(profiles)&&bool(fits),"Native ATAC result write failed");
     publish(profiletmp,m.o.out+".ambient_endpoint_profile.tsv");
     publish(fitstmp,m.o.out+".candidate_fits.tsv");
+    score_held_out(m,nullptr);
     string complete=m.o.out+".complete.tmp";
     ofstream done(complete);
     done<<contract<<"|optimizer="<<OPTIMIZER_VERSION<<'\n';

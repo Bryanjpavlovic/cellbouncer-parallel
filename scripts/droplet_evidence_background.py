@@ -15,11 +15,9 @@ import os
 from pathlib import Path
 import subprocess
 
-SCHEMA = "ATAC_LINKED_CK_V4"
-OPT = "ATAC_PROFILE_BFGS_V1"
-PID = SCHEMA + "_SX0"
-FIXED_MODEL = "ATAC_LINKED_CK_FIXED_PROFILE_V4"
-PASS_STATUSES = {"PASS", "UPPER_BOUNDARY"}
+from atac_ambient import BALANCE_FIELDS, DEFAULT_MODEL, GOOD_FITS, NATIVE_OPTIMIZER, fit_fields, model_version
+
+OPT = NATIVE_OPTIMIZER
 SPLIT_SALT = "diploid-ambient-heldout-singlets-v1"
 FOLD_SALT = "droplet-evidence-roster-fold-v1"
 TRAIN_ITERATIONS = 200
@@ -139,18 +137,16 @@ def native_id(path):
     return f"{p}:{st.st_size}:{sec}:{nsec}"
 
 
-def verify_native_contract(model):
+def verify_native_contract(model, mode=DEFAULT_MODEL):
     """Native completion signature binds the sample order, candidates, sources and every bucket."""
     manifest = model/"evidence.tsv"
     rec = (model/"model.complete").read_text().strip().split("|")
     names = [model/n for n in ("samples.txt","candidates.tsv","sources.txt")]
-    require(len(rec)>=7 and rec[0]==SCHEMA and rec[1]==native_id(names[0])
+    require(len(rec)>=7 and rec[0]==model_version(mode) and rec[1]==native_id(names[0])
             and rec[3]==native_id(names[2]), "Original model completion does not bind its sample and source inputs")
-    # Early V4 predates the optimizer suffix. The dataset and verified old
-    # likelihoods identify the original scientific inputs in either layout.
     marker=rec[-1].startswith("optimizer=")
-    require(not marker or rec[-1]=="optimizer="+OPT, "Unrecognized tagged historical optimizer")
-    bucket_ids=rec[6:-1] if marker else rec[6:]
+    require(marker and rec[-1]=="optimizer="+OPT, "Unrecognized tagged historical optimizer")
+    bucket_ids=rec[6:-1]
     old_path,size,sec,nsec=rec[2].rsplit(":",3)
     require(Path(old_path).resolve()==names[1].resolve() and int(size)>0 and int(sec)>=0 and 0<=int(nsec)<10**9,
             "Original native completion does not reference its expected candidate table")
@@ -168,7 +164,7 @@ def verify_native_contract(model):
                 and stamp==native_id(p) and n>=0 and p.stat().st_size==n*(20+4*len(panel)),
                 f"Original linked fragment bucket differs from native training receipt: {p}")
         buckets.append(dict(path=str(p),rows=n,stat=stat(p)))
-    return panel, buckets, rec[-1].split("=",1)[1] if marker else "unspecified_in_historical_V4"
+    return panel, buckets, OPT
 
 
 def frozen_metadata(old_profile, raw_profile, panel):
@@ -250,7 +246,7 @@ def log_native(command, logfile):
         subprocess.run([str(x) for x in command],check=True,stdout=f,stderr=subprocess.STDOUT)
 
 
-def native_training(work,panel,buckets,training,source,samples,binary,threads):
+def native_training(work,panel,buckets,training,source,samples,binary,threads,mode=DEFAULT_MODEL):
     td=work/"training.tsv"
     save_tsv(td,TRAIN_FIELDS,(training[b] for b in sorted(training)))
     cand=work/"train_candidates.tsv"
@@ -261,7 +257,7 @@ def native_training(work,panel,buckets,training,source,samples,binary,threads):
     save_tsv(manifest,("path","rows"),(dict(path=q["path"],rows=q["rows"]) for q in shards))
     prefix=work/"train_model"
     # Native signatures include immutable training inputs, seed/order, and every donor-likelihood bucket.
-    command=[binary,"--samples",samples,"--sources",source,"--evidence",manifest,"--candidates",cand,
+    command=[binary,"--model",mode,"--samples",samples,"--sources",source,"--evidence",manifest,"--candidates",cand,
              "--out",prefix,"--threads",threads,"--max-iterations",TRAIN_ITERATIONS,"--restarts",TRAIN_RESTARTS]
     pp=work/"train_model.ambient_endpoint_profile.tsv"
     completed=work/"train_profile_verified.json"
@@ -273,11 +269,11 @@ def native_training(work,panel,buckets,training,source,samples,binary,threads):
             and data_stamp(cached.get("profile"))==stat(pp) and data_stamp(cached.get("marker"))==stat(commit)):
         log_native(command,work/"training.log")
     marker=(work/"train_model.complete").read_text().strip().split("|")
-    require(marker[:4]==[SCHEMA,*[native_id(x) for x in (samples,cand,source)]]
+    require(marker[:4]==[model_version(mode),*[native_id(x) for x in (samples,cand,source)]]
             and marker[6:-1]==[native_id(q["path"]) for q in shards] and marker[-1]=="optimizer="+OPT,
             "New model did not commit a matching training and optimizer receipt")
     rr=[r for r in rows(pp) if r["endpoint"]=="SX0"]
-    require(len(rr)==len(panel) and all(r["profile_id"]==PID
+    require(len(rr)==len(panel) and all(r["profile_id"]==model_version(mode)+"_SX0"
             and r["source_label"]==panel[i] and int(r["source_index"])==i for i,r in enumerate(rr)),
             "New global SX0 background had an incompatible donor axis")
     available(all(r["profile_fit_status"]=="PASS" for r in rr), "New global SX0 background did not converge")
@@ -288,11 +284,10 @@ def native_training(work,panel,buckets,training,source,samples,binary,threads):
     return pp,td,masses
 
 
-def project(work, targets, old_state, profile, model, panel, source, samples, binary, threads):
-    # The selected-profile binary uses selected_c only for its published finite-
-    # state availability check. Its likelihood and mixture MLE are recalculated
-    # from scratch under the supplied SX0 weights. Use a genuine historical
-    # value for the initial guard; publish only newly fitted fractions.
+def project(work, targets, old_state, profile, model, panel, source, samples, binary, threads, mode=DEFAULT_MODEL):
+    # The initial receiver identifies its selected background. Refit both
+    # fractions on this fold's SX0 profile, preserving nonunique likelihoods
+    # without presenting the representative as a measured contamination rate.
     old={}; names=None
     for r in rows(old_state,("barcode","identity","selected_c","assay","fit_status","selected_rate_status")):
         k=barcode(r["barcode"])
@@ -312,12 +307,14 @@ def project(work, targets, old_state, profile, model, panel, source, samples, bi
                        selected_r="nan",selected_r_se="nan",error_ref="nan",error_alt="nan",selected_rate_status="unavailable")
         else:
             row=dict(prev)
-        g=genotype(row["identity"]);cc=number(row["selected_c"])
-        valid=(row["assay"].lower()=="atac" and row["selected_rate_status"]=="finite" and cc is not None
+        g=genotype(row["identity"])
+        status = row["selected_rate_status"]
+        cc=number(row.get("scoring_c") if status=="unidentifiable" else row["selected_c"])
+        valid=(row["assay"].lower()=="atac" and status in {"finite", "unidentifiable"} and cc is not None
                and 0<=cc<=1 and g and set(g.split("+"))<=set(panel))
         # At zero exclusion strength the documented native state needs nonempty
         # indices for its "global_profile_no_exclusion" tag; no source is removed.
-        row.update(profile_id=PID,selected_endpoint="SX0",source_exclusion_strength="0",
+        row.update(profile_id=model_version(mode)+"_SX0",selected_endpoint="SX0",source_exclusion_strength="0",
                    scoring_profile_status="global_profile_no_exclusion",scoring_profile_renormalization_denominator="1",
                    composition_override="",excluded_source_indices=";".join(str(panel.index(d)) for d in g.split("+") if d in panel),
                    global_profile_mass_sum="1",scoring_profile_mass_sum="1",selection_reason="prespecified_disjoint_training_global_SX0",
@@ -326,28 +323,34 @@ def project(work, targets, old_state, profile, model, panel, source, samples, bi
         if valid:
             anchors.append(dict(barcode=k,hypothesis_id=g,donor_genotype=g,current_donor_genotype=g,decision_eligible=1))
         else:
-            row.update(selected_c="nan",selected_rate_status="unavailable",fit_status="UNAVAILABLE")
+            row.update(selected_c="NA",selected_r="NA",scoring_c="NA",scoring_r="NA",
+                       selected_rate_status="unavailable",fit_status="UNAVAILABLE")
         states.append(row)
     available(anchors,"No verified historical receiver anchors on which to project the corrected global profile")
     native_fields=[n for n in names if n in states[0]]
     bootstrap=work/"project_initial_states.tsv"; cand=work/"project_receivers.tsv"
     save_tsv(bootstrap,native_fields,({n:r.get(n,"") for n in native_fields} for r in states))
     save_tsv(cand,NATIVE_CANDIDATE,anchors)
-    log_native([binary,"--samples",samples,"--sources",source,"--evidence",model/"evidence.tsv","--candidates",cand,
+    log_native([binary,"--model",mode,"--samples",samples,"--sources",source,"--evidence",model/"evidence.tsv","--candidates",cand,
                 "--selected-profile",profile,"--selected-state",bootstrap,"--out",work/"receiver","--threads",threads],work/"projection.log")
     fits={}
     for r in rows(work/"receiver.candidate_fits.tsv"):
-        b=barcode(r["barcode"]);require(b not in fits and r["profile_id"]==PID
-                                   and r["model_version"]==FIXED_MODEL,"Invalid corrected projected receiver fit")
+        b=barcode(r["barcode"]);require(b not in fits and r["profile_id"]==model_version(mode)+"_SX0"
+                                   and r["model_version"]==model_version(mode, True),"Invalid corrected projected receiver fit")
         fits[b]=r
     require(set(fits)=={a["barcode"] for a in anchors},"Missing corrected receiver fits")
     for r in states:
         q=fits.get(barcode(r["barcode"]));c=number(q["contamination_fraction"]) if q else None
-        if q and c is not None and 0<=c<=1 and q["fit_status"]=="PASS" and q["native_fit_status"] in PASS_STATUSES:
-            r.update(selected_c=q["contamination_fraction"],selected_c_se="nan",fit_status=q["native_fit_status"],
-                     selected_rate_status="finite")
+        # A projected state belongs to this fold's receiver and profile only.
+        # Do not copy an archived ratio or scoring coordinates across profiles.
+        r.update(fit_fields(q, mode), selected_r=q['parental_fraction'] if q else 'NA',
+                 selected_r_se='NA', model_version=model_version(mode))
+        if q and q["native_fit_status"] in GOOD_FITS and number(q["scoring_c"]) is not None:
+            r.update(selected_c=q["contamination_fraction"],selected_c_se="NA",fit_status=q["native_fit_status"],
+                     selected_rate_status="finite" if c is not None else "unidentifiable")
         else:
-            r.update(selected_c="nan",selected_rate_status="unavailable",fit_status="UNAVAILABLE")
+            r.update(selected_c="NA",selected_rate_status="unavailable",fit_status="UNAVAILABLE")
+    native_fields = list(dict.fromkeys([*native_fields, *BALANCE_FIELDS, 'selected_r', 'selected_r_se', 'model_version']))
     path=work/"evaluation_selected_state.tsv"
     save_tsv(path,native_fields,({n:r.get(n,"") for n in native_fields} for r in states))
     return path,dict(Counter(r["selected_rate_status"] for r in states))
@@ -403,7 +406,7 @@ def plan_folds(library, library_type, expected, references, nominations):
 
 def _prepare_inputs(inputs):
     model = Path(inputs["model"]).resolve(strict=True)
-    panel,buckets,optimizer = verify_native_contract(model)
+    panel,buckets,optimizer = verify_native_contract(model, inputs.get("atac_ambient_model", DEFAULT_MODEL))
     roots = [model/n for n in ("model.complete","samples.txt","evidence.tsv","sources.txt",
                                  "model.ambient_endpoint_profile.tsv")]
     original_candidates = model/"candidates.tsv"
@@ -427,7 +430,7 @@ def _prepare_inputs(inputs):
 def _fold_folder(work, name, key, binary):
     """Find the directory for these donors, source data and held-out cells."""
     from identity_tail_receipts import file_sha256
-    policy = (OPT, PID, TRAIN_ITERATIONS, TRAIN_RESTARTS, file_sha256(binary))
+    policy = (OPT, TRAIN_ITERATIONS, TRAIN_RESTARTS, file_sha256(binary))
     seed = as_sha([*key, policy])
     return work / (name + "_" + seed[:20]), seed
 
@@ -453,7 +456,8 @@ def _fold_fit(inputs, library, name, train, targets, controls, work, threads, bi
         reason = "no_independent_concordant_reference_genotypes" if not train else "no_evaluation_barcodes"
         return dict(base, diagnostics=diagnostics, blocked_reason=reason)
 
-    key = [SCHEMA, library, name, sorted(donors), buckets, stamps,
+    mode = inputs.get("atac_ambient_model", DEFAULT_MODEL)
+    key = [model_version(mode), library, name, sorted(donors), buckets, stamps,
            sorted(train.items()), sorted(targets.items()), sorted(controls.items())]
     folder, seed = _fold_folder(work, name, key, binary)
     folder.mkdir(parents=True, exist_ok=True)
@@ -476,8 +480,8 @@ def _fold_fit(inputs, library, name, train, targets, controls, work, threads, bi
             masses = saved["source_masses"]
             projected = saved["projected"]
         else:
-            profile,_,masses = native_training(folder,panel,buckets,train,source,samples,binary,threads)
-            _,projected = project(folder,test_cells,inputs["states"],profile,model,panel,source,samples,binary,threads)
+            profile,_,masses = native_training(folder,panel,buckets,train,source,samples,binary,threads,mode)
+            _,projected = project(folder,test_cells,inputs["states"],profile,model,panel,source,samples,binary,threads,mode)
             require(all(stat(p)==sig for p,sig in stamps.items()) and
                     all(stat(q["path"])==q["stat"] for q in buckets),
                     "Production linked fragment inputs changed during background estimation")

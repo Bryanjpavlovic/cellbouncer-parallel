@@ -12,8 +12,9 @@ import math
 
 
 TIE = 1e-8
-MODEL = "ATAC_LINKED_CK_FIXED_PROFILE_V4"
-SCHEMA = "ATAC_LINKED_CK_V4"
+from atac_ambient import BALANCE_FIELDS, DEFAULT_MODEL, fit_fields, model_version
+MODEL = model_version(fixed=True)
+SCHEMA = model_version()
 PROFILE_MODES = {"SX0": {"global_profile_no_exclusion"},
                  "SX1": {"hard_source_exclusion", "degenerate_all_mass_excluded_fallback_global"}}
 MISSING = {"", ".", "NA", "NONE", "UNAVAILABLE", "NAN"}
@@ -70,20 +71,22 @@ class Fit:
     native: str
     score: str
     public_fit: str
+    state: dict | None = None
 
     @property
     def passed(self):
         return self.score == self.public_fit == "PASS" and self.native in PASSED and self.c is not None and 0 <= self.c <= 1
 
 
-def _fit(r):
+def _fit(r, model=DEFAULT_MODEL):
     get = r.get
+    schema = model_version(model)
     end, prof, mode = get("atac_selected_endpoint"), get("atac_ambient_profile_id"), get("atac_scoring_profile_status")
     n = _count(get("atac_informative_units"))
     depth = _count(get("atac_informative_depth"))
-    if (get("schema_version") != SCHEMA or get("atac_comparison_model") != MODEL
+    if (get("schema_version") != schema or get("atac_comparison_model") != model_version(model, True)
             or get("atac_evidence_unit") != "physical_fragment" or end not in PROFILE_MODES
-            or mode not in PROFILE_MODES[end] or prof != SCHEMA + "_" + end
+            or mode not in PROFILE_MODES[end] or prof != schema + "_" + end
             or n is None or n == 0 or n != depth):
         return None
     ll = _num(get("atac_log_likelihood"))
@@ -93,7 +96,8 @@ def _fit(r):
     if low is None or high is None or not 0 <= low <= high <= 1:
         low = high = None
     return Fit((end, prof, mode, n), ll, _num(get("atac_ambient_fraction")),
-               low, high, get("atac_ambient_status"), get("atac_score_status"), get("atac_fit_status"))
+               low, high, get("atac_ambient_status"), get("atac_score_status"), get("atac_fit_status"),
+               fit_fields({k: get("atac_" + k) for k in BALANCE_FIELDS}, model, _genotype(get("donor_genotype"))))
 
 
 class Cell:
@@ -120,12 +124,12 @@ class Cell:
         key = tuple(sorted((one, other)))
         return None if key in self.count_conflicts else self.depths.get(key)
 
-    def add(self, r):
+    def add(self, r, model=DEFAULT_MODEL):
         get = r.get
         g = _genotype(get("donor_genotype"))
         if not g:
             raise ValueError("Invalid donor_genotype in linked score table")
-        f = _fit(r)
+        f = _fit(r, model)
         if g in self.fits and f != self.fits[g]:
             self.conflicts.add(g)
         self.fits[g] = f
@@ -235,6 +239,8 @@ def _evidence(cell, pair, roster):
     d["n_archived_genotypes"] = len(cell.fits)
     d["menu_includes_trio"] = all(g in cell.menu_ids for g in trio)
     fits = {g:f for g,f in cell.fits.items() if f is not None and g not in cell.conflicts}
+    if pair in fits and fits[pair].state:
+        d.update({"pair_" + k: v for k, v in fits[pair].state.items()})
     d["status"] = "MISSING_TRIO"
     if any(g in cell.conflicts for g in trio):
         d["status"] = "CONFLICTING_ALIAS"
@@ -391,6 +397,7 @@ def records(path, required):
 
 def read_public(inputs, library):
     """Read this capture's existing linked score table once for menus and references."""
+    mode = inputs.get('atac_ambient_model', DEFAULT_MODEL)
     calls, expected = inputs['calls'], {_genotype(g) for g in inputs['expected']}
     cells = defaultdict(Cell)
     menus = defaultdict(set)
@@ -408,21 +415,21 @@ def read_public(inputs, library):
         if (physical_capture_barcode(owner) != physical_capture_barcode(row['barcode'])
                 or key in inputs.get('atac_unlinked', ()) or key not in calls):
             continue
-        if row['schema_version'] != SCHEMA:
+        if row['schema_version'] != model_version(mode):
             raise ValueError(f"Unexpected linked model schema {row['schema_version']!r} at {key}")
         g = _genotype(row['donor_genotype'])
         if not g:
             raise ValueError(f"Invalid linked genotype at {key}")
-        fit = _fit(row)
+        fit = _fit(row, mode)
         if row['atac_requested'] not in ('0','False','false') or fit is not None:
             menus[key].add(g)
-        cells[key].add(row)
+        cells[key].add(row, mode)
         if (row['atac_nearest_rival_status'] not in ('', 'NOT_ELIGIBLE')
                 and row.get('atac_competition_scope') == 'ALL_NON_EQUIVALENT'):
             number = _count(row['atac_competition_expected_rival_count'])
             if number is not None:
                 declared[key].add(number + 1)
-        if row['atac_comparison_model'] == MODEL and row['atac_evidence_unit'] == 'physical_fragment':
+        if row['atac_comparison_model'] == model_version(mode, True) and row['atac_evidence_unit'] == 'physical_fragment':
             n = _count(row['atac_informative_units'])
             if n:
                 counts[key].add(n)
@@ -473,7 +480,7 @@ def _lower_bound(stream, key, rows, stride, low=0):
     return low
 
 
-def fragment_contrasts(key, panel, stream, start, expected_rows, contrasts):
+def fragment_contrasts(key, panel, stream, start, expected_rows, contrasts, fits):
     """Compare native expected likelihoods in the original physical fragments, in bounded blocks."""
     import numpy as np
     barcode = key.encode('ascii')
@@ -481,6 +488,10 @@ def fragment_contrasts(key, panel, stream, start, expected_rows, contrasts):
     stride = dtype.itemsize
     out = {pair: 0 for pair in contrasts}
     ix = {g: tuple(panel.index(d) for d in g.split('+')) for pair in contrasts for g in pair}
+    # Compare the fitted endogenous vectors, including representatives for
+    # nonunique fits. This coordinate is only used for scoring.
+    ratios = {g: _num(fit.state['scoring_r']) for g, fit in fits.items() if fit and fit.state}
+    out = {pair: 0 for pair in contrasts if all(len(ix[g]) == 1 or ratios.get(g) is not None for g in pair)}
     used = sorted({i for indices in ix.values() for i in indices})
     local = {g: tuple(used.index(i) for i in indices) for g, indices in ix.items()}
     stream.seek(start * stride)
@@ -500,8 +511,8 @@ def fragment_contrasts(key, panel, stream, start, expected_rows, contrasts):
         # Use the same scalar exponential on distinct values near the 1e-8 cutoff.
         values, inverse = np.unique(logs, return_inverse=True)
         q = np.array([max(1e-300, math.exp(float(x))) for x in values])[inverse].reshape(logs.shape)
-        exp = {g: q[:, which[0]] if len(which) == 1 else q[:, which[0]] / 2 + q[:, which[1]] / 2
-               for g, which in local.items()}
+        exp = {g: q[:, which[0]] if len(which) == 1 else ratios[g] * q[:, which[0]] + (1 - ratios[g]) * q[:, which[1]]
+               for g, which in local.items() if len(which) == 1 or ratios.get(g) is not None}
         for pair in out:
             u, v = (exp[g] for g in pair)
             scale = np.maximum(u, v)
@@ -524,7 +535,7 @@ def _result(key, pair, fits, *, panel, stream, start, depth, roster, closed):
     contrasts = {tuple(sorted(x)) for x in ((a, b),(a, pair),(b, pair))}
     if winner:
         contrasts.update(tuple(sorted((winner, g))) for g in fits if g != winner)
-    measured = fragment_contrasts(key, panel, stream, start, depth, contrasts)
+    measured = fragment_contrasts(key, panel, stream, start, depth, contrasts, fits)
     for (one, other), n in measured.items():
         cell.add_depth(one, other, n, depth)
     if winner:
@@ -561,14 +572,14 @@ def _immutable(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def _fit_rows(out, ready, sizes):
+def _fit_rows(out, ready, sizes, mode=DEFAULT_MODEL):
     fits = defaultdict(dict)
-    basis = ('SX0', SCHEMA + '_SX0', 'global_profile_no_exclusion')
+    basis = ('SX0', model_version(mode) + '_SX0', 'global_profile_no_exclusion')
     for row in records(out, 'barcode hypothesis_id donor_genotype profile_id contamination_fraction log_likelihood '
                        'fit_status native_fit_status contamination_ci_low contamination_ci_high parental_fraction model_version'):
         key, g = _cb(row['barcode']), _genotype(row['donor_genotype'])
         if (key not in ready or g not in ready[key] or g in fits[key] or row['hypothesis_id'] != g
-                or row['model_version'] != MODEL or _num(row['parental_fraction']) != .5):
+                or row['model_version'] != model_version(mode, True)):
             raise ValueError(f'Inconsistent fixed-profile candidate output {key} {g}')
         ll = _num(row['log_likelihood'])
         if ll is not None and row['profile_id'] != basis[1]:
@@ -576,7 +587,7 @@ def _fit_rows(out, ready, sizes):
         fits[key][g] = (None if ll is None else
                         Fit((*basis, sizes[key]), ll, _num(row['contamination_fraction']),
                             _num(row['contamination_ci_low']), _num(row['contamination_ci_high']),
-                            row['native_fit_status'], row['fit_status'], row['fit_status']))
+                            row['native_fit_status'], row['fit_status'], row['fit_status'], fit_fields(row, mode, g)))
     if set(fits) != set(ready) or any(set(fits[k]) != ready[k] for k in ready):
         raise ValueError('Native candidate output is incomplete')
     return fits
@@ -595,6 +606,7 @@ def _projection_prefix(work):
 
 def score_fold(inputs, proposals, library, fold, work, threads, binary, public):
     """Project every candidate onto a single held-out SX0 receiver profile within this fold."""
+    mode = inputs.get('atac_ambient_model', DEFAULT_MODEL)
     _, _, original, counts, complete = public
     model = Path(inputs['model'])
     panel = (model/'samples.txt').read_text().splitlines()
@@ -606,7 +618,7 @@ def score_fold(inputs, proposals, library, fold, work, threads, binary, public):
     rr = [r for r in records(prof,'endpoint profile_id source_index source_label global_profile_mass profile_fit_status')
           if r['endpoint'] == 'SX0']
     rr.sort(key=lambda r: int(r['source_index']))
-    if ([r['source_label'] for r in rr] != panel or not all(r['profile_id'] == SCHEMA+'_SX0'
+    if ([r['source_label'] for r in rr] != panel or not all(r['profile_id'] == model_version(mode)+'_SX0'
             and r['profile_fit_status'] == 'PASS' and int(r['source_index']) == i for i,r in enumerate(rr))):
         raise ValueError('Held-out background is missing its validated SX0 donor axis')
     masses = {r['source_label']: float(r['global_profile_mass']) for r in rr}
@@ -617,11 +629,11 @@ def score_fold(inputs, proposals, library, fold, work, threads, binary, public):
     for r in records(fold['states'], 'barcode selected_rate_status selected_endpoint source_exclusion_strength '
                           'scoring_profile_status selected_c profile_id'):
         k = _cb(r['barcode'], inputs.get('barcode_namespaces'))
-        if r['selected_rate_status'] != 'finite':
+        if r['selected_rate_status'] not in {'finite', 'unidentifiable'}:
             continue
-        c = _num(r['selected_c'])
+        c = _num(r['selected_c'] if r['selected_rate_status'] == 'finite' else r.get('scoring_c'))
         if (k in states or r['selected_endpoint'] != 'SX0' or _num(r['source_exclusion_strength']) != 0
-                or r['scoring_profile_status'] != 'global_profile_no_exclusion' or r['profile_id'] != SCHEMA+'_SX0'
+                or r['scoring_profile_status'] != 'global_profile_no_exclusion' or r['profile_id'] != model_version(mode)+'_SX0'
                 or c is None or not 0 <= c <= 1):
             raise ValueError(f'{k}: incompatible corrected receiver state')
         states.add(k)
@@ -662,12 +674,12 @@ def score_fold(inputs, proposals, library, fold, work, threads, binary, public):
         if n < 0 or not p.is_absolute() or p.resolve() != (model/'sorted'/f'bucket_{i:03d}.bin').resolve():
             raise ValueError(f'Unexpected source of fragment shard {i}: {p}')
     prefix = _projection_prefix(work)
-    cmd = [binary, '--samples',model/'samples.txt','--sources',source,'--evidence',manifest,
+    cmd = [binary, '--model', mode, '--samples',model/'samples.txt','--sources',source,'--evidence',manifest,
            '--candidates',candidates,'--selected-profile',prof,'--selected-state',fold['states'],
            '--threads',str(threads),'--out',prefix]
     with (work/'native.log').open('a') as log:
         subprocess.run([str(x) for x in cmd], stdout=log, stderr=subprocess.STDOUT, check=True)
-    fits = _fit_rows(Path(str(prefix)+'.candidate_fits.tsv'),ready,sizes)
+    fits = _fit_rows(Path(str(prefix)+'.candidate_fits.tsv'),ready,sizes,mode)
     all_models = roster | {'+'.join(gs) for gs in combinations(sorted(roster), 2)}
     # Most nominated cells are adjacent in the hashed, barcode-sorted file. Read
     # adjacent ranges directly and seek over skipped cells once per gap.

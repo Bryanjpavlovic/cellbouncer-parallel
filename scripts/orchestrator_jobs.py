@@ -3709,7 +3709,9 @@ def _assessment_spec(lib_num, args):
                 inputs=list(map(str,inputs)),outputs=outputs,settings=dict(mode=mode,command_method=command_method,
                 method_version=ASSESSMENT_METHOD,
                 poor_fit=args.identity_poor_fit_residual,min_evidence=core.CANDIDATE_AXIS_MIN_EVIDENCE,
-                atac_error_ref=args.atac_demux_error_ref if atac else None,atac_error_alt=args.atac_demux_error_alt if atac else None))
+                atac_error_ref=args.atac_demux_error_ref if atac else None,atac_error_alt=args.atac_demux_error_alt if atac else None,
+                **(dict(atac_ambient_model=getattr(args, "atac_ambient_model", "three-component"),
+                        atac_ambient_method="ATAC_PROFILE_BFGS_V2") if atac else {})))
 
 
 def _tail_current(check,*params):
@@ -3724,7 +3726,7 @@ def _droplet_ready(lib,args):
     output = Path(core.AGGREGATE_ROOT)/"droplet_evidence"
     roots = (args.identity_reconciliation_root, core.get_identity_atac_refresh_root(args), args.identity_audit_root)
     sources = droplet_input_paths(*roots, args.expected_pool_metadata, core.SOFTWARE_BIN, lib)
-    return droplet_current(output, lib, sources, roots)
+    return droplet_current(output, lib, sources, roots, getattr(args, "atac_ambient_model", "three-component"))
 
 
 def identity_tail_plan(lib_nums,args,final_current=True):
@@ -3803,6 +3805,7 @@ def _droplet_array_script(libraries, args, generated):
     memory = max(("128G", args.atac_refresh_fit_memory), key=_slurm_memory_kib)
     run = [
         "python3", "-B", core._identity_helper("droplet_evidence.py"), "library",
+        "--atac-ambient-model", getattr(args, "atac_ambient_model", "three-component"),
         "--analysis-root", core.get_demux_mapping_root(),
         "--identity-root", os.path.abspath(args.identity_reconciliation_root),
         "--atac-refresh-root", core.get_identity_atac_refresh_root(args),
@@ -4253,6 +4256,7 @@ def generate_identity_assessment_script(lib_num, args, dep_job_ids):
             profile = os.path.join(core.get_identity_subdir(args, "atac"), f"lib{lib_num}.ambient_endpoint_profile.tsv")
             state = os.path.join(core.get_identity_subdir(args, "atac"), f"lib{lib_num}.ambient_selected_state.tsv")
             fit_command = ["python3", "-B", core._identity_helper("atac_ambient.py"),
+                           "--model", getattr(args, "atac_ambient_model", "three-component"),
                            "--fit-selected-candidates", manifest,
                            "--root", os.path.join(core.get_identity_atac_refresh_root(args), f"lib{lib_num}"),
                            "--identity-root", os.path.abspath(args.identity_reconciliation_root),

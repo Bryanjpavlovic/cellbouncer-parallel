@@ -183,9 +183,11 @@ def _plan(request, n, assay, wanted):
                 key = producer.by_genotype(row)
                 if key not in endpoints:
                     continue
+                if assay == 'atac' and not producer.current_fit(row, assay, profiles[key[0]]):
+                    continue
                 seen.add(key)
-                if (row['model_version'] != producer.MODELS[assay] or row['profile_id'] != profiles[key[0]]
-                        or (assay == 'rna' and not row['parental_fraction_status'])):
+                if (not producer.current_fit(row, assay, profiles[key[0]]) or row['profile_id'] != profiles[key[0]]
+                        or not row.get('parental_fraction_status')):
                     continue
                 status = row['fit_status'].upper()
                 if status == 'PASS':
@@ -218,11 +220,11 @@ def _check_fits(work, n, assay, rows):
             _require(key in expected and row['library'] == lib, f'Unexpected or duplicate fitted endpoint {key}')
             profile, saved_status = expected.pop(key)
             status = row['fit_status'].strip().upper()
-            _require(row['model_version'] == producer.MODELS[assay] and status
+            _require(producer.current_fit(row, assay, profile) and status
                      and (not saved_status or saved_status == status)
                      and (row['profile_id'] == profile or (status != 'PASS'
                           and row['profile_id'].lower() in ('', 'na', 'unavailable')))
-                     and (assay != 'rna' or status != 'PASS' or row.get('parental_fraction_status')),
+                     and (status != 'PASS' or row.get('parental_fraction_status')),
                      f'Incorrect endpoint status, profile or model for {lib}/{assay}/{key}')
     _require(not expected, f'Missing fitted endpoints in {work}')
 

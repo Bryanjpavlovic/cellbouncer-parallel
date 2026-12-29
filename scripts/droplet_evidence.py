@@ -2,6 +2,7 @@
 """Report RNA-nominated donor pairs against same-capture linked ATAC fragments."""
 import hashlib
 import argparse
+from atac_ambient import DEFAULT_MODEL, MODELS, model_version
 from collections import Counter, defaultdict
 import csv
 import fcntl
@@ -250,6 +251,7 @@ def run(args):
     if not 1 <= lib <= 40 or args.threads < 1:
         raise ValueError('Invalid library or thread count')
     root = args.output_root.resolve()
+    mode = getattr(args, 'atac_ambient_model', DEFAULT_MODEL)
     work = root/'work'/f'lib{lib}'
     work.mkdir(exist_ok=True,parents=True)
     cache = Path(args.identity_root)/'timing/verified_file_generations.json'
@@ -265,7 +267,7 @@ def run(args):
         array = os.environ.get('SLURM_ARRAY_JOB_ID')
         if not getattr(args,'force',False):
             try:
-                current = droplet_current(root, lib, paths, producer_roots)
+                current = droplet_current(root, lib, paths, producer_roots, mode)
             except (OSError,ValueError,KeyError,TypeError,IndexError):
                 current = False
             if current:
@@ -291,6 +293,7 @@ def run(args):
         inputs = load_inputs(args.analysis_root.parent,lib,out=work/'input',threads=args.threads,
                              binary_dir=args.binary_dir,identity_root=args.identity_root,atac_root=args.atac_refresh_root,
                              expected_pool=args.expected_pool,posthoc_root=args.posthoc_root,analysis_root=args.analysis_root)
+        inputs['atac_ambient_model'] = mode
         inputs['calls'] = dict(inputs['calls'])
         annotations, info = rna_context(args.identity_root,lib,inputs['proposals'],list(inputs['calls']),
                                          rna_prefix=inputs['rna_prefix'],barcode_namespaces=inputs['barcode_namespaces'])
@@ -300,7 +303,9 @@ def run(args):
         snapshots += [Path(r['path']) for r in _evidence_manifest(model/'evidence.tsv')]
         snapshots += [Path(item['path']) for item in info.values() if item.get('stamp')]
         stamp_before = [_stamp(p) for p in snapshots]
-        scores, controls, diagnostics, usable = _models(inputs,lib,work,args.threads,args.binary_dir/'atac_ambient_model')
+        fit_work = work/model_version(mode)
+        fit_work.mkdir(exist_ok=True)
+        scores, controls, diagnostics, usable = _models(inputs,lib,fit_work,args.threads,args.binary_dir/'atac_ambient_model')
         versions = root/'reports'/f'lib{lib}'
         versions.mkdir(parents=True,exist_ok=True)
         folder = Path(tempfile.mkdtemp(prefix='report_',dir=versions))
@@ -316,6 +321,7 @@ def run(args):
         plan_time = getattr(args,'plan_time',0)
         if plan_time and previous.is_file() and json.loads(previous.read_bytes()).get('plan_time',0)>plan_time:
             raise ValueError('A newer droplet dispatch already published this library')
+        summary['atac_ambient_model'] = mode
         summary['plan_time'] = plan_time
         summary['method_version'] = DROPLET_METHOD
         summary['inputs_sha256'] = initial['files']
@@ -353,6 +359,7 @@ def main():
     p.add_argument('command',choices=['library'])
     p.add_argument('--library',type=int,required=True)
     p.add_argument('--threads',type=int,required=True)
+    p.add_argument('--atac-ambient-model', choices=MODELS, default=DEFAULT_MODEL)
     p.add_argument('--plan-time',type=int,default=0)
     p.add_argument('--force',action='store_true')
     for name in ('analysis-root','identity-root','atac-refresh-root','output-root','binary-dir','expected-pool','posthoc-root'):
