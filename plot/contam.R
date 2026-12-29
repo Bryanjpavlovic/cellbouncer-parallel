@@ -9,7 +9,7 @@ checks <- c(length(args) < 1, !file.exists(paste(args[1], '.contam_rate', sep=''
 
 if (sum(checks) > 0){
     write("USAGE:", stderr())
-    write("contam.R <output_prefix>", stderr())
+    write("contam.R <output_prefix> [D] [--title=label]", stderr())
     write("After you have run quant_contam on a data set and have the files", stderr())
     write("    [output_prefix].contam_rate and [output_prefix].contam_prof,", stderr())
     write("    run this program to plot summary information about ambient RNA.", stderr())
@@ -17,6 +17,14 @@ if (sum(checks) > 0){
     q()
 }
 basename <- args[1]
+# The input prefix may be an absolute staging path. It is an output location,
+# not a useful display title; retain the library basename unless overridden.
+plot_label <- base::basename(basename)
+title_args <- grep("^--title=", args, value=TRUE)
+if (length(title_args) > 0){
+    plot_label <- sub("^--title=", "", title_args[1])
+}
+plot_label <- paste(strwrap(plot_label, width=36), collapse="\n")
 
 cr <- read.table(paste(basename, '.contam_rate', sep=''))
 
@@ -144,7 +152,7 @@ byllr <- ggplot(cr) +
           panel.grid.minor=element_blank())
 
 title = ggdraw() + 
-    draw_label(basename, size=12, fontface='bold', lineheight=0.9, hjust=0.6) +
+    draw_label(plot_label, size=12, fontface='bold', lineheight=0.9, hjust=0.5) +
     theme(plot.margin=margin(0,0,0,0))
 
 mutxt <- format(mu_contam, scientific=TRUE, digits=2)

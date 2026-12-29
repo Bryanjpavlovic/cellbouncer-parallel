@@ -6,7 +6,7 @@ Version: V2_R12 (V2 = this conversation, second design; R12 = twelfth revision)
 Provenance: accessory figure generator for the Tet2025 demux -> tetra_refine ->
 identity-reconciliation chain. Deployed to the CellBouncer scripts folder
 (/nvme/software/packages/cellbouncer/dev/bin/) and callable from
-orchestrate_tetraploid.py, or run standalone. Stable pipeline basename by
+orchestrate_tetraploid_swap.py, or run standalone. Stable pipeline basename by
 contract: version lives in this header only, never in the filename.
 
 DESIGN CHANGE FROM V1
@@ -17,7 +17,7 @@ was present, and count-vector similarity was empty on one library. V2 replaces
 that framing. The organizing question is now, for EVERY library: which expected
 lines were present, which present-but-unexpected, which expected-but-absent,
 and how does whole-library demux confidence compare to the cells reconciliation
-flagged as wrong. This is the visual language of compare_demux_results_V5,
+reassigned or held for review. This is the visual language of compare_demux_results_V5,
 tetra_refine_layout/plots, tetra_score_distributions, and selection_audit_plots.
 
 Every figure is robust to any library subset, including a single library.
@@ -62,7 +62,7 @@ Optional per-library score sources (LS, A4):
   <demux-root>/Tet_2025_Multiome-RNA_{N}/demux_nomito/lib{N}_demuxed.diagnostics.gz
 
 Ambient swap-test mode requires a JSON manifest written by
-orchestrate_tetraploid.py. Each condition supplies four matched contamination
+orchestrate_tetraploid_swap.py. Each condition supplies four matched contamination
 rate files: G/H use one frozen empty-drop profile, while J/K independently fit
 the profile with original/proposed assignments. Candidate groups are discovered
 upstream from reconciliation evidence; this script never accepts a handwritten
@@ -100,6 +100,8 @@ import json
 import os
 import shutil
 import sys
+from collections import Counter
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
@@ -135,32 +137,28 @@ STATUS_COLORS = {
     "absent": "#EDEDED",
 }
 STATUS_PRETTY = {
-    "expected_present": "Expected exact identity & present",
-    "component_present": "Residual expected-composite component singlet",
-    "expected_absent": "Expected exact identity, absent",
-    "unexpected_present": "Truly unexpected identity, present",
+    "expected_present": "Expected genotype, supported",
+    "component_present": "Donor component of expected genotype",
+    "expected_absent": "Expected genotype without support",
+    "unexpected_present": "Off-roster genotype at display threshold",
 }
 INCORRECT_COLOR = "#FF6B6B"
 
-DECISION_COLORS = {
-    "KEEP": PAL["neutral"],
-    "APPLIED": PAL["good"],
-    "REVIEW_UNEXPECTED_IDENTITY": PAL["bad"],
-    "REVIEW_CELLULAR_ORIGIN": PAL["warn"],
-    "REVIEW_HOMOTET_OCCUPANCY": "#B5651D",
-    "OTHER_REVIEW": PAL["composite"],
-}
-DECISION_ORDER = ["KEEP", "APPLIED", "REVIEW_UNEXPECTED_IDENTITY",
-                  "REVIEW_CELLULAR_ORIGIN", "REVIEW_HOMOTET_OCCUPANCY",
-                  "OTHER_REVIEW"]
 DECISION_PRETTY = {
-    "KEEP": "Kept",
-    "APPLIED": "Applied change",
-    "REVIEW_UNEXPECTED_IDENTITY": "Held: unexpected identity",
-    "REVIEW_CELLULAR_ORIGIN": "Held: cellular origin",
-    "REVIEW_HOMOTET_OCCUPANCY": "Held: homotet occupancy",
-    "OTHER_REVIEW": "Held: other review",
+    "KEEP": "Supported, retained",
+    "APPLIED": "Supported, corrected",
+    "REVIEW": "Released, under review",
+    "RETAINED": "Released without endpoint confirmation",
+    "MULTIPLET": "Measured diploid doublet",
+    "UNRELEASED": "No donor released",
 }
+DECISION_ORDER = list(DECISION_PRETTY)
+DECISION_COLORS = dict(KEEP=PAL["neutral"], APPLIED=PAL["good"], REVIEW=PAL["composite"],
+                       RETAINED=PAL["warn"], MULTIPLET=PAL["primary"], UNRELEASED=PAL["bad"])
+OFF_ROSTER_DISPLAY_MIN = 50
+POOLED_LABELS = {k: DECISION_PRETTY[k] for k in ("REVIEW", "RETAINED", "MULTIPLET", "UNRELEASED")}
+POOLED_LABELS.update(SMALL=f"Off-roster below {OFF_ROSTER_DISPLAY_MIN} cells",
+                     UNKNOWN_POOL="Off-roster, capture unknown")
 
 BATCH_OF_LIB = {**{n: 1 for n in range(1, 9)},
                 **{n: 2 for n in range(9, 25)},
@@ -309,28 +307,139 @@ def to_bool(series):
         {"TRUE", "1", "T", "YES"})
 
 
-def decision_group_of(final_action, applied):
-    if bool(applied):
-        return "APPLIED"
-    fa = str(final_action).strip()
-    if fa == "KEEP":
-        return "KEEP"
-    if fa == "REVIEW_UNEXPECTED_IDENTITY":
-        return "REVIEW_UNEXPECTED_IDENTITY"
-    if fa == "REVIEW_CELLULAR_ORIGIN":
-        return "REVIEW_CELLULAR_ORIGIN"
-    if fa == "REVIEW_HOMOTET_OCCUPANCY":
-        return "REVIEW_HOMOTET_OCCUPANCY"
-    return "OTHER_REVIEW"
+def released_plot_cells(final):
+    """Classify the final donor release independently of the proposed/retained genotype."""
+    status = final["assignment_status"]
+    if not status.isin({"FINE_NO_CHANGE", "CHANGE_APPLIED", "REVIEW_NEEDED"}).all():
+        raise ValueError("Final ledger contains an unrecognized identity disposition")
+    release = final["downstream_release_status" if "downstream_release_status" in final
+                    else "downstream_eligibility"]
+    ready = release.eq("READY")
+    # Older exports predating released_donor_identity used final_assignment on READY rows.
+    explicit = "released_donor_identity" in final
+    donor = final["released_donor_identity" if explicit else "final_assignment"].fillna("").str.strip()
+    donor = donor.mask(donor.isin(["NA", ".", "nan", "None"]), "")
+    if (ready & donor.eq("")).any():
+        raise ValueError("A READY row has no released donor identity")
+    basis = final.get("donor_release_basis")
+    applied = status.eq("CHANGE_APPLIED")
+    reviewed = status.eq("REVIEW_NEEDED")
+    if basis is None:
+        confirmed = final.get("identity_resolution_status", pd.Series("", index=final.index)).eq("SUPPORTED")
+        supported = (confirmed | applied) & ~reviewed
+        technical = pd.Series(False, index=final.index)
+    else:
+        supported = basis.eq("SUPPORTED_ENDPOINT")
+        reviewed = reviewed | basis.eq("RETAINED_CURRENT_WITH_REVIEW")
+        technical = basis.eq("MEASURED_DIPLOID_DOUBLET")
+    group = np.select([~ready, technical, reviewed, supported & applied, supported],
+                      ["UNRELEASED", "MULTIPLET", "REVIEW", "APPLIED", "KEEP"], default="RETAINED")
+    return pd.DataFrame({"lib_num": normalize_library(final["library"]), "barcode": final["barcode"],
+                         "reconciled_donor_genotype": donor.where(ready, ""),
+                         "decision_group": group, "reassignment_applied": applied},
+                        index=final.index)
 
 
-# =============================================================================
-# Data loading
-# =============================================================================
+def prepare_presence(cells, roster):
+    """Partition every cell. Only supported donor endpoints establish genotype presence."""
+    from identity_reconciliation_common import capture_barcode_key
+    tables, other = {}, {}
+    for lib, sub in cells.groupby("lib_num", sort=False):
+        expected = roster.get(lib, set())
+        donors = {d for g in expected for d in component_set(g)}
+        table = {g: ("expected_absent", 0) for g in expected}
+        counts = sub["decision_group"].value_counts()
+        pooled = {k: int(counts.get(k, 0)) for k in POOLED_LABELS}
+        supported = sub[sub["decision_group"].isin(["KEEP", "APPLIED"])]
+        for g, group in supported.groupby("reconciled_donor_genotype", sort=False):
+            if g in expected:
+                table[g] = "expected_present", len(group)
+            elif g in donors:
+                table[g] = "component_present", len(group)
+            else:
+                captures = group["barcode"].map(lambda b: capture_barcode_key(b, lib)[1])
+                pooled["UNKNOWN_POOL"] += int(captures.isna().sum())
+                sizes = captures.value_counts()
+                large = sizes >= OFF_ROSTER_DISPLAY_MIN
+                pooled["SMALL"] += int(sizes[~large].sum())
+                if large.any():
+                    table[g] = "unexpected_present", int(sizes[large].sum())
+        if sum(count for _, count in table.values()) + sum(pooled.values()) != len(sub):
+            raise ValueError(f"Figure counts do not account for every final cell in lib{lib}")
+        tables[lib], other[lib] = table, pooled
+    return tables, other
 
-def load_data(root, libraries=None, schema_json=None, line_metadata=None):
+
+def apply_final_ledger(cells, root, libraries=None):
+    """Use final dispositions for every identity/count view; preserve diagnostics."""
+    path = os.path.join(root, "aggregate", "identity_reconciliation_final_cells.tsv.gz")
+    if not os.path.isfile(path):
+        raise FileNotFoundError(
+            f"Final identity ledger required for reconciliation figures: {path}. "
+            "Finalize the requested libraries before rendering.")
+    required = {
+        "library", "barcode", "assignment_status", "current_assignment",
+        "proposed_assignment", "final_assignment", "demux_original_assignment",
+        "downstream_release_status",
+    }
+    optional = {
+        "event_id", "review_reason", "identity_limitations", "identity_disposition",
+        "recommended_assignment", "application_status", "change_applied",
+        "downstream_exclusion_reason", "strongest_competitor", "assessment_status",
+        "rna_candidate_axis", "atac_candidate_axis", "joint_candidate_axis",
+        "assessment_reason", "assessment_direction_conflict", "donor_release_basis", "released_donor_identity",
+        "identity_resolution_status",
+    }
+    header = set(pd.read_csv(path, sep="\t", nrows=0).columns)
+    missing = required - header
+    if missing:
+        raise ValueError("Final identity ledger lacks fields: " + ", ".join(sorted(missing)))
+    wanted = set(libraries) if libraries else None
+    frames = []
+    for frame in pd.read_csv(path, sep="\t", usecols=sorted(required | (optional & header)),
+                             dtype=str, keep_default_na=False, chunksize=50000):
+        frame["lib_num"] = normalize_library(frame["library"])
+        if wanted is not None:
+            frame = frame[frame["lib_num"].isin(wanted)]
+        frames.append(frame)
+    final = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if wanted is not None:
+        cells = cells[cells["lib_num"].isin(wanted)].copy()
+    keys = ["lib_num", "barcode"]
+    for label, frame in (("diagnostic", cells), ("final", final)):
+        if frame.empty or frame.duplicated(keys).any() or frame["barcode"].eq("").any():
+            raise ValueError(f"{label} reconciliation table has empty or duplicate cell keys")
+    source_keys = pd.MultiIndex.from_frame(cells[keys])
+    final_keys = pd.MultiIndex.from_frame(final[keys])
+    if set(source_keys) != set(final_keys):
+        raise ValueError(
+            "Final/diagnostic cell universe differs: "
+            f"missing_final={len(source_keys.difference(final_keys))}, "
+            f"missing_diagnostics={len(final_keys.difference(source_keys))}")
+    final = final.set_index(keys).reindex(source_keys).reset_index()
+    cells = cells.reset_index(drop=True)
+    releases = released_plot_cells(final)
+    for field in ("reconciled_donor_genotype", "reassignment_applied", "decision_group"):
+        cells[field] = releases[field].to_numpy()
+    for target, source in {
+        "original_demux_assignment": "demux_original_assignment",
+        "current_refined_assignment": "current_assignment",
+        "proposed_donor_genotype": "proposed_assignment",
+        "assignment_status": "assignment_status",
+    }.items():
+        cells[target] = final[source].to_numpy()
+    if "change_applied" in final and not to_bool(final["change_applied"]).equals(cells["reassignment_applied"]):
+        raise ValueError("Final ledger applied flags disagree with identity disposition")
+    for field in optional & set(final.columns):
+        cells[field] = final[field].to_numpy()
+    cells["downstream_release_status"] = final["downstream_release_status"].to_numpy()
+    print(f"Using final identity dispositions for {len(cells):,} cells: {path}")
+    return cells
+
+
+def load_data(root, libraries=None, schema_json=None, line_metadata=None, *, metadata_root=None, published=None):
     dec = os.path.join(root, "decisions")
-    meta = os.path.join(root, "metadata")
+    meta = metadata_root or os.path.join(root, "metadata")
     combined_cells = os.path.join(dec, "all_libraries.reconciled_cells.tsv.gz")
     events_path = os.path.join(dec, "all_libraries.identity_events.tsv")
     expected_path = os.path.join(meta, "library_expected_genotypes.tsv")
@@ -352,13 +461,12 @@ def load_data(root, libraries=None, schema_json=None, line_metadata=None):
     def _lib_count(path):
         try:
             col = pd.read_csv(path, sep="\t", usecols=[0], dtype=str)
-            return col.iloc[:, 0].map(lambda v: normalize_library(
-                pd.Series([v]))[0]).nunique()
+            return normalize_library(col.iloc[:, 0]).nunique()
         except Exception:
             return 0
 
     use_combined = os.path.isfile(combined_cells) and \
-        _lib_count(combined_cells) > 1
+        (published or _lib_count(combined_cells) > 1)
     if use_combined:
         sources = {"__combined__": combined_cells}
         print(f"Reading consolidated table {combined_cells}")
@@ -400,6 +508,8 @@ def load_data(root, libraries=None, schema_json=None, line_metadata=None):
               f"excluded")
         cells = cells[cells["lib_num"] >= 0].copy()
 
+    cells = apply_final_ledger(cells, root, libraries)
+
     for col in ("nn_prob_tetraploid", "nuclear_delta_ll",
                 "nuclear_informative_depth"):
         if col in cells.columns:
@@ -412,15 +522,6 @@ def load_data(root, libraries=None, schema_json=None, line_metadata=None):
             cells["explicit_multiplet_evidence"])
     else:
         cells["explicit_multiplet_evidence"] = False
-    if "final_action" not in cells.columns:
-        cells["final_action"] = np.where(cells["reassignment_applied"],
-                                         "REASSIGN_GENOTYPE", "KEEP")
-    cells["decision_group"] = [
-        decision_group_of(a, b) for a, b in
-        zip(cells["final_action"], cells["reassignment_applied"])]
-    if "reconciled_donor_genotype" not in cells.columns:
-        cells["reconciled_donor_genotype"] = cells.get(
-            "current_refined_assignment", cells["original_demux_assignment"])
     cells["final_component_count"] = cells[
         "reconciled_donor_genotype"].map(component_count)
     if "proposed_donor_genotype" in cells.columns:
@@ -436,17 +537,19 @@ def load_data(root, libraries=None, schema_json=None, line_metadata=None):
     ev_frames = []
     combined_events = events_path
     ev_perlib = _glob.glob(os.path.join(dec, "lib*.identity_events.tsv"))
-    if os.path.isfile(combined_events):
+    if published:
+        if os.path.isfile(combined_events):
+            ev_frames.append(pd.read_csv(combined_events, sep="\t", dtype=str))
+    elif os.path.isfile(combined_events):
         try:
             ecol = pd.read_csv(combined_events, sep="\t", usecols=[0],
                                dtype=str)
-            multi = ecol.iloc[:, 0].map(lambda v: normalize_library(
-                pd.Series([v]))[0]).nunique() > 1
+            multi = normalize_library(ecol.iloc[:, 0]).nunique() > 1
         except Exception:
             multi = False
         if multi or not ev_perlib:
             ev_frames.append(pd.read_csv(combined_events, sep="\t", dtype=str))
-    if not ev_frames and ev_perlib:
+    if not published and not ev_frames and ev_perlib:
         for pth in sorted(ev_perlib):
             try:
                 ev_frames.append(pd.read_csv(pth, sep="\t", dtype=str))
@@ -510,36 +613,13 @@ def load_data(root, libraries=None, schema_json=None, line_metadata=None):
                 exchange["lib_a_num"].isin(keep) & exchange["lib_b_num"].isin(keep)
             ].copy()
 
-    def final_relationship(lib, genotype):
-        """Classify the FINAL reconciled identity using v11 biology.
-
-        Exact expected genotypes are expected. A one-donor genotype that is
-        not explicitly expected but is a donor component of an expected
-        composite is a residual/component-derived singlet, not foreign. Only
-        identities absent from the complete expected biology are unexpected.
-        """
-        gs = str(genotype).strip()
-        if not gs or gs in ("NA", ".", "nan"):
-            return "absent"
-        lib = int(lib)
-        if gs in roster.get(lib, set()):
-            return "expected"
-        comps = component_set(gs)
-        if len(comps) == 1 and comps[0] in donor_roster.get(lib, set()):
-            return "component"
-        return "unexpected"
-
-    cells["final_identity_relationship"] = [
-        final_relationship(l, g) for l, g in
-        zip(cells["lib_num"], cells["reconciled_donor_genotype"])]
-    cells["is_component_derived_final"] = cells[
-        "final_identity_relationship"].eq("component")
-    cells["is_unexpected_final"] = cells[
-        "final_identity_relationship"].eq("unexpected")
+    presence, other_counts = prepare_presence(cells, roster)
 
     libs_present = sorted(cells["lib_num"].unique())
     policy = cells["policy_version"].dropna().unique().tolist() \
         if "policy_version" in cells.columns else []
+    if published and published.get("donor_release_method"):
+        policy = [published["donor_release_method"]]
     print(f"Loaded {len(cells):,} cells across {len(libs_present)} "
           f"librar{'y' if len(libs_present) == 1 else 'ies'} "
           f"{libs_present if len(libs_present) <= 8 else ''}; "
@@ -549,7 +629,8 @@ def load_data(root, libraries=None, schema_json=None, line_metadata=None):
     if meta_map:
         print(f"Loaded line metadata for {len(meta_map)} genotype keys "
               f"(sort by CorrectedFZGRP then UID)")
-    return {"cells": cells, "events": events, "exchange": exchange,
+    return {"cells": cells, "presence": presence, "other_counts": other_counts,
+            "events": events, "exchange": exchange,
             "expected": expected, "roster": roster,
             "donor_roster": donor_roster, "component_context": component_context,
             "n_expected_libs": n_expected_libs, "libs_present": libs_present,
@@ -637,15 +718,24 @@ def identity_sort_key(meta_map, genotype):
     return (ploidy_block, m["fzgrp"], m["uid"], str(genotype))
 
 
+def diagnostics_path(root, lib):
+    return Path(root) / f"Tet_2025_Multiome-RNA_{lib}/demux_nomito/lib{lib}_demuxed.diagnostics.gz"
+
+
 def load_library_scores(lib, args):
     if not args.demux_root:
         return None
-    diag = os.path.join(args.demux_root, f"Tet_2025_Multiome-RNA_{lib}",
-                        "demux_nomito", f"lib{lib}_demuxed.diagnostics.gz")
+    diag = diagnostics_path(args.demux_root, lib)
+    if hasattr(args, "published_diagnostics") and lib not in args.published_diagnostics:
+        return None
+    cache = getattr(args, "score_frames", None)
+    if cache is not None and lib in cache:
+        return cache[lib]
     if not os.path.isfile(diag):
         return None
     try:
-        df = pd.read_csv(diag, sep="\t", dtype=str, low_memory=False)
+        columns = {"barcode", *(field for field, _, _ in SCORE_SPECS)}
+        df = pd.read_csv(diag, sep="\t", dtype=str, low_memory=False, usecols=lambda col: col in columns)
     except Exception as e:
         print(f"    lib{lib}: could not read diagnostics ({e})")
         return None
@@ -667,6 +757,8 @@ def load_library_scores(lib, args):
                 "margin_softmax_score", "margin_entropy"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
+    if cache is not None:
+        cache[lib] = df
     return df
 
 
@@ -679,41 +771,24 @@ def fig_footer(fig, data, extra=""):
         str(x).replace("identity_reconciliation_policy_", "")
         for x in policies
     ) if policies else "unknown"
-    txt = (f"n = {n:,} reconciled cells across {libs} librar"
-           f"{'y' if libs == 1 else 'ies'}; {applied:,} applied genotype "
-           f"changes; policy {policy_txt}. {extra}")
+    groups = data["cells"]["decision_group"]
+    no_donor = int(groups.eq("UNRELEASED").sum())
+    reviewed = int(groups.eq("REVIEW").sum())
+    txt = (f"{n:,} cells across {libs} librar{'y' if libs == 1 else 'ies'}. "
+           f"{n-no_donor:,} cells with a released donor, including {reviewed:,} under review. "
+           f"{no_donor:,} without a donor release. {applied:,} changes applied. {policy_txt}. {extra}")
     fig.text(0.01, 0.004, txt, fontsize=8.0, style="italic",
              color=PAL["footnote"], ha="left", va="bottom")
 
 
 def library_status_table(data, lib):
-    """Final identity presence classified with v11 biological expectedness.
+    return data["presence"][lib]
 
-    A one-donor final identity that is not an exact roster genotype but is a
-    component of an expected composite is a residual/component-derived
-    singlet. It is intentionally separate from true foreign/unexpected
-    identities.
-    """
-    cells = data["cells"]
-    roster = data["roster"].get(lib, set())
-    donor_roster = data["donor_roster"].get(lib, set())
-    sub = cells[cells["lib_num"] == lib]
-    present_counts = sub["reconciled_donor_genotype"].value_counts().to_dict()
-    present = {g: c for g, c in present_counts.items()
-               if str(g).strip() not in ("", "NA", ".", "nan")}
-    table = {}
-    for g in roster:
-        table[g] = ("expected_present", present[g]) if present.get(g, 0) > 0 \
-            else ("expected_absent", 0)
-    for g, c in present.items():
-        if g in roster:
-            continue
-        comps = component_set(g)
-        if len(comps) == 1 and comps[0] in donor_roster:
-            table[g] = ("component_present", c)
-        else:
-            table[g] = ("unexpected_present", c)
-    return table
+
+def pooled_records(data, lib):
+    return [dict(lib=lib, identity=POOLED_LABELS[k], cells=n, category="pooled",
+                 kind="pooled", missing=False)
+            for k, n in data["other_counts"][lib].items() if n]
 
 
 def draw_batch_rules(ax, libs, axis="x"):
@@ -746,16 +821,16 @@ def _library_page(data, lib, out_dir, args):
     n_unexp = sum(1 for s, _ in status.values() if s == "unexpected_present")
     grp = sub["decision_group"]
     n_applied = int((grp == "APPLIED").sum())
-    held_classes = [g for g in DECISION_ORDER if g not in ("KEEP", "APPLIED")]
-    n_held = int(grp.isin(held_classes).sum())
-    n_kept = int((grp == "KEEP").sum())
+    n_review = int(grp.eq("REVIEW").sum())
+    n_unreleased = int(grp.eq("UNRELEASED").sum())
+    pooled = pooled_records(data, lib)
     batch = BATCH_OF_LIB.get(lib, 0)
 
     # Figure height scales with the identity count so the bar panel never
     # crushes rows together (lib5-class libraries have ~50 identities). Rows get
     # a fixed vertical pitch in inches; two-line wrapped labels need extra room,
     # so the pitch accounts for the longest label's line count.
-    m = len(status)
+    m = len(status) + len(pooled)
     max_lines = max((wrap_identity(k).count("\n") + 1 for k in status), default=1)
     row_in = 0.24 + (0.14 if max_lines > 1 else 0.0)
     bar_h = max(3.0, m * row_in)
@@ -769,10 +844,8 @@ def _library_page(data, lib, out_dir, args):
                   top=1 - 1.05 / total_h, bottom=0.7 / total_h)
 
     ax1 = fig.add_subplot(gs[0, 0])
-    parts = [(n_kept, "Kept", PAL["neutral"]),
-             (n_applied, "Applied", PAL["good"]),
-             (n_held, "Held", PAL["warn"])]
-    keep = [(p, l, c) for p, l, c in parts if p > 0]
+    keep = [(int(grp.eq(k).sum()), DECISION_PRETTY[k], DECISION_COLORS[k])
+            for k in DECISION_ORDER if grp.eq(k).any()]
     if keep:
         vals, labs, cols = zip(*keep)
         total = sum(vals)
@@ -790,8 +863,8 @@ def _library_page(data, lib, out_dir, args):
                   fontsize=11.5, pad=10, color=PAL["text_dark"])
 
     ax2 = fig.add_subplot(gs[0, 1])
-    cats = ["Expected exact\n& present", "Residual component\nsinglet",
-            "Expected exact,\nabsent", "Truly unexpected,\npresent"]
+    cats = ["Expected,\nsupported", "Expected donor\ncomponent",
+            "Expected,\nunsupported", "Off-roster at\ndisplay threshold"]
     vals = [n_present, n_component, n_absent, n_unexp]
     cols = [STATUS_COLORS["expected_present"], STATUS_COLORS["component_present"],
             STATUS_COLORS["expected_absent"], STATUS_COLORS["unexpected_present"]]
@@ -808,6 +881,10 @@ def _library_page(data, lib, out_dir, args):
     ident = [wrap_identity(k) for k, _ in rows]
     counts = [v[1] for _, v in rows]
     scolor = [STATUS_COLORS[v[0]] for _, v in rows]
+    for row in pooled:
+        ident.append(row["identity"])
+        counts.append(row["cells"])
+        scolor.append(PAL["neutral"])
     y = np.arange(m)
     ax3.barh(y, counts, color=scolor, edgecolor="black", linewidth=0.4,
              height=0.78)
@@ -823,7 +900,7 @@ def _library_page(data, lib, out_dir, args):
         if c > 0:
             ax3.text(c + cmax * 0.008, yy, str(int(c)), va="center",
                      fontsize=fs, color=PAL["footnote"])
-    style_ax(ax3, title="Every roster / present identity by cell count",
+    style_ax(ax3, title="Supported donor genotypes and other release outcomes",
              xlabel="Cells", grid_axis="x")
     handles = [Patch(facecolor=STATUS_COLORS[k], edgecolor="black",
                      label=STATUS_PRETTY[k]) for k in
@@ -835,7 +912,7 @@ def _library_page(data, lib, out_dir, args):
 
     ax5 = fig.add_subplot(gs[2, 0])
     ax5.axis("off")
-    ax5.set_title("Non-roster identities present", fontweight="bold",
+    ax5.set_title("Supported genotypes outside exact roster", fontweight="bold",
                   fontsize=10.5, pad=6, color=PAL["text_dark"])
     non_roster = []
     for k, v in status.items():
@@ -858,13 +935,13 @@ def _library_page(data, lib, out_dir, args):
                      transform=ax5.transAxes, fontsize=8,
                      color=PAL["footnote"])
     else:
-        ax5.text(0.5, 0.55, "None: all present identities are exact expected lines",
+        ax5.text(0.5, 0.55, "No individually displayed off-roster or component donor calls",
                  ha="center", va="center", fontsize=10.5, color=PAL["good"],
                  fontweight="bold")
 
     ax6 = fig.add_subplot(gs[2, 1])
     ax6.axis("off")
-    ax6.set_title("Expected identities absent", fontweight="bold",
+    ax6.set_title("Expected genotypes without supported cells", fontweight="bold",
                   fontsize=10.5, pad=6, color=PAL["text_dark"])
     absent = sorted([k for k, v in status.items()
                      if v[0] == "expected_absent"])
@@ -890,17 +967,14 @@ def _library_page(data, lib, out_dir, args):
                  fontweight="bold", fontsize=16, y=1 - 0.32 / total_h)
     fig.text(0.5, 1 - 0.68 / total_h,
              f"{len(roster)} expected exact identities: {n_present} present, "
-             f"{n_absent} absent; {n_component} residual component singlets; "
-             f"{n_unexp} truly unexpected present; {n_applied:,} applied, "
-             f"{n_held:,} held",
+             f"{n_absent} without support; {n_component} expected donor components; "
+             f"{n_unexp} off-roster at display threshold; {n_applied:,} applied, "
+             f"{n_review:,} released under review, {n_unreleased:,} without a released donor",
              ha="center", fontsize=10.5, color=PAL["footnote"])
     fig.text(0.07, 0.22 / total_h,
-             "Present means the identity is the final reconciled genotype of at "
-             "least one cell. Residual component singlets are not exact roster "
-             "genotypes but their donor is represented in an expected composite "
-             "line, so v11 does not treat them as foreign. Truly unexpected "
-             "identities are absent from the complete expected library biology. "
-             "Outcomes use final_action / reassignment_applied.",
+             f"Expected genotypes and their one-donor components count from one supported cell. "
+             f"Off-roster genotypes are named from {OFF_ROSTER_DISPLAY_MIN} supported cells per capture. "
+             "Other cells appear as pooled counts. Donor composition alone does not establish ploidy or occupancy.",
              fontsize=8.2, style="italic", color=PAL["footnote"],
              linespacing=1.4)
     return save_fig(fig, out_dir, f"LP_lib{lib:02d}_page.png", args.dpi)
@@ -1018,7 +1092,7 @@ def _render_score_grid(merged, wrong, present, title, subtitle, out_name,
                     linewidth=0.2)
         if len(wrongv):
             ax.hist(wrongv, bins=bins, color=INCORRECT_COLOR, alpha=0.62,
-                    density=True, label="Reassigned / held", edgecolor="white",
+                    density=True, label="Flagged cells", edgecolor="white",
                     linewidth=0.2)
             amed = float(allv.median()) if len(allv) else None
             wmed = float(wrongv.median())
@@ -1037,7 +1111,7 @@ def _render_score_grid(merged, wrong, present, title, subtitle, out_name,
     # one shared legend in the first panel
     handles = [Patch(facecolor=PAL["neutral"], alpha=0.5, label="Whole set"),
                Patch(facecolor=INCORRECT_COLOR, alpha=0.62,
-                     label="Reassigned / held"),
+                     label="Flagged cells"),
                Line2D([0], [0], color=PAL["accent"], linewidth=1.3,
                       label="Flagged median"),
                Line2D([0], [0], color=PAL["text_dark"], linewidth=1.0,
@@ -1081,9 +1155,7 @@ def _library_score_page(data, lib, out_dir, args):
         merged, wrong, present,
         title=f"lib{lib} demux confidence: library vs flagged cells",
         subtitle=f"{len(merged):,} cells; {len(wrong):,} flagged "
-                 f"(reassigned or held). Flagged cells overlapping the strong "
-                 f"bulk mean confident demux calls reconciliation still "
-                 f"corrected.",
+                 "(all outcomes except a supported, retained donor).",
         out_name=f"LS_lib{lib:02d}_scores.png", out_dir=out_dir, data=data,
         dpi=args.dpi)
 
@@ -1113,7 +1185,7 @@ def _global_score_page(data, out_dir, args):
         merged, wrong, present,
         title="All libraries: demux confidence, whole set vs flagged cells",
         subtitle=f"{len(merged):,} cells across {n_libs} libraries; "
-                 f"{len(wrong):,} flagged (reassigned or held)",
+                 f"{len(wrong):,} outside supported, retained donors",
         out_name="LS_all_libraries_scores.png", out_dir=out_dir, data=data,
         dpi=args.dpi)
 
@@ -1201,13 +1273,13 @@ def figure_a2(data, out_dir, args):
     cells = data["cells"]
     libs = data["libs_present"]
     frac = {g: [] for g in DECISION_ORDER}
-    nonkeep = []
+    counts = {g: [] for g in DECISION_ORDER}
     for lib in libs:
         sub = cells[cells["lib_num"] == lib]
         vc = sub["decision_group"].value_counts()
         for g in DECISION_ORDER:
             frac[g].append(vc.get(g, 0) / max(len(sub), 1))
-        nonkeep.append(int(len(sub) - vc.get("KEEP", 0)))
+            counts[g].append(int(vc.get(g, 0)))
 
     fig = plt.figure(figsize=(max(9.0, len(libs) * 0.36 + 3), 8.6))
     gs = GridSpec(2, 1, height_ratios=[3, 1.15], left=0.09, right=0.975,
@@ -1227,7 +1299,7 @@ def figure_a2(data, out_dir, args):
     ax.set_xticklabels([str(l) for l in libs], fontsize=7, rotation=90)
     ax.set_ylim(0, 1)
     draw_batch_rules(ax, libs, "x")
-    style_ax(ax, title="A2. Reconciliation outcome composition per library",
+    style_ax(ax, title="A2. Final donor release outcomes per library",
              ylabel="Fraction of cells", grid_axis="y")
     handles = [Patch(facecolor=DECISION_COLORS[g], edgecolor="white",
                      label=DECISION_PRETTY[g]) for g in DECISION_ORDER
@@ -1237,17 +1309,20 @@ def figure_a2(data, out_dir, args):
                fontsize=8.5)
 
     ax2 = fig.add_subplot(gs[1, 0])
-    ax2.bar(x, nonkeep, color=PAL["composite"], width=0.86)
+    bottom = np.zeros(len(libs))
+    for group in DECISION_ORDER[1:]:
+        values = np.array(counts[group])
+        ax2.bar(x, values, bottom=bottom, color=DECISION_COLORS[group], width=0.86)
+        bottom += values
     ax2.set_xticks(x)
     ax2.set_xticklabels([str(l) for l in libs], fontsize=7, rotation=90)
     ax2.set_yscale("symlog")
     draw_batch_rules(ax2, libs, "x")
-    style_ax(ax2, ylabel="Non-kept cells", xlabel="Library", grid_axis="y")
+    style_ax(ax2, ylabel="Cells by outcome¹", xlabel="Library", grid_axis="y")
 
-    fig.suptitle("Where did reconciliation change or hold cells?",
+    fig.suptitle("Which donor assignments were supported or retained under review?",
                  fontweight="bold", fontsize=15, y=0.95)
-    fig.text(0.5, 0.90, "Outcome fractions (top) and absolute non-kept counts "
-             "(bottom, symlog); batch rules separate 1/2/3", ha="center",
+    fig.text(0.5, 0.90, "All cells above. ¹Lower panel shows counts excluding supported, retained donors (symlog).", ha="center",
              fontsize=10, color=PAL["footnote"])
     fig_footer(fig, data)
     return [save_fig(fig, out_dir, "A2_library_outcome_bars.png", args.dpi)]
@@ -1277,29 +1352,28 @@ def figure_a3(data, out_dir, args):
     x = np.arange(len(libs))
     w = 0.20
     ax.bar(x - 1.5 * w, found, width=w, color=STATUS_COLORS["expected_present"],
-           label="Expected exact & present", edgecolor="black", linewidth=0.3)
+           label="Expected, supported", edgecolor="black", linewidth=0.3)
     ax.bar(x - 0.5 * w, component, width=w,
            color=STATUS_COLORS["component_present"],
-           label="Residual component singlet", edgecolor="black", linewidth=0.3)
+           label="Expected donor component", edgecolor="black", linewidth=0.3)
     ax.bar(x + 0.5 * w, absent, width=w, color=STATUS_COLORS["expected_absent"],
-           label="Expected exact, absent", edgecolor="black", linewidth=0.3)
+           label="Expected, unsupported", edgecolor="black", linewidth=0.3)
     ax.bar(x + 1.5 * w, unexpected, width=w,
            color=STATUS_COLORS["unexpected_present"],
-           label="Truly unexpected, present", edgecolor="black", linewidth=0.3)
+           label="Off-roster at display threshold", edgecolor="black", linewidth=0.3)
     ax.set_xticks(x)
     ax.set_xticklabels([str(l) for l in libs], fontsize=7, rotation=90)
     draw_batch_rules(ax, libs, "x")
-    style_ax(ax, title="A3. Expected-line recovery per library",
+    style_ax(ax, title="A3. Supported donor genotypes per library",
              xlabel="Library", ylabel="Identity count", grid_axis="y")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=4,
               frameon=False, fontsize=8.5)
     help_text(ax, [
-        "For every library: exact expected lines found/missing, residual donor "
-        "singlets that are components of expected composites, and genuinely "
-        "foreign identities. Component singlets are not counted as unexpected "
-        "under the v11 biological expectedness rules.",
+        f"Expected genotypes and their single-donor components count from one supported release. "
+        f"An off-roster genotype is named at {OFF_ROSTER_DISPLAY_MIN} supported cells in one capture. "
+        "A5 and A6 show the remaining cells as pooled counts.",
     ], y=-0.22)
-    fig.suptitle("Did each library contain the lines it was supposed to?",
+    fig.suptitle("Which expected donor genotypes had supported releases?",
                  fontweight="bold", fontsize=15, y=0.95)
     fig_footer(fig, data)
     return [save_fig(fig, out_dir, "A3_expected_recovery_bars.png", args.dpi)]
@@ -1323,14 +1397,14 @@ def figure_a4(data, out_dir, args):
         if len(m) == 0:
             continue
         allv = pd.to_numeric(m["llr_vs_runner_up"], errors="coerce").dropna()
-        wrong = m[m["decision_group"] != "KEEP"]
-        wrongv = pd.to_numeric(wrong["llr_vs_runner_up"],
-                               errors="coerce").dropna()
+        flagged = m[m["decision_group"] != "KEEP"]
+        flaggedv = pd.to_numeric(flagged["llr_vs_runner_up"],
+                                 errors="coerce").dropna()
         rows.append({"lib": lib,
                      "all_med": float(allv.median()) if len(allv) else np.nan,
-                     "wrong_med": float(wrongv.median()) if len(wrongv)
+                     "flagged_med": float(flaggedv.median()) if len(flaggedv)
                      else np.nan,
-                     "n_wrong": len(wrongv)})
+                     "n_flagged": len(flaggedv)})
     if not rows:
         print("  A4 skipped: no demux diagnostics under --demux-root")
         return []
@@ -1342,32 +1416,33 @@ def figure_a4(data, out_dir, args):
     x = np.arange(len(df))
     ax.plot(x, df["all_med"], marker="o", color=PAL["neutral"],
             label="Whole-library median LLR", linewidth=1.4, zorder=2)
-    wm = df["wrong_med"].to_numpy()
+    wm = df["flagged_med"].to_numpy()
     good = ~np.isnan(wm)
     ax.scatter(x[good], wm[good], color=INCORRECT_COLOR, s=48, zorder=3,
                label="Flagged-cell median LLR", edgecolor="white",
                linewidth=0.6)
     for xi, r in zip(x, df.itertuples()):
-        if not np.isnan(r.wrong_med):
-            ax.plot([xi, xi], [r.all_med, r.wrong_med], color="#CCCCCC",
+        if not np.isnan(r.flagged_med):
+            ax.plot([xi, xi], [r.all_med, r.flagged_med], color="#CCCCCC",
                     linewidth=0.8, zorder=1)
     ax.set_xticks(x)
     ax.set_xticklabels([str(int(l)) for l in df["lib"]], fontsize=7,
                        rotation=90)
     ax.set_yscale("symlog")
+    # A narrow range between powers of ten can otherwise have no labeled ticks.
+    from matplotlib.ticker import MaxNLocator, ScalarFormatter
+    ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
+    ax.yaxis.set_major_formatter(ScalarFormatter())
     style_ax(ax, title="A4. Demux confidence: library median vs flagged cells",
              xlabel="Library", ylabel="Median demux LLR (symlog)",
              grid_axis="y")
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2,
               frameon=False, fontsize=9)
     help_text(ax, [
-        "For each library with demux diagnostics: whole-library median demux "
-        "LLR (grey) vs the median LLR of cells reconciliation reassigned or "
-        "held (red). A red point near or above the grey line means the flagged "
-        "cells were confidently demuxed yet wrong on identity, which is the "
-        "case reconciliation exists to catch.",
+        "Gray shows all cells. Red shows all outcomes except supported, retained donors.",
+        "Both medians use the original demux scores.",
     ], y=-0.235)
-    fig.suptitle("Were the flagged cells low-confidence, or confidently wrong?",
+    fig.suptitle("How confident was demux for cells flagged by reconciliation?",
                  fontweight="bold", fontsize=15, y=0.95)
     fig_footer(fig, data)
     return [save_fig(fig, out_dir, "A4_score_separation_summary.png",
@@ -1379,30 +1454,17 @@ def figure_a4(data, out_dir, args):
 # =============================================================================
 
 def figure_a5(data, out_dir, args):
-    cells = data["cells"]
     libs = data["libs_present"]
     recs = []
     for lib in libs:
-        tab = library_status_table(data, lib)
-        sub = cells[cells["lib_num"] == lib]
-        # v11 residual component singlets are present-but-not-exact-roster, but
-        # they are biologically represented in an expected composite and must
-        # never be plotted as foreign/unexpected.
-        component = sub[sub["is_component_derived_final"]]
-        for g, grp in component.groupby("reconciled_donor_genotype"):
-            recs.append({"lib": lib, "identity": str(g), "cells": len(grp),
-                         "hetero": False, "kind": "component"})
-        # genuinely unexpected-present bubbles (sized by cells)
-        unexp = sub[sub["is_unexpected_final"]]
-        for g, grp in unexp.groupby("reconciled_donor_genotype"):
-            recs.append({"lib": lib, "identity": str(g), "cells": len(grp),
-                         "hetero": component_count(g) >= 2, "kind": "unexpected"})
-        # expected-but-absent markers (open circle, no size)
-        for g, (status_val, _) in tab.items():
-            if status_val == "expected_absent":
-                recs.append({"lib": lib, "identity": str(g), "cells": 0,
-                             "hetero": component_count(g) >= 2,
-                             "kind": "missing"})
+        for genotype, (state, count) in library_status_table(data, lib).items():
+            if state == "expected_present":
+                continue
+            kind = {"component_present": "component", "unexpected_present": "unexpected",
+                    "expected_absent": "missing"}[state]
+            recs.append(dict(lib=lib, identity=genotype, cells=count,
+                             hetero=component_count(genotype) >= 2, kind=kind))
+        recs.extend(pooled_records(data, lib))
     if not recs:
         fig = plt.figure(figsize=(9, 4))
         ax = fig.add_subplot(111)
@@ -1420,7 +1482,7 @@ def figure_a5(data, out_dir, args):
     # Sort identities by CorrectedFZGRP then UID, diploids as a separate block
     # before tetraploids (verified from Library_conversions.xlsx 2025_LineMeta).
     idents = sorted(dict.fromkeys(df["identity"]),
-                    key=lambda g: identity_sort_key(meta_map, g))
+                    key=lambda g: (g in POOLED_LABELS.values(), identity_sort_key(meta_map, g)))
     id_idx = {g: i for i, g in enumerate(idents)}
     m = len(idents)
 
@@ -1430,9 +1492,15 @@ def figure_a5(data, out_dir, args):
                   bottom=1.6 / fig_h)
     ax = fig.add_subplot(gs[0, 0])
     lib_idx = {l: j for j, l in enumerate(libs)}
+    for label in POOLED_LABELS.values():
+        if label in id_idx:
+            ax.axhspan(id_idx[label] - 0.5, id_idx[label] + 0.5, color="#F0F0F0", zorder=0)
     for r in df.itertuples():
         x = lib_idx[r.lib]
         yy = id_idx[r.identity]
+        if r.kind == "pooled":
+            ax.text(x, yy, str(r.cells), ha="center", va="center", fontsize=6, color=PAL["text_dark"])
+            continue
         if r.kind == "missing":
             # expected but not found: open circle, dashed red-black outline,
             # fixed size (there is no cell count to encode)
@@ -1477,27 +1545,25 @@ def figure_a5(data, out_dir, args):
     handles = [
         Line2D([0], [0], marker="o", linestyle="",
                color=STATUS_COLORS["component_present"],
-               label="Residual expected-composite component singlet", markersize=8),
+               label="Donor component of expected genotype", markersize=8),
         Line2D([0], [0], marker="o", linestyle="",
                color=STATUS_COLORS["unexpected_present"],
-               label="Truly unexpected singlet", markersize=8),
+               label="Off-roster one-donor genotype", markersize=8),
         Line2D([0], [0], marker="o", linestyle="", color=PAL["composite"],
-               label="Unexpected heterotypic line", markersize=8),
+               label="Off-roster paired genotype", markersize=8),
         Line2D([0], [0], marker="o", linestyle="", markerfacecolor="none",
-               markeredgecolor="#B00020", label="Expected, not found",
+               markeredgecolor="#B00020", label="Expected without supported cells",
                markersize=9, markeredgewidth=1.4),
         Line2D([0], [0], marker="o", linestyle="", color=PAL["neutral"],
-               label="size = cells", markersize=11, alpha=0.5),
+               label="Gray rows: other cell counts", markersize=11, alpha=0.5),
     ]
     ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1.0),
               frameon=False, borderaxespad=0, fontsize=8.5)
-    fig.suptitle("Residual components, unexpected identities, and missing lines",
+    fig.suptitle("Expected donor components, off-roster genotypes, and missing genotypes",
                  fontweight="bold", fontsize=15, y=1 - 0.4 / fig_h)
     fig.text(0.30, 1 - 1.05 / fig_h,
-             "Blue bubbles are residual/component-derived singlets already represented "
-             "inside expected composite lines; coral/purple bubbles are truly unexpected "
-             "singlets or heterotypic lines (size = cells). Open red rings are exact "
-             "expected lines found in no cell. Rows sort by CorrectedFZGRP then UID.",
+             f"Colored circles count supported donors. Off-roster names require {OFF_ROSTER_DISPLAY_MIN} supported cells per capture.\n"
+             "Open rings mark expected genotypes without supported releases. Gray rows account for other cells.",
              ha="left",
              fontsize=9.5, color=PAL["footnote"])
     fig_footer(fig, data)
@@ -1516,13 +1582,14 @@ A6_CATEGORY_COLORS = {
     "expected_doublet": "#1F6F78",      # deep teal
     "unexpected_singlet": "#E76F51",    # coral
     "unexpected_doublet": "#6C5B7B",    # purple
+    "pooled": PAL["neutral"],
 }
 A6_CATEGORY_PRETTY = {
-    "expected_singlet": "Expected singlet",
-    "component_singlet": "Residual expected-composite component singlet",
-    "expected_doublet": "Expected doublet / fusion",
-    "unexpected_singlet": "Truly unexpected singlet",
-    "unexpected_doublet": "Unexpected doublet / fusion",
+    "expected_singlet": "Expected one-donor genotype",
+    "component_singlet": "Donor component of expected genotype",
+    "expected_doublet": "Expected paired genotype",
+    "unexpected_singlet": "Off-roster one-donor genotype",
+    "unexpected_doublet": "Off-roster paired genotype",
 }
 
 
@@ -1536,27 +1603,16 @@ def _a6_category(relationship, genotype):
 
 
 def figure_a6(data, out_dir, args):
-    cells = data["cells"]
     libs = data["libs_present"]
     meta_map = data.get("meta_map")
     recs = []
     for lib in libs:
-        sub = cells[cells["lib_num"] == lib]
-        for g, grp in sub.groupby("reconciled_donor_genotype"):
-            gs = str(g).strip()
-            if not gs or gs in ("NA", ".", "nan"):
-                continue
-            relationship = str(grp["final_identity_relationship"].iloc[0])
-            recs.append({"lib": lib, "identity": gs, "cells": len(grp),
-                         "category": _a6_category(relationship, gs),
-                         "missing": False})
-        # expected-but-absent: open ring, no cell count. This makes A6 a full
-        # catalogue so the A1 status matrix is no longer needed.
-        tab = library_status_table(data, lib)
-        for g, (status_val, _) in tab.items():
-            if status_val == "expected_absent":
-                recs.append({"lib": lib, "identity": str(g), "cells": 0,
-                             "category": "missing", "missing": True})
+        for genotype, (state, count) in library_status_table(data, lib).items():
+            category = _a6_category({"component_present": "component", "unexpected_present": "unexpected"}
+                                    .get(state, "expected"), genotype)
+            recs.append(dict(lib=lib, identity=genotype, cells=count, category=category,
+                             missing=state == "expected_absent"))
+        recs.extend(pooled_records(data, lib))
     if not recs:
         fig = plt.figure(figsize=(9, 4))
         ax = fig.add_subplot(111)
@@ -1570,7 +1626,7 @@ def figure_a6(data, out_dir, args):
                          args.dpi)]
     df = pd.DataFrame(recs)
     idents = sorted(dict.fromkeys(df["identity"]),
-                    key=lambda g: identity_sort_key(meta_map, g))
+                    key=lambda g: (g in POOLED_LABELS.values(), identity_sort_key(meta_map, g)))
     id_idx = {g: i for i, g in enumerate(idents)}
     m = len(idents)
     lib_idx = {l: j for j, l in enumerate(libs)}
@@ -1584,9 +1640,15 @@ def figure_a6(data, out_dir, args):
     for i in range(m):
         if i % 2 == 0:
             ax.axhspan(i - 0.5, i + 0.5, color="#00000008", zorder=0)
+    for label in POOLED_LABELS.values():
+        if label in id_idx:
+            ax.axhspan(id_idx[label] - 0.5, id_idx[label] + 0.5, color="#F0F0F0", zorder=0)
     for r in df.itertuples():
         x = lib_idx[r.lib]
         yy = id_idx[r.identity]
+        if r.category == "pooled":
+            ax.text(x, yy, str(r.cells), ha="center", va="center", fontsize=6, color=PAL["text_dark"])
+            continue
         if r.missing:
             ax.scatter(x, yy, s=70, facecolors="none",
                        edgecolors=STATUS_COLORS["expected_absent"],
@@ -1629,21 +1691,18 @@ def figure_a6(data, out_dir, args):
                 "unexpected_singlet", "unexpected_doublet")]
     handles.append(Line2D([0], [0], marker="o", linestyle="",
                           markerfacecolor="none", markeredgecolor="#B00020",
-                          label="Expected, not found", markersize=9,
+                          label="Expected without supported cells", markersize=9,
                           markeredgewidth=1.4))
     handles.append(Line2D([0], [0], marker="o", linestyle="",
-                          color=PAL["neutral"], label="size = cells",
+                          color=PAL["neutral"], label="Gray rows: other cell counts",
                           markersize=11, alpha=0.5))
     ax.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.02, 1.0),
               frameon=False, borderaxespad=0, fontsize=8.5)
     fig.suptitle("Every final identity in every library, by category",
                  fontweight="bold", fontsize=15, y=1 - 0.4 / fig_h)
     fig.text(0.32, 1 - 1.05 / fig_h,
-             "All reconciled identities with v11 biological expectedness: exact "
-             "expected lines, residual component-derived singlets, and genuinely "
-             "unexpected singlets/fusions (filled, size = cells), plus exact "
-             "expected-but-not-found lines as open red rings. Rows sort by "
-             "CorrectedFZGRP then UID.",
+             f"Filled circles count supported donor genotypes. Off-roster names require {OFF_ROSTER_DISPLAY_MIN} supported cells per capture.\n"
+             "Gray rows count all remaining cells. Donor composition alone does not establish ploidy or occupancy.",
              ha="left", fontsize=9.5, color=PAL["footnote"])
     fig_footer(fig, data)
     return [save_fig(fig, out_dir, "A6_full_identity_catalogue.png", args.dpi)]
@@ -1801,7 +1860,7 @@ def figure_a7(data, out_dir, args):
              "unexpected singlets in the target; roster-equivalent pairs are non-identifiable.",
              ha="center", fontsize=9.5, color=PAL["footnote"])
     fig_footer(fig, data,
-               extra="A7 uses v11 library_exchange_events; shared donors are excluded by construction.")
+               extra="A7 shows preliminary exchange evidence. Final donor releases are shown in A2–A6.")
     return [save_fig(fig, out_dir, "A7_library_exchange_matrix.png", args.dpi)]
 
 
@@ -1811,9 +1870,9 @@ def figure_a7(data, out_dir, args):
 
 AMBIENT_STRATUM_ORDER = ("changed_target", "scrutinized_other", "background")
 AMBIENT_STRATUM_PRETTY = {
-    "changed_target": "changed target",
-    "scrutinized_other": "scrutinized other",
-    "background": "background",
+    "changed_target": "Proposed-change cells",
+    "scrutinized_other": "Unchanged cells from implicated identities",
+    "background": "Cells outside selected events",
 }
 AMBIENT_STRATUM_COLORS = {
     "changed_target": "#CC6677",
@@ -1827,27 +1886,6 @@ def _ambient_slug(value):
     text = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in text)
     text = "_".join(part for part in text.split("_") if part)
     return text or "unnamed"
-
-
-def _ambient_read_rate(path):
-    if not os.path.isfile(path) or os.path.getsize(path) == 0:
-        raise RuntimeError(f"ambient swap-test rate file missing or empty: {path}")
-    values = {}
-    opener = gzip.open if str(path).endswith(".gz") else open
-    with opener(path, "rt", encoding="utf-8", errors="replace") as handle:
-        for raw in handle:
-            fields = raw.split()
-            if len(fields) < 2 or fields[0].lower() in {"barcode", "cell"}:
-                continue
-            try:
-                value = float(fields[1])
-            except ValueError:
-                continue
-            if np.isfinite(value):
-                values[fields[0]] = value
-    if not values:
-        raise RuntimeError(f"ambient swap-test rate file has no finite rows: {path}")
-    return values
 
 
 def _ambient_read_rows(path, required):
@@ -1962,15 +2000,18 @@ def _ambient_render_three_figure_set(
         return [], []
 
     summaries = []
+    summary_by_stratum = {}
     for stratum, rows in list(by_stratum.items()) + [("all", scoped_rows)]:
         for comparison, left, right in (
                 ("joint_profile", "joint_original_c", "joint_proposed_c"),
                 ("fixed_empty", "fixed_original_c", "fixed_proposed_c")):
+            summary = _ambient_summarize(rows, left, right)
+            summary_by_stratum[stratum, comparison] = summary
             summaries.append({
                 **metadata,
                 "stratum": stratum,
                 "comparison": comparison,
-                **_ambient_summarize(rows, left, right),
+                **summary,
             })
 
     written = []
@@ -2007,11 +2048,8 @@ def _ambient_render_three_figure_set(
         f"{filename_prefix}__fixed_empty_assignment_scatter", dpi, manifest,
         {**metadata, "figure_kind": "fixed_empty_assignment_scatter"}))
 
-    all_values = [
-        row[key] for row in scoped_rows
-        for key in ("fixed_original_c", "fixed_proposed_c")]
     kde_upper = min(
-        1.0, max(0.10, float(np.quantile(all_values, 0.995)) * 1.10))
+        1.0, max(0.10, float(np.quantile(all_fixed, 0.995)) * 1.10))
     grid = np.linspace(0.0, kde_upper, 320)
     kde_panels = [
         (value, by_stratum[value])
@@ -2048,12 +2086,10 @@ def _ambient_render_three_figure_set(
     x = np.arange(len(strata))
     width = 0.36
     joint = [
-        _ambient_summarize(
-            by_stratum[value], "joint_original_c", "joint_proposed_c")
+        summary_by_stratum[value, "joint_profile"]
         ["median_delta_c"] for value in strata]
     fixed = [
-        _ambient_summarize(
-            by_stratum[value], "fixed_original_c", "fixed_proposed_c")
+        summary_by_stratum[value, "fixed_empty"]
         ["median_delta_c"] for value in strata]
     fig, ax = plt.subplots(figsize=(8.8, 5.4))
     ax.bar(x - width / 2, joint, width, color="#CCBB44",
@@ -2082,126 +2118,29 @@ def _ambient_render_three_figure_set(
     return written, summaries
 
 
-def render_ambient_swap_figures(spec_path, output_dir, dpi=200):
-    """Render full-run ambient swap analysis from an orchestrator manifest."""
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
-    condition_short_names = spec.get("condition_short_names", {})
-    libraries = spec.get("libraries", [])
-    if not libraries:
-        raise RuntimeError("ambient swap-test manifest has no applicable libraries")
-    os.makedirs(output_dir, exist_ok=True)
-    data_dir = os.path.join(output_dir, "data")
-    figure_root = os.path.join(output_dir, "figures")
-    os.makedirs(data_dir, exist_ok=True)
-    # This directory is wholly owned by this rendering mode. Rebuild it so an
-    # older nested by-identity layout cannot remain beside the current figures.
-    if os.path.lexists(figure_root):
-        if os.path.islink(figure_root) or os.path.isfile(figure_root):
-            raise RuntimeError(
-                f"ambient swap figure root is not a directory: {figure_root}")
-        shutil.rmtree(figure_root)
-    os.makedirs(figure_root, exist_ok=True)
+def _ambient_published_manifest(manifest, output_dir, published_dir):
+    """Record final locations while figures are still being written in staging."""
+    render_root = os.path.abspath(output_dir)
+    published_root = os.path.abspath(published_dir)
+    result = []
+    for row in manifest:
+        row = dict(row)
+        relative = os.path.relpath(os.path.abspath(row["path"]), render_root)
+        if relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+            row["path"] = os.path.join(published_root, relative)
+        result.append(row)
+    return result
 
-    records = []
-    candidate_audit = []
-    discovery_audit = []
-    for library_spec in libraries:
-        library = int(library_spec["library"])
-        candidates = _ambient_read_rows(
-            library_spec["candidate_cells"],
-            {"barcode", "original_identity", "candidate_identity", "event_id"})
-        candidate_by_barcode = {}
-        for row in candidates:
-            barcode = row["barcode"]
-            if barcode in candidate_by_barcode:
-                raise RuntimeError(
-                    f"lib{library}: duplicate candidate barcode {barcode}")
-            candidate_by_barcode[barcode] = row
-        strata_rows = _ambient_read_rows(
-            library_spec["cell_strata"],
-            {"barcode", "original_identity", "candidate_identity", "stratum"})
-        strata = {row["barcode"]: row for row in strata_rows}
-        if len(strata) != len(strata_rows):
-            raise RuntimeError(f"lib{library}: duplicate cell-strata barcode")
-        candidate_audit.extend({"library": f"lib{library}", **row}
-                               for row in candidates)
-        event_discovery = library_spec.get("event_discovery")
-        if event_discovery:
-            discovery_audit.extend(_ambient_read_rows(
-                event_discovery,
-                {"library", "candidate_identity", "event_id"}))
 
-        for condition, paths in sorted(library_spec["conditions"].items()):
-            required_arms = {"G", "H", "J", "K"}
-            missing_arms = required_arms - set(paths)
-            if missing_arms:
-                raise RuntimeError(
-                    f"lib{library} {condition}: manifest lacks arms "
-                    f"{sorted(missing_arms)}")
-            rates = {arm: _ambient_read_rate(paths[arm])
-                     for arm in sorted(required_arms)}
-            common = sorted(set.intersection(
-                *(set(values) for values in rates.values())))
-            if not common:
-                raise RuntimeError(
-                    f"lib{library} {condition}: G/H/J/K have no paired cells")
-            for barcode in common:
-                candidate = candidate_by_barcode.get(barcode)
-                stratum_row = strata.get(barcode, {})
-                combined = stratum_row.get("stratum", "background")
-                combined = {
-                    "candidate_cell": "changed_target",
-                    "source_control": "scrutinized_other",
-                    "background": "background",
-                }.get(combined, "background")
-                records.append({
-                    "library": f"lib{library}",
-                    "library_num": library,
-                    "condition": condition,
-                    "barcode": barcode,
-                    "original_identity": stratum_row.get(
-                        "original_identity",
-                        candidate.get("original_identity", "NA")
-                        if candidate else "NA"),
-                    "candidate_identity": (
-                        candidate.get("candidate_identity", "NA")
-                        if candidate else "NA"),
-                    "event_id": (
-                        candidate.get("event_id", "NA")
-                        if candidate else "NA"),
-                    "combined_stratum": combined,
-                    "fixed_original_c": rates["G"][barcode],
-                    "fixed_proposed_c": rates["H"][barcode],
-                    "joint_original_c": rates["J"][barcode],
-                    "joint_proposed_c": rates["K"][barcode],
-                })
-
-    if not records:
-        raise RuntimeError("ambient swap-test manifest produced no paired records")
-    records_df = pd.DataFrame(records)
-    records_df["fixed_delta_c"] = (
-        records_df["fixed_proposed_c"] - records_df["fixed_original_c"])
-    records_df["joint_delta_c"] = (
-        records_df["joint_proposed_c"] - records_df["joint_original_c"])
-    records_df.to_csv(
-        os.path.join(data_dir, "ambient_swap_cell_contrasts.tsv.gz"),
-        sep="\t", index=False, compression="gzip")
-    pd.DataFrame(candidate_audit).to_csv(
-        os.path.join(data_dir, "ambient_swap_candidate_cells.tsv"),
-        sep="\t", index=False)
-    if discovery_audit:
-        pd.DataFrame(discovery_audit).to_csv(
-            os.path.join(data_dir, "ambient_swap_event_discovery_audit.tsv"),
-            sep="\t", index=False)
-    if spec.get("applicability"):
-        pd.DataFrame(spec["applicability"]).to_csv(
-            os.path.join(data_dir, "ambient_swap_library_applicability.tsv"),
-            sep="\t", index=False)
-
+def draw_ambient_swap_records(records_df, figure_root, condition_short_names, dpi):
+    """Draw the established G/H/J/K panels from the saved paired contrast rows."""
     manifest = []
     summaries = []
     written = []
+    # The joint-versus-fixed graphics require all four endpoints. The two
+    # numeric contrasts above retain their own paired populations.
+    records_df = records_df.dropna(subset=["fixed_delta_c", "joint_delta_c"])
+    records = records_df.to_dict("records")
     conditions = sorted(records_df["condition"].unique())
     for condition in conditions:
         condition_label = condition_short_names.get(condition, condition)
@@ -2263,10 +2202,84 @@ def render_ambient_swap_figures(spec_path, output_dir, dpi=200):
                 written.extend(files)
                 summaries.extend(rows)
 
+    return written, summaries, manifest, records, conditions
+
+
+def render_ambient_swap_figures(spec_path, output_dir, dpi=200):
+    """Render full-run ambient swap analysis from an orchestrator manifest."""
+    with open(spec_path, "r", encoding="utf-8") as handle:
+        spec = json.load(handle)
+    condition_short_names = spec.get("condition_short_names", {})
+    libraries = spec.get("libraries", [])
+    if not libraries:
+        raise RuntimeError("ambient swap-test manifest has no applicable libraries")
+    os.makedirs(output_dir, exist_ok=True)
+    data_dir = os.path.join(output_dir, "data")
+    figure_root = os.path.join(output_dir, "figures")
+    os.makedirs(data_dir, exist_ok=True)
+    # This directory is wholly owned by this rendering mode. Rebuild it so an
+    # older nested by-identity layout cannot remain beside the current figures.
+    if os.path.lexists(figure_root):
+        if os.path.islink(figure_root) or os.path.isfile(figure_root):
+            raise RuntimeError(
+                f"ambient swap figure root is not a directory: {figure_root}")
+        shutil.rmtree(figure_root)
+    os.makedirs(figure_root, exist_ok=True)
+
+    # Installations place both programs in SOFTWARE_BIN; source checkouts
+    # keep the numerical producer in scripts and figures in plot.
+    from pathlib import Path
+    try:
+        from controlled_ambient_evidence import matched_rows
+    except ModuleNotFoundError as exc:
+        if exc.name != "controlled_ambient_evidence":
+            raise
+        package_root = Path(__file__).resolve().parents[1]
+        roots = [package_root / "bin", package_root / "scripts"]
+        if spec.get("software_bin"):
+            roots.insert(0, Path(spec["software_bin"]))
+        profile = os.environ.get("CELLBOUNCER_RUN_PARAMETERS")
+        if profile:
+            with open(profile, encoding="utf-8") as stream:
+                configured = json.load(stream).get("project", {}).get("SOFTWARE_BIN")
+            if configured:
+                roots.insert(0, Path(configured))
+        sys.path.insert(0, str(next(root for root in roots if (root / "controlled_ambient_evidence.py").is_file())))
+        from controlled_ambient_evidence import matched_rows
+    candidate_audit = []
+    records_df = pd.DataFrame(matched_rows(spec, candidate_audit))
+    if records_df.empty:
+        raise RuntimeError("ambient swap-test manifest produced no paired records")
+    for field in ("fixed_original_c", "fixed_proposed_c", "joint_original_c", "joint_proposed_c",
+                  "fixed_delta_c", "joint_delta_c"):
+        records_df[field] = pd.to_numeric(records_df[field], errors="coerce")
+    discovery_audit = []
+    for item in libraries:
+        if item.get("event_discovery"):
+            discovery_audit.extend(_ambient_read_rows(item["event_discovery"], {"library", "candidate_identity", "event_id"}))
+    records_df.to_csv(
+        os.path.join(data_dir, "ambient_swap_cell_contrasts.tsv.gz"),
+        sep="\t", index=False, compression="gzip")
+    pd.DataFrame(candidate_audit).to_csv(
+        os.path.join(data_dir, "ambient_swap_candidate_cells.tsv"),
+        sep="\t", index=False)
+    if discovery_audit:
+        pd.DataFrame(discovery_audit).to_csv(
+            os.path.join(data_dir, "ambient_swap_event_discovery_audit.tsv"),
+            sep="\t", index=False)
+    if spec.get("applicability"):
+        pd.DataFrame(spec["applicability"]).to_csv(
+            os.path.join(data_dir, "ambient_swap_library_applicability.tsv"),
+            sep="\t", index=False)
+
+    written, summaries, manifest, records, conditions = draw_ambient_swap_records(
+        records_df, figure_root, condition_short_names, dpi)
     pd.DataFrame(summaries).to_csv(
         os.path.join(data_dir, "ambient_swap_group_summaries.tsv"),
         sep="\t", index=False)
-    pd.DataFrame(manifest).to_csv(
+    published_manifest = _ambient_published_manifest(
+        manifest, output_dir, spec.get("output_root", output_dir))
+    pd.DataFrame(published_manifest).to_csv(
         os.path.join(data_dir, "ambient_swap_figure_manifest.tsv"),
         sep="\t", index=False)
     summary = {
@@ -2309,6 +2322,60 @@ def render_ambient_swap_figures(spec_path, output_dir, dpi=200):
     return written
 
 
+def figure_a8(data, out_dir, args):
+    """Reference projections with explicit denominators; no fit/count rerun."""
+    cells = data["cells"]
+    statuses = cells.get("assessment_status", pd.Series("UNAVAILABLE", index=cells.index)).fillna("UNAVAILABLE")
+    # A figure can span libraries whose assessment has not yet run. Include
+    # those cells in the unavailable denominator rather than silently dropping
+    # their pre-assessment NA state from the three bars.
+    statuses = statuses.replace({"": "UNAVAILABLE", "NA": "UNAVAILABLE"})
+    states = ["AVAILABLE", "PARTIAL", "UNAVAILABLE"]
+    unexpected = set(statuses) - set(states)
+    if unexpected:
+        raise ValueError("Unrecognized assessment states would omit cells from A8: " + ", ".join(sorted(unexpected)))
+    figure, axes = plt.subplots(2, 2, figsize=(13, 8.5))
+    total = len(cells)
+    for axis, assay, label in zip(axes.flat[:3], ("rna", "atac", "joint"),
+                                 ("RNA", "ATAC", "Joint assay means")):
+        values = pd.to_numeric(cells.get(assay + "_candidate_axis",
+                               pd.Series(index=cells.index, dtype=float)), errors="coerce")
+        values = values[np.isfinite(values)]
+        if len(values):
+            axis.hist(values, bins=min(40, max(1, int(np.sqrt(len(values))))),
+                      color=PAL["primary"], edgecolor="white", linewidth=0.5)
+            for anchor in (0, 50, 100):
+                axis.axvline(anchor, color=PAL["neutral"], linewidth=0.8,
+                            linestyle="--", alpha=0.8)
+        else:
+            axis.set_xlim(0, 100)
+            axis.text(0.5, 0.5, "No available projection", ha="center", va="center",
+                      transform=axis.transAxes, color=PAL["neutral"])
+        style_ax(axis, title=f"{label}: {len(values):,}/{total:,} assessed",
+                 xlabel="Competitor (0) to exported final identity (100)", ylabel="Cells")
+        axis.text(0.98, 0.98, f"Unavailable: {total-len(values):,}", ha="right", va="top",
+                  transform=axis.transAxes, fontsize=9)
+    status_axis = axes.flat[3]
+    counts = statuses.value_counts()
+    values = [int(counts.get(state, 0)) for state in states]
+    status_axis.bar(["Assessed", "Assessed with limitations", "Unavailable"], values,
+                    color=[PAL["good"], PAL["warn"], PAL["neutral"]])
+    style_ax(status_axis, title=f"All {total:,} final-ledger cells", ylabel="Cells")
+    status_axis.tick_params(axis="x", labelsize=8)
+    for position, value in enumerate(values):
+        status_axis.text(position, value, f" {value:,}", ha="center", va="bottom", fontsize=9)
+    conflicts = int(to_bool(cells.get("assessment_direction_conflict",
+                         pd.Series("FALSE", index=cells.index))).sum())
+    figure.suptitle("How does each final identity compare with its strongest tested alternative?",
+                   fontweight="bold", fontsize=13, y=0.99)
+    figure.text(0.5, 0.035,
+        "50 means equal raw Brier fit; off-segment values are retained. Axes are not correctness probabilities.\n"
+        f"{conflicts:,} cells have opposing RNA/ATAC directions. Candidate fit, evidence limits and holds remain in the final ledger.",
+        ha="center", va="bottom", fontsize=9, color=PAL["footnote"])
+    figure.tight_layout(rect=(0, 0.09, 1, 0.95))
+    return [save_fig(figure, out_dir, "A8_final_identity_assessment.png", args.dpi)]
+
+
 # =============================================================================
 # Registry
 # =============================================================================
@@ -2322,7 +2389,169 @@ FIGURES = {
     "A5": (figure_a5, "Residual component + unexpected + missing catalogue"),
     "A6": (figure_a6, "Full v11-aware identity catalogue + missing"),
     "A7": (figure_a7, "Library-exchange matrix from distinguishing-roster evidence"),
+    "A8": (figure_a8, "Every-cell final/competitor projections and assessment coverage"),
 }
+
+
+def draw_registered(data, directory, args, tags):
+    # LS per library, LS pooled, and A4 all use the same five DEMUX scores.
+    args.score_frames = {}
+    written = []
+    for tag in tags:
+        draw, description = FIGURES[tag]
+        print(f"[{tag}] {description}", flush=True)
+        written.extend(Path(p) for p in draw(data, str(directory), args))
+    return written
+
+
+def _summary_figures(aggregate, output, libraries, whole_cohort):
+    from identity_reconciliation import (
+        _final_write_assignment_status_plot, _final_write_line_changes_plot, _final_write_transition_plot,
+    )
+
+    def rows(name):
+        with (aggregate / name).open(newline="") as handle:
+            return list(csv.DictReader(handle, delimiter="\t"))
+
+    status = rows("identity_assignment_status_summary.tsv")
+    applied = rows("identity_applied_changes.tsv")
+    review = rows("identity_review_transition_summary.tsv")
+    joint = rows("identity_reconciliation_joint_supported_held_transitions.tsv")
+    if not whole_cohort:
+        # "ALL" in a saved summary describes its original cohort. Re-sum the
+        # published library counts for this request before handing them to
+        # the same renderers the finalizer uses.
+        chosen = {f"lib{lib}" for lib in libraries}
+
+        def totals(table, columns):
+            counts = Counter()
+            for row in table:
+                if row["library"] in chosen:
+                    counts[tuple(row[key] for key in columns)] += int(row["n_cells"])
+            return [dict(zip(columns, key), library="ALL", n_cells=n) for key, n in counts.items()]
+
+        status = totals(status, ["assignment_status"])
+        denominator = sum(row["n_cells"] for row in status)
+        if not denominator:
+            raise ValueError("Selected libraries have no saved identity status counts")
+        for row in status:
+            row["percentage"] = 100 * row["n_cells"] / denominator
+        applied = totals(applied, ["current_assignment", "final_assignment"])
+        review = totals(review, ["current_assignment", "proposed_assignment"])
+        for row in joint:
+            counts = (item.rsplit(":", 1) for item in row["libraries_and_counts"].split(";") if item != "NONE")
+            row["n_cells"] = sum(int(count) for lib, count in counts if lib in chosen)
+        joint = sorted((row for row in joint if row["n_cells"]), key=lambda row: -row["n_cells"])
+
+    status_image = output / "identity_assignment_status.png"
+    changes_image = output / "identity_line_changes.png"
+    joint_image = output / "identity_reconciliation_joint_supported_held_transitions.png"
+    _final_write_assignment_status_plot(status_image, status)
+    _final_write_line_changes_plot(changes_image, applied, review)
+    _final_write_transition_plot(joint_image, joint, sum(int(row["n_cells"]) for row in joint))
+    return [status_image, changes_image, joint_image]
+
+
+def render_completed_identity(reconciliation_root, libraries, demux_root, line_metadata, staging_dir,
+                              *, tags=None, schema=None, dpi=200):
+    """Render the current published cohort or its selected subset using saved inputs."""
+    from identity_release_receipts import RECEIPT, _verify_files
+    from identity_release_replay import figure_publication
+
+    root = Path(reconciliation_root).absolute()
+    publication = figure_publication(root)
+    if publication is None:
+        print(f"Skipping final identity figures: no published final identity receipt in {root}", flush=True)
+        return []
+    receipt, pin, generation = publication
+    source = receipt["source"]
+    selected = sorted(set(libraries or source["libraries"]).intersection(source["libraries"]))
+    if not selected:
+        print("Skipping final identity figures: no selected libraries in the published cohort.", flush=True)
+        return []
+    marker = generation / "release_validation/validated_decisions.json"
+    if not marker.is_file():
+        marker = root / "validation/validated_decisions.json"
+    if not marker.is_file():
+        print(f"Skipping final identity figures: {generation.name} lacks a successful validation record.", flush=True)
+        return []
+    validation = json.loads(marker.read_bytes())
+    final_pin = validation.get("final_release_sha256")
+    decisions_only = not final_pin and generation != root and marker.parent == root / "validation"
+    if ((not decisions_only and final_pin != pin)
+            or validation.get("version") != 1
+            or any(validation.get(key) != source[key] for key in ("libraries", "mode", "decisions"))
+            or (generation / "decisions").resolve(strict=True) != Path(source["decisions"]).resolve(strict=True)):
+        raise ValueError(f"The validation at {marker} does not identify the selected release inputs")
+    rosters = {name: digest for name, digest in validation["files"].items()
+               if digest and Path(name).name == "library_expected_genotypes.tsv"}
+    if len(rosters) != 1:
+        raise ValueError(f"Expected one published library roster in {marker}, found {len(rosters)}")
+    _verify_files(rosters, marker, validation.get("file_stamps"))
+    roster = Path(next(iter(rosters)))
+    decision_dir = Path(source["decisions"])
+    # Verify only the plotting inputs. Existing receipt stamps normally make
+    # this a metadata lookup, including for the large diagnostic tables.
+    checks = {}
+    for name in ("all_libraries.reconciled_cells.tsv.gz", "all_libraries.identity_events.tsv",
+                 "all_libraries.library_exchange_events.tsv"):
+        path = str(decision_dir / name)
+        checks[path] = source["files"].get(path)
+    if not checks[str(decision_dir / "all_libraries.reconciled_cells.tsv.gz")]:
+        for lib in selected:
+            path = str(decision_dir / f"lib{lib}.reconciled_cells.tsv.gz")
+            checks[path] = source["files"][path]
+    # A non-replay finalizer validates canonical exports before publication
+    # and records preliminary decisions separately. Match that validation's
+    # actual decision digests when it has no downstream assessment receipt.
+    if not final_pin and any(validation["files"].get(path) != digest for path, digest in checks.items()):
+        raise ValueError(f"Validated decisions differ from those used to finalize {generation}")
+    diagnostics = set()
+    for lib in selected:
+        path = str(diagnostics_path(demux_root, lib).absolute())
+        if path not in source["files"]:
+            raise ValueError(f"The requested DEMUX directory does not match the release input: {path}")
+        checks[path] = source["files"][path]
+        if checks[path]:
+            diagnostics.add(lib)
+    release_marker = generation / "aggregate" / RECEIPT
+    _verify_files(checks, release_marker, receipt.get("source_stamps"))
+    names = ("identity_reconciliation_final_cells.tsv.gz", "identity_assignment_status_summary.tsv",
+             "identity_applied_changes.tsv", "identity_review_transition_summary.tsv",
+             "identity_reconciliation_joint_supported_held_transitions.tsv")
+    products = {str(generation / "aggregate" / name): receipt["products"]["aggregate/" + name] for name in names}
+    _verify_files(products, release_marker, receipt.get("product_stamps"))
+
+    print(f"Rendering final identity figures from {generation.name} ({len(selected)} libraries)", flush=True)
+    output = Path(staging_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    args = argparse.Namespace(demux_root=demux_root, published_diagnostics=diagnostics, dpi=dpi)
+    data = load_data(generation, selected, schema, line_metadata, metadata_root=roster.parent, published=source)
+    if list(data["libs_present"]) != selected:
+        raise ValueError(f"Selected published libraries {selected} differ from the identity ledger {data['libs_present']}")
+    selected_tags = list(FIGURES if tags is None else tags)
+    if tags is None and "aggregate/final_identity_assessment_inputs.json" not in receipt["products"]:
+        statuses = data["cells"].get("assessment_status", pd.Series(dtype=str))
+        if not statuses.isin(["AVAILABLE", "PARTIAL", "UNAVAILABLE"]).any():
+            selected_tags.remove("A8")
+            print("Skipping A8: the selected release has no completed all-cell assessment.", flush=True)
+    images = draw_registered(data, output, args, selected_tags)
+    required = set()
+    if diagnostics and "LS" in selected_tags:
+        required = {"LS_all_libraries_scores.png", *(f"LS_lib{lib:02d}_scores.png" for lib in diagnostics)}
+    if diagnostics and "A4" in selected_tags:
+        required.add("A4_score_separation_summary.png")
+    if "A7" in selected_tags and data["exchange"] is not None and not data["exchange"].empty:
+        required.add("A7_library_exchange_matrix.png")
+    missing = required.difference(p.name for p in images)
+    if missing:
+        raise ValueError(f"Published inputs did not render expected identity figures: {sorted(missing)}")
+    if tags is None:
+        images.extend(_summary_figures(generation / "aggregate", output, selected, selected == source["libraries"]))
+    current = figure_publication(root)
+    if current is None or current[1] != pin:
+        raise ValueError("The published identity release changed during plotting. Repeat the figure job.")
+    return images
 
 
 # =============================================================================
@@ -2401,18 +2630,24 @@ def main():
                  f"available: {', '.join(FIGURES)}")
     libraries = parse_lib_spec(args.libraries) if args.libraries else None
     os.makedirs(args.output_dir, exist_ok=True)
+    root = Path(args.reconciliation_root).absolute()
+    if (root / "aggregate/identity_release_receipt.json").is_file():
+        written = render_completed_identity(
+            root, libraries, args.demux_root, args.line_metadata, args.output_dir,
+            tags=None if args.figures == ["all"] else tags, schema=args.schema, dpi=args.dpi)
+        print(f"Done: {len(written)} figure file(s) in {args.output_dir}")
+        return 0
     data = load_data(os.path.abspath(args.reconciliation_root), libraries,
                      args.schema, args.line_metadata)
-    written = []
-    for tag in tags:
-        fn, desc = FIGURES[tag]
-        print(f"[{tag}] {desc}")
-        written.extend(fn(data, args.output_dir, args))
+    written = draw_registered(data, args.output_dir, args, tags)
     print(f"Done: {len(written)} figure file(s) in {args.output_dir}")
     return 0
 
 
 if __name__ == "__main__":
+    here = Path(__file__).resolve().parent.parent
+    sys.path.extend(str(sibling) for sibling in (here / "bin", here / "scripts")
+                    if (sibling / "identity_release_receipts.py").is_file())
     sys.exit(main())
 
 

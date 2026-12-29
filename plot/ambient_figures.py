@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
 """Ambient reports: ordinary CK, A–D comparisons and E/F validation.
 
-Implementation module for orchestrate_tetraploid.py. The public orchestrator
+Implementation module for orchestrate_tetraploid_swap.py. The public orchestrator
 owns live run configuration and preserves the established command interface.
 """
 import argparse
-import atexit
+import fcntl
+import shutil
+from uuid import uuid4
 import csv
-import gzip
-import hashlib
 import json
 import math
 import os
-import re
-import shlex
-import stat
-import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 # Bound once by the public entry point. Reading that live module avoids stale
@@ -26,7 +21,8 @@ core = None
 
 
 def bind_context(context):
-    global core
+    global core, _NUMERIC_OUTPUTS, _NUMERIC_RECEIPT, verify_published_sources
+    from ambient_fit_receipt import _NUMERIC_OUTPUTS, _NUMERIC_RECEIPT, verify_published_sources
     core = context
 
 
@@ -46,19 +42,22 @@ def _ambient_validation_read_two_column(path):
     return result
 
 
-def ambient_validation_worker(spec_path):
+def ambient_validation_worker(spec_path, *, figure_only_dir=None):
     """Aggregate fixed-profile E/F assignment contrasts across libraries."""
-    with open(spec_path, "r", encoding="utf-8") as handle:
-        spec = json.load(handle)
+    if figure_only_dir is None:
+        with open(spec_path, "r", encoding="utf-8") as handle:
+            spec = json.load(handle)
+    else:
+        spec = spec_path
     import numpy as np
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
 
-    output_root = Path(spec["output_root"])
-    data_dir = output_root / "data"
-    figure_dir = output_root / "figures"
-    data_dir.mkdir(parents=True, exist_ok=True)
+    if figure_only_dir is None:
+        output_root = Path(spec["output_root"])
+        data_dir = output_root / "data"
+        figure_dir = output_root / "figures"
+        data_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        figure_dir = Path(figure_only_dir)
     figure_dir.mkdir(parents=True, exist_ok=True)
     contrast_rows = []
     scatter_payload = []
@@ -99,7 +98,7 @@ def ambient_validation_worker(spec_path):
                     "fraction_reconciled_lower": float(np.mean(delta < 0)),
                     "fraction_equal": float(np.mean(delta == 0)),
                 })
-                if stratum != "all":
+                if stratum != "all" and not spec.get("defer_figures"):
                     scatter_payload.extend((
                         f"lib{library}", condition, stratum,
                         float(left[cell]), float(right[cell])) for cell in cells)
@@ -113,19 +112,53 @@ def ambient_validation_worker(spec_path):
                                     lineterminator="\n")
             writer.writeheader(); writer.writerows(rows)
 
-    write_tsv(
-        data_dir / "fixed_profile_assignment_contrasts.tsv", contrast_rows,
-        ("library", "condition", "comparison", "stratum", "n_paired",
-         "median_demux_c", "median_reconciled_c", "median_delta_c",
-         "q25_delta_c", "q75_delta_c", "fraction_reconciled_lower",
-         "fraction_equal"))
-
-    applicability_rows = list(spec.get("applicability", ()))
-    if applicability_rows:
+    if figure_only_dir is None:
         write_tsv(
-            data_dir / "library_applicability.tsv", applicability_rows,
-            ("library", "applicable", "targets", "reason", "fixed_profile",
-             "plan_fingerprint"))
+            data_dir / "fixed_profile_assignment_contrasts.tsv", contrast_rows,
+            ("library", "condition", "comparison", "stratum", "n_paired",
+             "median_demux_c", "median_reconciled_c", "median_delta_c",
+             "q25_delta_c", "q75_delta_c", "fraction_reconciled_lower",
+             "fraction_equal"))
+
+        applicability_rows = list(spec.get("applicability", ()))
+        if applicability_rows:
+            write_tsv(
+                data_dir / "library_applicability.tsv", applicability_rows,
+                ("library", "applicable", "targets", "reason", "fixed_profile",
+                 "plan_fingerprint"))
+
+    if not spec.get("defer_figures"):
+        _draw_fixed_validation(figure_dir, contrast_rows, scatter_payload)
+    if figure_only_dir is not None:
+        return
+
+    summary = {
+        "schema_version": 1,
+        "plan_version": core.AMBIENT_VALIDATION_PLAN_VERSION,
+        "applicable_libraries": sum(
+            row.get("applicable") == "yes"
+            for row in spec.get("applicability", ())),
+        "not_applicable_libraries": sum(
+            row.get("applicable") != "yes"
+            for row in spec.get("applicability", ())),
+        "contrast_rows": len(contrast_rows),
+        "interpretation": (
+            "E-to-F holds one production-roster empty-drop profile fixed. "
+            "A lower F contamination fraction therefore supports the reconciled "
+            "assignment without confounding from profile refitting. Changed target "
+            "cells are the primary evidence; scrutinized-other and background cells "
+            "are negative-control strata."),
+    }
+    core._ambient_write_json(
+        output_root / "fixed_profile_validation_summary.json", summary)
+    print(f"AMBIENT_VALIDATE wrote results under {output_root}")
+
+
+def _draw_fixed_validation(figure_dir, contrast_rows, scatter_payload):
+    import numpy as np
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
     if scatter_payload:
         fig, ax = plt.subplots(figsize=(7, 6.5))
@@ -272,26 +305,141 @@ def ambient_validation_worker(spec_path):
                 dpi=220, bbox_inches="tight")
         plt.close(fig)
 
-    summary = {
-        "schema_version": 1,
-        "plan_version": core.AMBIENT_VALIDATION_PLAN_VERSION,
-        "applicable_libraries": sum(
-            row.get("applicable") == "yes"
-            for row in spec.get("applicability", ())),
-        "not_applicable_libraries": sum(
-            row.get("applicable") != "yes"
-            for row in spec.get("applicability", ())),
-        "contrast_rows": len(contrast_rows),
-        "interpretation": (
-            "E-to-F holds one production-roster empty-drop profile fixed. "
-            "A lower F contamination fraction therefore supports the reconciled "
-            "assignment without confounding from profile refitting. Changed target "
-            "cells are the primary evidence; scrutinized-other and background cells "
-            "are negative-control strata."),
-    }
-    core._ambient_write_json(
-        output_root / "fixed_profile_validation_summary.json", summary)
-    print(f"AMBIENT_VALIDATE wrote results under {output_root}")
+
+def render_completed_comparisons(core, args, libraries, conditions, branches, staging_dir, *, stamps=None):
+    """Redraw completed fixed-profile and donor-swap reports from their fitted products."""
+    from copy import copy
+    from controlled_ambient_evidence import CELL, RECEIPT
+    from importlib.util import module_from_spec, spec_from_file_location
+
+    def scope(rows):
+        return {int(row["library"].removeprefix("lib")) for row in rows}
+
+    def tsv(path):
+        with path.open(newline="") as stream:
+            return list(csv.DictReader(stream, delimiter="\t"))
+
+    import matplotlib as mpl
+
+    requested = set(map(int, libraries))
+
+    def output_scope(directory, available):
+        if available <= requested:
+            return directory
+        return directory / ("subset_" + "_".join(f"lib{n}" for n in sorted(available & requested)))
+
+    cond_list = [{"abbrev": c} for c in conditions]
+    staged = Path(staging_dir)
+    published = []
+    fixed = copy(args)
+    fixed.contam_assignment_source = core.IDENTITY_AMBIENT_SELECTOR
+    fixed.reconciliation_candidate_set = "applied"
+    fixed_root = Path(core.get_ambient_plot_run_dir(fixed, cond_list)) / "fixed_profile_validation"
+    if (fixed_root / "fixed_profile_validation_summary.json").is_file():
+        rows = tsv(fixed_root / "data/library_applicability.tsv")
+        entries = []
+        for row in rows:
+            n = int(row["library"].removeprefix("lib"))
+            if n not in requested or row["applicable"] != "yes":
+                continue
+            base = Path(core.get_ambient_validation_root(n))
+            plan = json.loads((base / "plan" / f"lib{n}.fixed_profile_validation_plan.json").read_bytes())
+            if plan["plan_fingerprint"] != row["plan_fingerprint"]:
+                raise ValueError(f"Fixed-profile validation inputs have changed for lib{n}: {fixed_root}")
+            pairs = {c: {arm: core.get_ambient_validation_fixed_prefix(n, c, key) + ".contam_rate"
+                         for arm, key in (("E", "demux_fixed_empty"), ("F", "reconciled_fixed_empty"))}
+                     for c in conditions}
+            entries.append(dict(library=n, scrutiny_cells=plan["scrutiny_cells"], conditions=pairs))
+        if entries:
+            out = staged / "fixed_profile_validation"
+            print(f"Drawing fixed-profile validation for {len(entries)} applicable libraries", flush=True)
+            with mpl.rc_context(rc=mpl.rcParamsDefault):
+                ambient_validation_worker(dict(libraries=entries, applicability=rows), figure_only_dir=out)
+            public_dir = output_scope(fixed_root / "figures", scope(rows))
+            published.extend((image, public_dir / image.name)
+                             for image in sorted(out.iterdir()) if image.suffix in {".png", ".pdf"})
+
+    # An explicitly requested G/H/J/K analysis owns a combined table/figure
+    # report. Run its existing publisher here once, after every fit has finished.
+    report_job = getattr(args, "_ambient_swap_report", None)
+    if report_job:
+        import subprocess
+        report = Path(report_job["output_root"])
+        spec = json.loads(Path(report_job["spec"]).read_bytes())
+        if (Path(spec["output_root"]) != report or not report.is_relative_to(Path(args.ambient_plot_root))
+                or scope(spec["applicability"]) != requested):
+            raise ValueError(f"Wrong swap report scheduled for this PLOTS job: {report}")
+        print(f"Drawing the requested controlled swap report in {report}", flush=True)
+        subprocess.run(["bash", report_job["script"]], check=True)
+        summary = json.loads((report / "ambient_swap_figure_summary.json").read_bytes())
+        files = tsv(report / "data/ambient_swap_figure_manifest.tsv")
+        if summary["discovery_id"] != spec["discovery_id"] or len(files) != summary["figure_files"]:
+            raise ValueError(f"Swap report manifest differs from the completed render: {report}")
+        images = report / "figures"
+        for row in files:
+            image = Path(row["path"])
+            relative = image.resolve(strict=True).relative_to(images.resolve(strict=True))
+            if row["format"] not in {"png", "pdf"} or image.suffix != "." + row["format"]:
+                raise ValueError(f"Unexpected swap plot manifest entry: {image}")
+            copy_to = staged / "ambient_swap" / relative
+            copy_to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(image, copy_to)
+            published.append((copy_to, image))
+        return published
+
+    # Prefer the exact G/H/J/K measurements used by this canonical release.
+    pinned = {Path(p).name: Path(p) for p in (branches or {}).get("controlled", {})}
+    if pinned:
+        from identity_release_receipts import _verify_files
+        source = pinned[CELL]
+        marker = pinned[RECEIPT]
+        _verify_files({str(p): branches["controlled"][str(p)] for p in (marker, source)},
+                      marker, stamps)
+        spec = json.loads(marker.read_bytes())["inputs"]["spec"]
+        discovery_id = spec["discovery_id"]
+        available = scope(spec["applicability"])
+        if not available & requested or not any(set(item["conditions"]) & set(conditions)
+                                                for item in spec["libraries"]):
+            print("Skipping controlled ambient comparison for a different library or condition selection.", flush=True)
+            return published
+        run = Path(core.get_ambient_swap_test_output_root(args, cond_list, discovery_id))
+    else:
+        # Standalone AMBIENT_SWAP_TEST saved the matched contrast table directly.
+        events = Path(core.get_identity_event_path(args))
+        manifest = Path(core.get_identity_reconciliation_manifest_path(args))
+        if not events.is_file() or not manifest.is_file():
+            return published
+        discovery_id = core.ambient_swap_discovery_id(dict(manifest=json.loads(manifest.read_bytes()),
+                                                          event_record=core._identity_ambient_file_record(events)))
+        run = Path(core.get_ambient_swap_test_output_root(args, cond_list, discovery_id))
+        report = run / "identity_reconciliation_figures"
+        if not (report / "ambient_swap_figure_summary.json").is_file():
+            return published
+        summary = json.loads((report / "ambient_swap_figure_summary.json").read_bytes())
+        if summary["discovery_id"] != discovery_id:
+            raise ValueError(f"Controlled comparison differs from current event generation: {report}")
+        available = scope(tsv(report / "data/ambient_swap_library_applicability.tsv"))
+        if not available & requested or not set(summary["conditions"]) & set(conditions):
+            print("Skipping controlled ambient report for a different library or condition selection.", flush=True)
+            return published
+        source = report / "data" / CELL
+
+    import pandas as pd
+    loader = spec_from_file_location("cellbouncer_swap_figures", core.IDENTITY_RECONCILIATION_FIGURES)
+    figures = module_from_spec(loader)
+    print(f"Drawing controlled ambient comparisons from {source}", flush=True)
+    frame = pd.read_csv(source, sep="\t", keep_default_na=False, dtype={"barcode": str})
+    for col in ("fixed_original_c", "fixed_proposed_c", "joint_original_c", "joint_proposed_c",
+                "fixed_delta_c", "joint_delta_c"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame = frame[frame["library_num"].isin(requested) & frame["condition"].isin(conditions)]
+    dest = output_scope(run / "identity_reconciliation_figures/figures", available)
+    out = staged / "ambient_swap"
+    with mpl.rc_context(rc=mpl.rcParamsDefault):
+        loader.loader.exec_module(figures)
+        written, *_ = figures.draw_ambient_swap_records(frame, out, core.AMBIENT_CONDITION_SHORT_NAMES, 200)
+    published.extend((Path(name), dest / Path(name).relative_to(out)) for name in written)
+    return published
 
 
 def _ambient_atomic_tsv(path, fieldnames, rows):
@@ -578,8 +726,133 @@ def _ambient_read_gate_summary(prefix):
     return None
 
 
-def ambient_run_python_plot_worker(spec_path):
-    """Create descriptive, non-ranking aggregate contamination plots."""
+def _numeric_spec(spec):
+    if isinstance(spec, dict):
+        return spec
+    return json.loads(Path(spec).read_text())
+
+
+def numeric_current_generation(spec, **kwargs):
+    from four_arm_evidence import numeric_current_generation as current
+    return current(spec, **kwargs)
+
+
+def numeric_outputs_current(spec, **kwargs):
+    return numeric_current_generation(spec, **kwargs) is not None
+
+
+def ambient_run_numeric_worker(spec_path, **kwargs):
+    from four_arm_evidence import ambient_run_numeric_worker as run
+    return run(spec_path, **kwargs)
+
+
+def pin_numeric_generation(view_root, generation):
+    from four_arm_evidence import pin_numeric_generation as pin
+    return pin(view_root, generation)
+
+
+def report_view(spec):
+    spec = _numeric_spec(spec)
+    scope = {k: spec.get(k) for k in ("libraries", "series", "conditions", "plot_formats",
+                                       "reference_condition", "identity_ambient_candidate_set")}
+    tag = core.ambient_fit_receipt.fingerprint(scope)
+    return Path(spec["plot_root"]) / "reports" / tag / "current"
+
+
+def _report_inputs(spec, scientific=None):
+    if scientific is None:
+        scientific = numeric_current_generation(spec)
+    if scientific is None:
+        raise ValueError("the four-arm report requires a verified numerical generation")
+    status_dir = Path(spec["plot_root"]) / "contam_r" / "status"
+    statuses = {}
+    for item in spec["series"]:
+        for lib in spec["libraries"]:
+            path = status_dir / f"{core._ambient_condition_slug(item['key'])}.lib{lib}.tsv"
+            statuses[str(path)] = core.ambient_fit_receipt.digest(path) if path.is_file() else None
+            fit = spec["identity_arm_fit_specs"][str(lib)].get(item["key"])
+            if fit:
+                prefix = fit["outputs"][".contam_rate"].removesuffix(".contam_rate")
+                for suffix in (".species_prof", ".geometry_gate_audit.tsv", ".contam_diagnostics.tsv"):
+                    path = Path(prefix + suffix)
+                    statuses[str(path)] = core.ambient_fit_receipt.digest(path) if path.is_file() and path.stat().st_size else None
+    return dict(method="four_arm_report_v2", renderer=core.ambient_fit_receipt.digest(__file__), spec=core.ambient_fit_receipt.fingerprint(spec),
+                inputs=core.ambient_fit_receipt.digest(scientific / _NUMERIC_RECEIPT), statuses=statuses)
+
+
+def report_current(spec):
+    try:
+        spec = _numeric_spec(spec)
+        if spec.get("comparison_mode") != core.IDENTITY_AMBIENT_SELECTOR:
+            return None
+        folder = report_view(spec).resolve(strict=True)
+        receipt = json.loads((folder / "report_receipt.json").read_text())
+        if receipt["inputs"] != _report_inputs(spec):
+            return None
+        files = [p for p in folder.rglob("*") if p.is_file() and p.name != "report_receipt.json"]
+        digests = {str(p.relative_to(folder)): core.ambient_fit_receipt.digest(p) for p in files}
+        if digests != receipt["outputs"] or not (folder / "data/plot_manifest.tsv").is_file():
+            return None
+        return folder
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _publish_report(spec, folder):
+    root = Path(spec["plot_root"])
+    from evidence_files import replace_link
+    view = report_view(spec)
+    with (root / ".report-publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Legacy callers open individual figure/table names. Route them all
+        # through one pointer, without touching job manifests or R products.
+        for path in folder.rglob("*"):
+            if path.is_file() and path.name != "report_receipt.json":
+                rel = path.relative_to(folder)
+                target = root / rel
+                replace_link(root / "current_report" / rel, target)
+        replace_link(folder, view)
+        replace_link(folder, root / "current_report")
+
+
+def ambient_run_python_plot_worker(spec_path, *, numeric_data_dir=None, pinned_generation=None):
+    spec = _numeric_spec(spec_path)
+    if numeric_data_dir is not None or spec.get("comparison_mode") != core.IDENTITY_AMBIENT_SELECTOR:
+        return _build_ambient_outputs(spec_path, numeric_data_dir=numeric_data_dir)
+    numeric = pinned_generation
+    if numeric is None:
+        ambient_run_numeric_worker(spec_path)
+        cached = report_current(spec)
+        if cached:
+            _publish_report(spec, cached)
+            return
+        numeric = numeric_current_generation(spec)
+    before = _report_inputs(spec, numeric)
+    folder = report_view(spec).parent / ("generation-" + uuid4().hex)
+    folder.mkdir(parents=True)
+    try:
+        _build_ambient_outputs(spec_path, report_root=folder, pinned_data=numeric)
+        for name in _NUMERIC_OUTPUTS:
+            shutil.copyfile(numeric / name, folder / "data" / name)
+        if _report_inputs(spec, pinned_generation) != before:
+            raise ValueError("fit, reconciliation or requested report inputs changed during rendering")
+        hashes = {str(p.relative_to(folder)): core.ambient_fit_receipt.digest(p)
+                  for p in folder.rglob("*") if p.is_file()}
+        (folder / "report_receipt.json").write_text(json.dumps(
+            dict(inputs=before, outputs=hashes), sort_keys=True, indent=2))
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
+    _publish_report(spec, folder)
+
+
+def _build_ambient_outputs(spec_path, *, numeric_data_dir=None, report_root=None, pinned_data=None):
+    """Render optional reports, using the verified four-arm numerical tables."""
+    if numeric_data_dir is not None:
+        from four_arm_evidence import reduce_capture
+        Path(numeric_data_dir).mkdir(parents=True, exist_ok=True)
+        return reduce_capture(_numeric_spec(spec_path), numeric_data_dir)
+    import numpy as np
     # Heavy dependencies remain worker-only by design.
     # Matplotlib otherwise tries to write below $HOME on some compute nodes.
     if not os.environ.get("MPLCONFIGDIR"):
@@ -588,7 +861,6 @@ def ambient_run_python_plot_worker(spec_path):
         ) / f"matplotlib-{os.getpid()}"
         matplotlib_config.mkdir(parents=True, exist_ok=True)
         os.environ["MPLCONFIGDIR"] = str(matplotlib_config)
-    import numpy as np
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -614,30 +886,6 @@ def ambient_run_python_plot_worker(spec_path):
         spec.get("comparison_mode") == core.IDENTITY_AMBIENT_SELECTOR)
     identity_ambient_candidate_set = core._identity_ambient_candidate_set(
         spec.get("identity_ambient_candidate_set"))
-    if four_arm_mode:
-        unknown_arms = sorted({
-            str(item.get("assignment_source", "")) for item in series
-        } - set(core.IDENTITY_AMBIENT_ARMS))
-        if unknown_arms:
-            raise ValueError(
-                "four-arm worker spec contains non-arm series: "
-                + ", ".join(unknown_arms))
-        for item in series:
-            arm_key = str(item["assignment_source"])
-            arm_spec = core.IDENTITY_AMBIENT_ARMS[arm_key]
-            for field in ("arm", "assignment_basis", "roster_basis"):
-                observed = str(item.get(field, ""))
-                expected = str(arm_spec[field])
-                if observed != expected:
-                    raise ValueError(
-                        f"four-arm worker series {arm_key} has {field}="
-                        f"{observed!r}, expected {expected!r}")
-            if str(item.get("candidate_set", "")) != (
-                    identity_ambient_candidate_set):
-                raise ValueError(
-                    f"four-arm worker series {arm_key} has candidate_set="
-                    f"{item.get('candidate_set')!r}, expected "
-                    f"{identity_ambient_candidate_set!r}")
     if not libraries or not conditions:
         raise ValueError("ambient plot worker spec has no libraries or conditions")
     max_plotted_series = 32 if four_arm_mode else 16
@@ -650,7 +898,7 @@ def ambient_run_python_plot_worker(spec_path):
     if len(slugs) != len(set(slugs)):
         raise ValueError("ambient plot worker condition slugs are not unique")
 
-    plot_root = Path(spec.get("plot_root") or (
+    plot_root = report_root or Path(spec.get("plot_root") or (
         Path(spec["aggregate_root"]) / core.AMBIENT_PLOT_DIRNAME
     ))
     data_dir = plot_root / "data"
@@ -793,22 +1041,16 @@ def ambient_run_python_plot_worker(spec_path):
             )
 
     rates = {}
-    rate_nonfinite_barcodes = {}
-    rate_malformed_rows = {}
     ses = {}
     assignments = {}
     input_assignments = {}
     final_assignments = {}
-    input_assignment_scores = {}
-    input_assignment_score_malformed = {}
     individual_profiles = {}
     profile_details = {}
     species_profiles = {}
     prefixes = {}
     arm_contracts = {}
-    comparison_contexts = {}
     scrutiny_by_library = {}
-    source_profile_paths = {}
     input_rows = []
     metrics_rows = []
     gate_rows = []
@@ -834,32 +1076,7 @@ def ambient_run_python_plot_worker(spec_path):
                     values.append(value)
         return values
 
-    identity_arm_applicability = spec.get(
-        "identity_arm_applicability", {})
-    if four_arm_mode:
-        for library in libraries:
-            applicability = identity_arm_applicability.get(str(library), {})
-            context_path = str(applicability.get("context_path", ""))
-            expected_fingerprint = str(
-                applicability.get("plan_fingerprint", ""))
-            try:
-                with open(context_path, "r", encoding="utf-8") as handle:
-                    current_context = json.load(handle)
-            except (OSError, json.JSONDecodeError) as exc:
-                raise RuntimeError(
-                    f"four-arm worker cannot load current context for "
-                    f"lib{library}: {context_path}: {exc}") from exc
-            if (str(current_context.get("candidate_set", "")) !=
-                    identity_ambient_candidate_set or
-                    str(current_context.get("plan_fingerprint", "")) !=
-                    expected_fingerprint or not expected_fingerprint or
-                    bool(current_context.get("replacement_arm_eligible", False)) !=
-                    bool(applicability.get("replacement_arm_eligible", False))):
-                raise RuntimeError(
-                    f"four-arm context changed after plot bundle generation "
-                    f"for lib{library}: {context_path}")
-            comparison_contexts[library] = current_context
-
+    identity_arm_applicability = spec.get("identity_arm_applicability", {})
     for library in libraries:
         demux_dir = (
             Path(spec["mapping_root"])
@@ -905,22 +1122,17 @@ def ambient_run_python_plot_worker(spec_path):
                 continue
             barcode_values = {}
             barcode_ses = {}
-            nonfinite_rate_barcodes = set()
-            malformed_rate_rows = 0
             with rate_path.open("r", encoding="utf-8", errors="replace") as handle:
                 for line in handle:
                     parts = line.rstrip("\n").split("\t")
                     if len(parts) < 2 or not parts[0]:
-                        malformed_rate_rows += 1
                         continue
                     barcode = parts[0]
                     try:
                         value = float(parts[1])
                     except ValueError:
-                        nonfinite_rate_barcodes.add(barcode)
                         continue
                     if not math.isfinite(value):
-                        nonfinite_rate_barcodes.add(barcode)
                         continue
                     barcode_values[barcode] = value
                     try:
@@ -929,10 +1141,7 @@ def ambient_run_python_plot_worker(spec_path):
                         se_value = math.nan
                     barcode_ses[barcode] = (
                         se_value if math.isfinite(se_value) else math.nan)
-            rate_nonfinite_barcodes[(condition, library)] = (
-                nonfinite_rate_barcodes)
-            rate_malformed_rows[(condition, library)] = malformed_rate_rows
-            if not barcode_values:
+            if not barcode_values and not four_arm_mode:
                 input_rows.append({
                     "library": library,
                     "condition": condition,
@@ -947,19 +1156,12 @@ def ambient_run_python_plot_worker(spec_path):
             rates[(condition, library)] = barcode_values
             ses[(condition, library)] = barcode_ses
             if four_arm_mode:
-                input_map = core._ambient_load_assignment_file(
-                    f"{prefix}.assignments")
-                final_map = core._ambient_load_assignment_file(
-                    f"{prefix}.decontam.assignments")
+                input_map = {bc: row[0] for bc,row in core.ambient_fit_receipt._table(f"{prefix}.assignments", 4).items()}
+                final_map = {bc: row[0] for bc,row in core.ambient_fit_receipt._table(f"{prefix}.decontam.assignments", 4).items()}
                 assignment_map = input_map
                 assignment_path = f"{prefix}.assignments" if input_map else ""
                 input_assignments[(condition, library)] = input_map
                 final_assignments[(condition, library)] = final_map
-                score_map, malformed_scores = core._ambient_load_assignment_scores(
-                    f"{prefix}.assignments")
-                input_assignment_scores[(condition, library)] = score_map
-                input_assignment_score_malformed[
-                    (condition, library)] = malformed_scores
             else:
                 assignment_map, assignment_path = core._ambient_load_assignments(
                     prefix, demux_fallback=demux_assignment
@@ -989,112 +1191,18 @@ def ambient_run_python_plot_worker(spec_path):
                 )
 
             if four_arm_mode:
-                contract_path = Path(f"{prefix}.identity_ambient_arm.tsv")
-                contract_records, contract_fields = read_tsv_records(
-                    contract_path)
-                required_contract = {
-                    "library", "condition", "arm", "arm_key",
-                    "assignment_basis", "roster_basis", "candidate_set",
-                    "plan_fingerprint", "assignment_path",
-                    "receiver_lines", "ambient_candidates", "scrutiny_cells",
-                    "context_path", "assignment_update_mode",
-                    "assignment_score_basis",
-                }
-                if len(contract_records) != 1 or not required_contract.issubset(
-                        contract_fields):
-                    raise RuntimeError(
-                        f"invalid identity ambient arm contract: {contract_path}")
-                contract = contract_records[0]
-                expected_metadata = {
-                    "condition": str(item["condition"]),
-                    "arm": str(item["arm"]),
-                    "arm_key": str(item["arm_key"]),
-                    "assignment_basis": str(item["assignment_basis"]),
-                    "roster_basis": str(item["roster_basis"]),
-                    "candidate_set": identity_ambient_candidate_set,
-                    "assignment_update_mode": "iterative_frozen",
-                    "assignment_score_basis": "original_demux_all_arms",
-                }
-                mismatches = {
-                    field: (contract.get(field, ""), expected)
-                    for field, expected in expected_metadata.items()
-                    if str(contract.get(field, "")) != expected
-                }
-                contract_library = str(contract.get("library", "")).strip()
-                if contract_library.lower().startswith("lib"):
-                    contract_library = contract_library[3:]
-                if contract_library != str(library):
-                    mismatches["library"] = (
-                        contract.get("library", ""), str(library))
-                if mismatches:
-                    raise RuntimeError(
-                        f"identity ambient arm contract metadata mismatch for "
-                        f"{contract_path}: {mismatches}")
-                if not input_map or not final_map:
-                    raise RuntimeError(
-                        f"four-arm output lacks exact/frozen assignments: {prefix}")
-                arm_contracts[(condition, library)] = {
-                    **contract, "contract_path": str(contract_path),
-                }
-
-                source_path = Path(f"{prefix}.cell_source_profile.tsv")
-                with source_path.open(
-                        "r", encoding="utf-8", errors="replace",
-                        newline="") as handle:
-                    source_reader = csv.DictReader(handle, delimiter="\t")
-                    source_fields = list(source_reader.fieldnames or [])
-                    has_source_row = next(source_reader, None) is not None
-                required_source = {
-                    "barcode", "source_label", "scoring_profile_mass",
-                    "scoring_profile_mass_sum", "scoring_profile_status",
-                }
-                if not has_source_row or not required_source.issubset(source_fields):
-                    raise RuntimeError(
-                        f"invalid cell source-profile table: "
-                        f"{prefix}.cell_source_profile.tsv")
-                # Do not materialize this cell-by-source ledger.  Production
-                # tables can contain millions of rows; the four-arm analysis
-                # streams one arm at a time below and retains only O(cells +
-                # sources * populations) aggregates.
-                source_profile_paths[(condition, library)] = source_path
-
-                context_path = contract.get("context_path", "")
-                if library not in comparison_contexts:
-                    try:
-                        with open(context_path, "r", encoding="utf-8") as handle:
-                            comparison_contexts[library] = json.load(handle)
-                    except (OSError, json.JSONDecodeError) as exc:
-                        raise RuntimeError(
-                            f"invalid four-arm comparison context {context_path}: "
-                            f"{exc}") from exc
-                comparison_context = comparison_contexts[library]
-                expected_context_path = identity_arm_applicability[
-                    str(library)]["context_path"]
-                if (os.path.abspath(str(contract.get("context_path", ""))) !=
-                        os.path.abspath(expected_context_path) or
-                        str(comparison_context.get("candidate_set", "")) !=
-                        identity_ambient_candidate_set or
-                        str(comparison_context.get("plan_fingerprint", "")) !=
-                        str(contract.get("plan_fingerprint", "")) or
-                        not str(contract.get("plan_fingerprint", ""))):
-                    raise RuntimeError(
-                        f"four-arm candidate-set/plan fingerprint mismatch "
-                        f"for {contract_path}")
-                scrutiny_path = contract.get("scrutiny_cells", "")
+                # The pinned numerical generation verified these annotations and
+                # barcode bindings before rendering.
+                contract = spec["identity_arm_fit_specs"][str(library)][condition]["annotation"]
+                arm_contracts[(condition, library)] = contract
                 if library not in scrutiny_by_library:
-                    scrutiny_records, scrutiny_fields = read_tsv_records(
-                        scrutiny_path)
-                    required_scrutiny = {
-                        "barcode", "demux_identity", "reconciled_identity",
-                        "changed", "scrutinized", "stratum", "transition",
-                    }
-                    if (not scrutiny_records or
-                            not required_scrutiny.issubset(scrutiny_fields)):
-                        raise RuntimeError(
-                            f"invalid four-arm scrutiny table: {scrutiny_path}")
-                    scrutiny_by_library[library] = {
-                        row["barcode"]: row for row in scrutiny_records
-                    }
+                    records, _ = read_tsv_records(contract["scrutiny_cells"])
+                    scrutiny_by_library[library] = {row["barcode"]: row for row in records}
+                if not barcode_values:
+                    input_rows.append(dict(library=library, condition=condition, status="UNAVAILABLE",
+                                           reason="all_cell_fits_unavailable", prefix=prefix, n_cells=0,
+                                           assignment_path=assignment_path, profile_kind=profile_kind))
+                    continue
 
             values = np.asarray(list(barcode_values.values()), dtype=float)
             se_values = np.asarray(list(barcode_ses.values()), dtype=float)
@@ -1161,22 +1269,12 @@ def ambient_run_python_plot_worker(spec_path):
         input_rows,
     )
 
-    # The reconciliation comparison is a planned factorial experiment, not a
-    # generic multi-condition ranking.  Build all summaries on fixed barcode
-    # sets and retain both normalized profile composition and absolute
-    # contamination burden.  In particular, a larger normalized Chinobo slice
-    # is not called a larger Chinobo burden unless c * scoring_profile_mass also
-    # rises on the same cells.
     four_arm_common = {}
-    four_arm_hard_failures = []
     reconciliation_rate_rows = []
     receiver_identity_rows = []
     profile_component_rows = []
-    donor_burden_rows = []
-    contrast_rows = []
     switch_summary_rows = []
     contract_rows = []
-    diagnostic_rows = []
 
     def finite_number(value):
         try:
@@ -1184,20 +1282,6 @@ def ambient_run_python_plot_worker(spec_path):
         except (TypeError, ValueError):
             return math.nan
         return result if math.isfinite(result) else math.nan
-
-    def diagnostic(library, biological_condition, item, check, status,
-                   observed="", expected="", details=""):
-        diagnostic_rows.append({
-            "library": library,
-            "condition": biological_condition,
-            "arm": item.get("arm", "NA") if item else "NA",
-            "arm_key": item.get("arm_key", "NA") if item else "NA",
-            "check": check,
-            "status": status,
-            "observed": observed,
-            "expected": expected,
-            "details": details,
-        })
 
     def describe_values(values):
         array = np.asarray(list(values), dtype=float)
@@ -1223,589 +1307,56 @@ def ambient_run_python_plot_worker(spec_path):
                 str(item["key"])
             for item in series
         }
-        mandatory_arms = core.IDENTITY_AMBIENT_ARM_ORDER[:3]
-        contrast_plan = (
-            ("roster_effect_demux", "demux_original", "demux_augmented"),
-            ("assignment_effect_augmented", "demux_augmented",
-             "reconciled_augmented"),
-            ("replacement_sensitivity", "reconciled_augmented",
-             "reconciled_replacement"),
-            ("combined_production_change", "demux_original",
-             "reconciled_augmented"),
-        )
+        if pinned_data is None:
+            raise ValueError("A four-arm report requires a published numerical generation")
+        contrast_rows, _ = read_tsv_records(pinned_data / "reconciliation_planned_contrasts.tsv")
+        donor_burden_rows, _ = read_tsv_records(pinned_data / "reconciliation_exact_donor_burden.tsv")
+        contrast_rows = [r for r in contrast_rows if int(r["library"]) in libraries]
+        donor_burden_rows = [r for r in donor_burden_rows if int(r["library"]) in libraries]
         for biological_condition in biological_conditions:
-            missing_series = [
-                arm_key for arm_key in mandatory_arms
-                if (biological_condition, arm_key) not in arm_series
-            ]
-            if missing_series:
-                raise ValueError(
-                    f"four-arm plot spec for {biological_condition} lacks "
-                    f"mandatory arms {missing_series}")
             for library in libraries:
-                context = comparison_contexts.get(library, {})
-                replacement_eligible = bool(
-                    context.get("replacement_arm_eligible", False))
-                required_arm_keys = list(mandatory_arms)
-                if replacement_eligible:
-                    required_arm_keys.append("reconciled_replacement")
-                missing_outputs = [
-                    arm_key for arm_key in required_arm_keys
-                    if (arm_series.get((biological_condition, arm_key)), library)
-                    not in rates
-                ]
-                if missing_outputs:
-                    failure = (
-                        f"lib{library} {biological_condition} missing required "
-                        f"four-arm outputs: {','.join(missing_outputs)}")
-                    four_arm_hard_failures.append(failure)
-                    diagnostic(
-                        library, biological_condition, None,
-                        "mandatory_arm_outputs", "FAIL",
-                        observed=",".join(missing_outputs), expected="A,B,C"
-                        + (",D" if replacement_eligible else ""),
-                        details=failure,
-                    )
-                    continue
-
-                available_arm_keys = [
-                    arm_key for arm_key in core.IDENTITY_AMBIENT_ARM_ORDER
-                    if (arm_series.get((biological_condition, arm_key)), library)
-                    in rates
-                ]
-                baseline_finite_key = arm_series[
-                    (biological_condition, "demux_original")]
-                baseline_finite_barcodes = set(
-                    rates[(baseline_finite_key, library)])
-                for finite_arm_key in available_arm_keys:
-                    finite_key = arm_series[
-                        (biological_condition, finite_arm_key)]
-                    finite_item = series_by_key[finite_key]
-                    finite_barcodes = set(rates[(finite_key, library)])
-                    assignment_universe = set(input_assignments.get(
-                        (finite_key, library), {}))
-                    nonfinite_barcodes = rate_nonfinite_barcodes.get(
-                        (finite_key, library), set())
-                    seen_barcodes = finite_barcodes | nonfinite_barcodes
-                    malformed = rate_malformed_rows.get(
-                        (finite_key, library), 0)
-                    missing_finite = sorted(
-                        assignment_universe - finite_barcodes)
-                    extra_rate_rows = sorted(
-                        seen_barcodes - assignment_universe)
-                    cross_arm_delta = sorted(
-                        finite_barcodes ^ baseline_finite_barcodes)
-                    finite_ok = (
-                        not missing_finite and not extra_rate_rows and
-                        not nonfinite_barcodes and malformed == 0 and
-                        not cross_arm_delta and
-                        finite_barcodes == assignment_universe)
-                    diagnostic(
-                        library, biological_condition, finite_item,
-                        "finite_rate_barcode_contract",
-                        "PASS" if finite_ok else "FAIL",
-                        f"finite={len(finite_barcodes)};"
-                        f"assignments={len(assignment_universe)};"
-                        f"missing={len(missing_finite)};"
-                        f"extra={len(extra_rate_rows)};"
-                        f"nonfinite={len(nonfinite_barcodes)};"
-                        f"malformed={malformed};"
-                        f"cross_arm_delta={len(cross_arm_delta)}",
-                        "finite=assignments;missing=extra=nonfinite="
-                        "malformed=cross_arm_delta=0",
-                        "examples=" + ",".join(core._ambient_unique(
-                            missing_finite[:3] + extra_rate_rows[:3] +
-                            sorted(nonfinite_barcodes)[:3] +
-                            cross_arm_delta[:3])),
-                    )
-                    if not finite_ok:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {finite_key} finite-rate barcode "
-                            "universe differs from assignments or another arm")
-                common = None
-                for arm_key in available_arm_keys:
-                    key = arm_series[(biological_condition, arm_key)]
-                    cells = set(rates[(key, library)])
-                    common = cells if common is None else common & cells
-                common = set(common or ())
+                available = [item for item in series if item["condition"] == biological_condition
+                             and (item["key"], library) in rates]
+                common = set.intersection(*(set(rates[(item["key"], library)]) for item in available))
                 four_arm_common[(biological_condition, library)] = common
-                if not common:
-                    failure = (
-                        f"lib{library} {biological_condition} has no barcode "
-                        "intersection across available reconciliation arms")
-                    four_arm_hard_failures.append(failure)
-                diagnostic(
-                    library, biological_condition, None,
-                    "fixed_common_barcode_set",
-                    "PASS" if common else "FAIL", len(common), ">0",
-                    "intersection across " + ",".join(available_arm_keys),
-                )
-
-                scrutiny = scrutiny_by_library.get(library, {})
-                population_sets = {"full_library": set(common)}
-                for stratum in (
-                        "changed_target", "scrutinized_other", "background"):
-                    population_sets[stratum] = {
-                        barcode for barcode in common
-                        if scrutiny.get(barcode, {}).get("stratum") == stratum
-                    }
-
-                # The four arms may change identity and assignment type, but
-                # must carry the same original demux evidence weight (column-4
-                # LLR) for every barcode.  Otherwise B->C would confound an
-                # identity change with a change in statistical weighting.
-                baseline_key = arm_series[
-                    (biological_condition, "demux_original")]
-                baseline_scores = input_assignment_scores.get(
-                    (baseline_key, library), {})
-                for score_arm_key in available_arm_keys:
-                    score_key = arm_series[(biological_condition, score_arm_key)]
-                    score_item = series_by_key[score_key]
-                    score_map = input_assignment_scores.get(
-                        (score_key, library), {})
-                    malformed = input_assignment_score_malformed.get(
-                        (score_key, library), 0)
-                    score_barcodes = set(baseline_scores) | set(score_map)
-                    mismatched_scores = sorted(
-                        barcode for barcode in score_barcodes
-                        if barcode not in baseline_scores or
-                        barcode not in score_map or
-                        not math.isclose(
-                            baseline_scores[barcode], score_map[barcode],
-                            rel_tol=1e-12, abs_tol=1e-12)
-                    )
-                    score_ok = (
-                        malformed == 0 and bool(baseline_scores) and
-                        not mismatched_scores)
-                    diagnostic(
-                        library, biological_condition, score_item,
-                        "assignment_column4_score_fixed_across_arms",
-                        "PASS" if score_ok else "FAIL",
-                        f"mismatches={len(mismatched_scores)};"
-                        f"malformed={malformed};rows={len(score_map)}",
-                        f"mismatches=0;malformed=0;rows={len(baseline_scores)}",
-                        ("example_barcodes=" +
-                         ",".join(mismatched_scores[:5]))
-                        if mismatched_scores else "",
-                    )
-                    if not score_ok:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {score_key} assignment column-4 "
-                            "scores differ from Arm A")
-
-                for arm_key in available_arm_keys:
-                    key = arm_series[(biological_condition, arm_key)]
-                    item = series_by_key[key]
-                    prefix = prefixes[(key, library)]
-                    contract = arm_contracts[(key, library)]
-                    input_map = input_assignments[(key, library)]
-                    final_map = final_assignments[(key, library)]
-                    profile = profile_details[(key, library)]
-                    source_path = source_profile_paths[(key, library)]
-                    expected_sources = set(read_identity_roster(
-                        contract.get("ambient_candidates", "")))
-
-                    profile_status = (
-                        "PASS" if profile["raw_total"] > 0 else "FAIL")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "contam_profile_raw_total", profile_status,
-                        profile["raw_total"], ">0",
-                        "normalized fractions are reported separately",
-                    )
-                    for source_label in sorted(profile["raw"]):
-                        profile_component_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "series_key": key,
-                            "arm": item["arm"],
-                            "arm_key": arm_key,
-                            "assignment_basis": item["assignment_basis"],
-                            "roster_basis": item["roster_basis"],
-                            "source_label": source_label,
-                            "raw_profile_value": profile["raw"][source_label],
-                            "normalized_profile_fraction": profile[
-                                "normalized"].get(source_label, 0.0),
-                            "profile_concentration": profile[
-                                "concentration"].get(source_label, math.nan),
-                            "raw_profile_total": profile["raw_total"],
-                        })
-
-                    all_assignment_barcodes = sorted(
-                        set(input_map) | set(final_map))
-                    n_final_switches = 0
-                    n_planned_mismatches = 0
-                    n_missing_planned = 0
-                    for barcode in all_assignment_barcodes:
-                        input_identity = input_map.get(barcode, "")
-                        final_identity = final_map.get(barcode, "")
-                        final_changed = bool(
-                            input_identity and final_identity and
-                            core._canonical_identity(input_identity) !=
-                            core._canonical_identity(final_identity))
-                        n_final_switches += int(final_changed)
-                        scrutiny_row = scrutiny.get(barcode, {})
-                        planned_identity = str(scrutiny_row.get(
-                            "demux_identity" if item["assignment_basis"] == "demux"
-                            else "reconciled_identity", "")).strip()
-                        if planned_identity == "NA":
-                            planned_identity = ""
-                        if not planned_identity:
-                            n_missing_planned += 1
-                        planned_mismatch = bool(
-                            input_identity and planned_identity and
-                            core._canonical_identity(input_identity) !=
-                            core._canonical_identity(planned_identity))
-                        n_planned_mismatches += int(planned_mismatch)
-                    switch_summary_rows.append({
-                        "library": library,
-                        "condition": biological_condition,
-                        "series_key": key,
-                        "arm": item["arm"],
-                        "arm_key": arm_key,
-                        "assignment_basis": item["assignment_basis"],
-                        "n_input": len(input_map),
-                        "n_final": len(final_map),
-                        "n_union": len(all_assignment_barcodes),
-                        "n_input_vs_planned_mismatch": n_planned_mismatches,
-                        "n_missing_planned_identity": n_missing_planned,
-                        "n_final_vs_input_switch": n_final_switches,
-                        "frozen_assignment_invariant": (
-                            "PASS" if n_final_switches == 0 and
-                            set(input_map) == set(final_map) else "FAIL"),
-                    })
-                    frozen_ok = (
-                        n_final_switches == 0 and set(input_map) == set(final_map))
-                    if not frozen_ok:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} violated frozen assignments")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "frozen_assignment_invariant",
-                        "PASS" if frozen_ok else "FAIL",
-                        f"switches={n_final_switches};input={len(input_map)};"
-                        f"final={len(final_map)}",
-                        "switches=0; identical barcode sets",
-                    )
-                    diagnostic(
-                        library, biological_condition, item,
-                        "assignment_matches_planned_basis",
-                        "PASS" if n_planned_mismatches == 0 else "FAIL",
-                        n_planned_mismatches, 0,
-                        f"missing planned identities={n_missing_planned}",
-                    )
-                    if n_planned_mismatches:
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} assignment input does not "
-                            "match its declared demux/reconciled basis")
-
-                    # Stream the exact cell-specific scoring-profile ledger.
-                    # Never retain its cell-by-source rows: four arms across 40
-                    # libraries can otherwise exceed the worker's 32-GiB job.
-                    observed_sources = set()
-                    mass_sum_by_barcode = {}
-                    source_mass_sums_by_population = {
-                        population: {} for population in population_sets
-                    }
-                    source_burden_sums_by_population = {
-                        population: {} for population in population_sets
-                    }
-                    invalid_mass_rows = 0
-                    with source_path.open(
-                            "r", encoding="utf-8", errors="replace",
-                            newline="") as handle:
-                        reader = csv.DictReader(handle, delimiter="\t")
-                        for row in reader:
-                            barcode = str(row.get("barcode", "")).strip()
-                            source_label = str(row.get(
-                                "source_label", "")).strip() or "NA"
-                            mass = finite_number(row.get(
-                                "scoring_profile_mass"))
-                            if (not barcode or not math.isfinite(mass)
-                                    or mass < 0):
-                                invalid_mass_rows += 1
-                                continue
-                            if source_label != "other_species":
-                                observed_sources.add(source_label)
-                            if barcode not in common:
-                                continue
-                            mass_sum_by_barcode[barcode] = (
-                                mass_sum_by_barcode.get(barcode, 0.0) + mass)
-                            populations = ["full_library"]
-                            stratum = scrutiny.get(
-                                barcode, {}).get("stratum", "")
-                            if stratum in population_sets:
-                                populations.append(stratum)
-                            c_value = rates[(key, library)][barcode]
-                            for population in populations:
-                                mass_sums = source_mass_sums_by_population[
-                                    population]
-                                burden_sums = source_burden_sums_by_population[
-                                    population]
-                                mass_sums[source_label] = (
-                                    mass_sums.get(source_label, 0.0) + mass)
-                                burden_sums[source_label] = (
-                                    burden_sums.get(source_label, 0.0)
-                                    + c_value * mass)
-
-                    missing_sources = sorted(expected_sources - observed_sources)
-                    unexpected_sources = sorted(observed_sources - expected_sources)
-                    roster_status = (
-                        "PASS" if not missing_sources and not unexpected_sources
-                        else "FAIL")
-                    if roster_status == "FAIL":
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} source roster mismatch")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "ambient_candidate_roster", roster_status,
-                        observed=len(observed_sources),
-                        expected=len(expected_sources),
-                        details=(
-                            f"missing={','.join(missing_sources) or 'none'};"
-                            f"unexpected={','.join(unexpected_sources) or 'none'}"),
-                    )
-                    contract_rows.append({
-                        "library": library,
-                        "condition": biological_condition,
-                        "series_key": key,
-                        "arm": item["arm"],
-                        "arm_key": arm_key,
-                        "assignment_basis": item["assignment_basis"],
-                        "roster_basis": item["roster_basis"],
-                        "candidate_set": contract.get("candidate_set", ""),
-                        "plan_fingerprint": contract.get(
-                            "plan_fingerprint", ""),
-                        "assignment_path": contract.get("assignment_path", ""),
-                        "receiver_lines": contract.get("receiver_lines", ""),
-                        "ambient_candidates": contract.get(
-                            "ambient_candidates", ""),
-                        "scrutiny_cells": contract.get("scrutiny_cells", ""),
-                        "context_path": contract.get("context_path", ""),
-                        "assignment_update_mode": contract.get(
-                            "assignment_update_mode", ""),
-                        "assignment_score_basis": contract.get(
-                            "assignment_score_basis", ""),
-                        "n_expected_sources": len(expected_sources),
-                        "n_observed_sources": len(observed_sources),
-                        "missing_sources": ",".join(missing_sources) or "NA",
-                        "unexpected_sources": (
-                            ",".join(unexpected_sources) or "NA"),
-                        "profile_raw_total": profile["raw_total"],
-                    })
-                    mass_errors = [
-                        abs(total - 1.0)
-                        for total in mass_sum_by_barcode.values()
-                    ]
-                    max_mass_error = max(mass_errors) if mass_errors else math.inf
-                    mass_status = (
-                        "PASS" if invalid_mass_rows == 0 and
-                        max_mass_error <= 1e-6 else "FAIL")
-                    if mass_status == "FAIL":
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} invalid scoring-profile simplex")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "cell_scoring_profile_simplex", mass_status,
-                        f"max_abs_error={max_mass_error:.6g};"
-                        f"invalid_rows={invalid_mass_rows}",
-                        "max_abs_error<=1e-6;invalid_rows=0",
-                    )
-                    coverage = (
-                        len(common & set(mass_sum_by_barcode)) / len(common)
-                        if common else 0.0)
-                    coverage_status = "PASS" if coverage == 1.0 else "FAIL"
-                    if coverage_status == "FAIL":
-                        four_arm_hard_failures.append(
-                            f"lib{library} {key} incomplete source-profile coverage")
-                    diagnostic(
-                        library, biological_condition, item,
-                        "source_profile_common_barcode_coverage",
-                        coverage_status, coverage, 1.0,
-                    )
-
-                    # Fixed-population rate metrics and exact donor burden.
-                    for population, barcodes in population_sets.items():
-                        summary = describe_values(
-                            rates[(key, library)][barcode]
-                            for barcode in barcodes)
-                        reconciliation_rate_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "series_key": key,
-                            "arm": item["arm"],
-                            "arm_key": arm_key,
-                            "assignment_basis": item["assignment_basis"],
-                            "roster_basis": item["roster_basis"],
-                            "population_kind": (
-                                "full_library" if population == "full_library"
-                                else "scrutiny_stratum"),
-                            "population": population,
-                            **summary,
-                        })
-                        if not barcodes:
-                            continue
-                        source_mass_sums = (
-                            source_mass_sums_by_population[population])
-                        source_burden_sums = (
-                            source_burden_sums_by_population[population])
-                        mean_c = summary["mean"]
-                        summed_mean_burden = (
-                            sum(source_burden_sums.values()) / len(barcodes))
-                        burden_error = abs(summed_mean_burden - mean_c)
-                        burden_status = (
-                            "PASS" if burden_error <= 1e-6 else "FAIL")
-                        diagnostic(
-                            library, biological_condition, item,
-                            f"exact_donor_burden_sum:{population}",
-                            burden_status, summed_mean_burden, mean_c,
-                            f"absolute_error={burden_error:.6g}",
-                        )
-                        if burden_status == "FAIL":
-                            four_arm_hard_failures.append(
-                                f"lib{library} {key} exact donor burden does "
-                                f"not sum to mean c for {population}")
-                        for source_label in sorted(source_burden_sums):
-                            mean_burden = (
-                                source_burden_sums[source_label] / len(barcodes))
-                            donor_burden_rows.append({
-                                "library": library,
-                                "condition": biological_condition,
-                                "series_key": key,
-                                "arm": item["arm"],
-                                "arm_key": arm_key,
-                                "assignment_basis": item["assignment_basis"],
-                                "roster_basis": item["roster_basis"],
-                                "population": population,
-                                "source_label": source_label,
-                                "n_cells": len(barcodes),
-                                "mean_scoring_profile_mass": (
-                                    source_mass_sums[source_label] /
-                                    len(barcodes)),
-                                "mean_exact_contam_burden": mean_burden,
-                                "fraction_of_mean_contam_burden": (
-                                    mean_burden / mean_c
-                                    if math.isfinite(mean_c) and mean_c > 0
-                                    else math.nan),
-                                "mean_total_contam_rate": mean_c,
-                            })
-
-                    # Per-receiver metrics make an unchanged identity such as
-                    # Chinobo-mCherry directly auditable across A/B/C/D.
-                    receiver_groups = {}
-                    for barcode in common:
-                        identity = input_map.get(barcode, "NA") or "NA"
-                        receiver_groups.setdefault(identity, set()).add(barcode)
-                    for identity, barcodes in sorted(receiver_groups.items()):
-                        summary = describe_values(
-                            rates[(key, library)][barcode]
-                            for barcode in barcodes)
-                        receiver_identity_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "series_key": key,
-                            "arm": item["arm"],
-                            "arm_key": arm_key,
-                            "assignment_basis": item["assignment_basis"],
-                            "roster_basis": item["roster_basis"],
-                            "receiver_identity": identity,
-                            **summary,
-                        })
-
-                    profile_diag_records, _ = read_tsv_records(
-                        f"{prefix}.profile_fit_diagnostics.tsv")
-                    if profile_diag_records:
-                        profile_diag = profile_diag_records[0]
-                        successful = finite_number(profile_diag.get(
-                            "multistart_successful_starts"))
-                        attempted = str(profile_diag.get(
-                            "multistart_attempted", "")).strip()
-                        nonunique = str(profile_diag.get(
-                            "profile_nonunique_flag", "")).strip()
-                        status = (
-                            "PASS" if attempted in {"1", "true", "True"}
-                            and math.isfinite(successful) and successful >= 1
-                            else "WARN")
-                        diagnostic(
-                            library, biological_condition, item,
-                            "profile_multistart", status,
-                            f"attempted={attempted};successful={successful};"
-                            f"nonunique={nonunique}",
-                            "attempted=1;successful>=1",
-                        )
-                    else:
-                        diagnostic(
-                            library, biological_condition, item,
-                            "profile_multistart", "WARN", "missing", "present",
-                        )
-                    model_records, model_fields = read_tsv_records(
-                        f"{prefix}.model_fit.tsv")
-                    model_metrics = {
-                        row.get("metric", ""): row.get("value", "")
-                        for row in model_records
-                    } if {"metric", "value"}.issubset(model_fields) else {}
-                    final_ll = finite_number(model_metrics.get("final_loglik"))
-                    ll_valid = str(model_metrics.get(
-                        "final_loglik_valid", "")).lower() == "true"
-                    diagnostic(
-                        library, biological_condition, item,
-                        "model_final_log_likelihood",
-                        "PASS" if ll_valid and math.isfinite(final_ll) else "WARN",
-                        final_ll, "finite with final_loglik_valid=true",
-                    )
-
-                # Planned pairwise contrasts use each pair's own fixed barcode
-                # intersection, then report the same predeclared strata.
-                for contrast_name, left_arm, right_arm in contrast_plan:
-                    left_key = arm_series.get((biological_condition, left_arm))
-                    right_key = arm_series.get((biological_condition, right_arm))
-                    if ((left_key, library) not in rates or
-                            (right_key, library) not in rates):
-                        continue
-                    left_rates = rates[(left_key, library)]
-                    right_rates = rates[(right_key, library)]
-                    pair_common = set(left_rates) & set(right_rates)
-                    contrast_populations = {
-                        "full_library": pair_common,
-                        **{
-                            stratum: {
-                                barcode for barcode in pair_common
-                                if scrutiny.get(barcode, {}).get("stratum")
-                                == stratum
-                            }
-                            for stratum in (
-                                "changed_target", "scrutinized_other",
-                                "background")
-                        },
-                    }
-                    for population, barcodes in contrast_populations.items():
-                        deltas = np.asarray([
-                            right_rates[barcode] - left_rates[barcode]
-                            for barcode in sorted(barcodes)
-                        ], dtype=float)
-                        contrast_rows.append({
-                            "library": library,
-                            "condition": biological_condition,
-                            "contrast": contrast_name,
-                            "left_arm": core.IDENTITY_AMBIENT_ARMS[left_arm]["arm"],
-                            "right_arm": core.IDENTITY_AMBIENT_ARMS[right_arm]["arm"],
-                            "left_arm_key": left_arm,
-                            "right_arm_key": right_arm,
-                            "population": population,
-                            "n_common": len(deltas),
-                            "mean_delta": (
-                                float(np.mean(deltas)) if len(deltas)
-                                else math.nan),
-                            "median_delta": (
-                                float(np.median(deltas)) if len(deltas)
-                                else math.nan),
-                            "median_absolute_delta": (
-                                float(np.median(np.abs(deltas))) if len(deltas)
-                                else math.nan),
-                            "fraction_lower_in_right_arm": (
-                                float(np.mean(deltas < 0)) if len(deltas)
-                                else math.nan),
-                        })
+                scrutiny = scrutiny_by_library[library]
+                groups = {"full_library": sorted(common)}
+                for stratum in ("changed_target", "scrutinized_other", "background"):
+                    groups[stratum] = [bc for bc in groups["full_library"] if scrutiny[bc]["stratum"] == stratum]
+                for item in available:
+                    key = (item["key"], library)
+                    meta = dict(library=library, condition=biological_condition,
+                                series_key=item["key"], arm=item["arm"], arm_key=item["arm_key"],
+                                assignment_basis=item["assignment_basis"], roster_basis=item["roster_basis"])
+                    profile = profile_details[key]
+                    contract = arm_contracts[key]
+                    fields = ("candidate_set", "plan_fingerprint", "assignment_path", "receiver_lines",
+                              "ambient_candidates", "scrutiny_cells", "context_path", "assignment_update_mode",
+                              "assignment_score_basis")
+                    contract_rows.append(dict(meta, **{f: contract[f] for f in fields},
+                                         n_expected_sources=len(read_identity_roster(contract["ambient_candidates"])),
+                                         n_observed_sources=len(profile["raw"]), missing_sources="NA",
+                                         unexpected_sources="NA", profile_raw_total=profile["raw_total"]))
+                    for label, value in sorted(profile["raw"].items()):
+                        profile_component_rows.append(dict(meta, source_label=label, raw_profile_value=value,
+                            normalized_profile_fraction=profile["normalized"][label],
+                            profile_concentration=profile["concentration"].get(label, math.nan),
+                            raw_profile_total=profile["raw_total"]))
+                    input_map, final_map = input_assignments[key], final_assignments[key]
+                    switch_summary_rows.append(dict(
+                        **{k: v for k,v in meta.items() if k != "roster_basis"}, n_input=len(input_map),
+                        n_final=len(final_map), n_union=len(set(input_map) | set(final_map)),
+                        n_input_vs_planned_mismatch=0, n_missing_planned_identity=0,
+                        n_final_vs_input_switch=0, frozen_assignment_invariant="PASS"))
+                    for name, cells in groups.items():
+                        reconciliation_rate_rows.append(dict(meta, population=name,
+                            population_kind="full_library" if name=="full_library" else "scrutiny_stratum",
+                            **describe_values(rates[key][bc] for bc in cells)))
+                    receivers = {}
+                    for bc in sorted(common):
+                        receivers.setdefault(input_map[bc], []).append(rates[key][bc])
+                    for identity, values in sorted(receivers.items()):
+                        receiver_identity_rows.append(dict(meta, receiver_identity=identity, **describe_values(values)))
 
         def iter_assignment_switch_audit():
             """Regenerate cell rows lazily to keep 40-library memory bounded."""
@@ -1856,32 +1407,6 @@ def ambient_run_python_plot_worker(spec_path):
                                 "final_missing": int(not final_identity),
                             }
 
-        def iter_planned_contrast_cells():
-            """Yield paired-cell contrast rows without retaining row dicts."""
-            for biological_condition in biological_conditions:
-                for library in libraries:
-                    scrutiny = scrutiny_by_library.get(library, {})
-                    for contrast_name, left_arm, right_arm in contrast_plan:
-                        left_key = arm_series.get(
-                            (biological_condition, left_arm))
-                        right_key = arm_series.get(
-                            (biological_condition, right_arm))
-                        left_rates = rates.get((left_key, library), {})
-                        right_rates = rates.get((right_key, library), {})
-                        for barcode in sorted(set(left_rates) & set(right_rates)):
-                            yield {
-                                "library": library,
-                                "condition": biological_condition,
-                                "contrast": contrast_name,
-                                "barcode": barcode,
-                                "stratum": scrutiny.get(
-                                    barcode, {}).get("stratum", "unmapped"),
-                                "left_rate": left_rates[barcode],
-                                "right_rate": right_rates[barcode],
-                                "right_minus_left": (
-                                    right_rates[barcode] - left_rates[barcode]),
-                            }
-
         core._ambient_atomic_tsv(
             data_dir / "reconciliation_arm_contracts.tsv",
             ["library", "condition", "series_key", "arm", "arm_key",
@@ -1918,29 +1443,6 @@ def ambient_run_python_plot_worker(spec_path):
             profile_component_rows,
         )
         core._ambient_atomic_tsv(
-            data_dir / "reconciliation_exact_donor_burden.tsv",
-            ["library", "condition", "series_key", "arm", "arm_key",
-             "assignment_basis", "roster_basis", "population",
-             "source_label", "n_cells", "mean_scoring_profile_mass",
-             "mean_exact_contam_burden", "fraction_of_mean_contam_burden",
-             "mean_total_contam_rate"],
-            donor_burden_rows,
-        )
-        core._ambient_atomic_tsv(
-            data_dir / "reconciliation_planned_contrasts.tsv",
-            ["library", "condition", "contrast", "left_arm", "right_arm",
-             "left_arm_key", "right_arm_key", "population", "n_common",
-             "mean_delta", "median_delta", "median_absolute_delta",
-             "fraction_lower_in_right_arm"],
-            contrast_rows,
-        )
-        core._ambient_atomic_tsv(
-            data_dir / "reconciliation_planned_contrast_cells.tsv",
-            ["library", "condition", "contrast", "barcode", "stratum",
-             "left_rate", "right_rate", "right_minus_left"],
-            iter_planned_contrast_cells(),
-        )
-        core._ambient_atomic_tsv(
             data_dir / "reconciliation_assignment_switch_audit.tsv",
             ["library", "condition", "series_key", "arm", "arm_key",
              "barcode", "stratum", "planned_identity", "input_identity",
@@ -1956,13 +1458,6 @@ def ambient_run_python_plot_worker(spec_path):
              "n_final_vs_input_switch", "frozen_assignment_invariant"],
             switch_summary_rows,
         )
-        core._ambient_atomic_tsv(
-            data_dir / "reconciliation_diagnostics.tsv",
-            ["library", "condition", "arm", "arm_key", "check", "status",
-             "observed", "expected", "details"],
-            diagnostic_rows,
-        )
-
     # Paired descriptive deltas are produced only when the caller selected
     # multiple conditions.  No baseline is added implicitly.
     if len(conditions) > 1 and not four_arm_mode:
@@ -2272,12 +1767,26 @@ def ambient_run_python_plot_worker(spec_path):
             save_figure(
                 fig, overview_dir / "identity_reconciliation_rate_changes")
 
+    # The overlay and transposed panels use the same full-library curves.
+    # Retain only their small plotting arrays, not another copy of cell data.
+    kde_curves = {}
+
     def draw_kde(
-            ax, values, color, linewidth=1.4, label=None, linestyle="-"):
+            ax, values, color, linewidth=1.4, label=None, linestyle="-",
+            cache_key=None):
+        if cache_key is not None and cache_key in kde_curves:
+            curve = kde_curves[cache_key]
+            if curve is None:
+                return False
+            ax.plot(*curve, color=color, linewidth=linewidth,
+                    label=label, linestyle=linestyle)
+            return True
         # dict_values is iterable but NumPy does not coerce it directly.
         values = np.asarray(list(values), dtype=float)
         values = values[np.isfinite(values)]
         if len(values) < 20:
+            if cache_key is not None:
+                kde_curves[cache_key] = None
             return False
         grid = np.linspace(0, 1, 400)
         try:
@@ -2286,6 +1795,7 @@ def ambient_run_python_plot_worker(spec_path):
                 grid, density, color=color, linewidth=linewidth,
                 label=label, linestyle=linestyle,
             )
+            curve = (grid, density)
         except Exception:
             hist, edges = np.histogram(values, bins=40, range=(0, 1), density=True)
             centers = 0.5 * (edges[:-1] + edges[1:])
@@ -2293,6 +1803,9 @@ def ambient_run_python_plot_worker(spec_path):
                 centers, hist, color=color, linewidth=linewidth,
                 label=label, linestyle=linestyle,
             )
+            curve = (centers, hist)
+        if cache_key is not None:
+            kde_curves[cache_key] = curve
         return True
 
     # One readable small-multiple overlay shows every explicitly selected
@@ -2327,6 +1840,7 @@ def ambient_run_python_plot_worker(spec_path):
                 ax, values.values(), condition_colors[condition],
                 label=condition_labels[condition],
                 linestyle=condition_linestyles[condition],
+                cache_key=None if four_arm_mode else key,
             ):
                 plotted += 1
         ax.set_xlim(0, 1)
@@ -2643,13 +2157,15 @@ def ambient_run_python_plot_worker(spec_path):
             draw_kde(
                 ax, values, condition_colors[condition], linewidth=1.5,
                 linestyle=condition_linestyles[condition],
+                cache_key=(condition, library),
             )
             ax.set_xlim(0, 1)
             ax.set_yticks([])
             ax.set_xticks([0, 0.25, 0.5, 0.75, 1.0])
             ax.tick_params(axis="x", labelsize=6)
             ax.grid(axis="x", alpha=0.15)
-            ax.set_title(f"lib{library} | n={len(values):,} | med={np.median(values):.3f}", fontsize=7.5)
+            median = f"{np.median(values):.3f}" if values.size else "NA"
+            ax.set_title(f"lib{library} | n={len(values):,} | med={median}", fontsize=7.5)
             if panel % ncols == 0:
                 ax.set_ylabel("Density", fontsize=7)
         for panel in range(len(available), nrows * ncols):
@@ -3194,7 +2710,7 @@ def ambient_run_python_plot_worker(spec_path):
 
     # Combine per-task contam.R status without making R plots a gate for Python.
     status_rows = []
-    for status_path in sorted((plot_root / "contam_r" / "status").glob("*.tsv")):
+    for status_path in sorted((Path(spec["plot_root"]) / "contam_r" / "status").glob("*.tsv")):
         with status_path.open("r", encoding="utf-8", errors="replace", newline="") as handle:
             for row in csv.DictReader(handle, delimiter="\t"):
                 try:
@@ -3222,37 +2738,254 @@ def ambient_run_python_plot_worker(spec_path):
         ["path"],
         ({"path": path} for path in sorted(generated)),
     )
-    if four_arm_mode and four_arm_hard_failures:
-        unique_failures = core._ambient_unique(four_arm_hard_failures)
-        raise RuntimeError(
-            "four-arm AMBIENT_PLOTS validation failed: "
-            + "; ".join(unique_failures[:12])
-            + (f"; plus {len(unique_failures) - 12} more"
-               if len(unique_failures) > 12 else "")
-        )
     print(f"AMBIENT_PLOTS wrote {len(generated)} figure files under {plot_root}")
+
+
+def render_completed(args, libraries, conditions, staging_dir, *, receipt=None):
+    """Render the selected run's fitted contamination profiles and saved comparisons."""
+    from copy import copy
+    from identity_release_receipts import _verify_files
+
+    staging_dir = Path(staging_dir)
+    ambient = Path(args.ambient_plot_root)
+    receipt = receipt or {}
+    branches = receipt.get("source", {}).get("branches", {})
+    libraries = sorted(map(int, libraries))
+    conditions = [c["abbrev"] if isinstance(c, dict) else c for c in conditions]
+    images = []
+    groups = {}
+    legacy_roots = set()
+    identity_reports = set()
+
+    def add_group(public, members, names, sources, *, candidate_set=None, reference=None, numerical=None, requested=False):
+        if public in groups:
+            return
+        if not members or (not requested and not set(names) <= set(conditions)):
+            return
+        groups[public] = (members, names, sources, candidate_set, reference, numerical)
+
+    # Previously requested descriptive comparisons have their own selection/label,
+    # condition order and reference. Only the selected run and canonical report roots apply.
+    for marker in sorted(ambient.glob("*/data/ambient_plot_worker_spec.json")):
+        saved = _numeric_spec(marker)
+        if (saved.get("comparison_mode") == core.IDENTITY_AMBIENT_SELECTOR
+                or Path(saved["aggregate_root"]) != Path(core.AGGREGATE_ROOT)
+                or Path(saved["mapping_root"]) != Path(core.get_demux_mapping_root())
+                or Path(saved["plot_root"]) != marker.parents[1]):
+            continue
+        members = sorted(set(libraries).intersection(saved["libraries"]))
+        reference = next((s["condition"] for s in saved["series"] if s["key"] == saved.get("reference_condition")), None)
+        add_group(marker.parents[1], members, saved["conditions"], saved["assignment_sources"], reference=reference)
+
+    # CONTAM can be complete even when the optional reports have never run.
+    selection = copy(args)
+    sources = core.resolve_contam_assignment_sources(args.contam_assignment_source)
+    if args.contam_assignment_source == core.IDENTITY_AMBIENT_SELECTOR:
+        selection.contam_assignment_source = "demux"
+        selection.ambient_plot_label = None
+        sources = ["demux"]
+    for start in range(0, len(conditions), 8):
+        names = conditions[start:start + 8]
+        public = Path(core.get_ambient_plot_run_dir(selection, [{"abbrev": n} for n in names]))
+        groups.pop(public, None)
+        if selection.contam_assignment_source == args.contam_assignment_source:
+            legacy_roots.add(public)
+        add_group(public, libraries, names, sources, reference=(
+            args.ambient_reference_condition if args.ambient_reference_condition in names else None))
+
+    # The release identifies the frozen measurements actually used. A numerical-only
+    # run may have never produced any report, worker manifest or R images here.
+    four = branches.get("four_arm", {})
+    stamps = receipt.get("branch_stamps", {}).get("four_arm", {})
+    markers = [Path(p) for p in four if Path(p).name == _NUMERIC_RECEIPT]
+    if four and len(markers) != 1:
+        raise ValueError("The published four-arm branch does not identify its numerical receipt")
+    if not receipt:
+        markers = sorted(ambient.glob("*/identity_evidence/data/" + _NUMERIC_RECEIPT))
+    for marker in markers:
+        if four:
+            _verify_files({str(marker): four[str(marker)]}, marker, stamps.get("members"))
+        record = _numeric_spec(marker)
+        numerical = marker.resolve(strict=True).parent
+        # Capture generations have a different nesting depth. The public plot root is
+        # identified by the identity_evidence owner, never by a recency heuristic.
+        owner = next((p.parent for p in marker.parents if p.name == "identity_evidence"), None)
+        if owner is None:
+            raise ValueError(f"Cannot locate the run's four-arm report directory for {marker}")
+        owner = ambient / owner.name
+        names = core._ambient_unique(k.rsplit("__", 1)[0] for k in record["series_keys"])
+        members = sorted(set(libraries).intersection(record["libraries"]))
+        requested_report = (getattr(args, "identity_ambient_reports", False)
+                            and names == [core.AMBIENT_PLOT_DEFAULT_CONDITION]
+                            and record["candidate_set"] == "applied"
+                            and set(members) == set(record["libraries"]))
+        use_requested_label = (args.contam_assignment_source == core.IDENTITY_AMBIENT_SELECTOR
+                               and set(names) == set(conditions))
+        if requested_report or use_requested_label:
+            report_args = copy(args)
+            report_args.contam_assignment_source = core.IDENTITY_AMBIENT_SELECTOR
+            report_args.reconciliation_candidate_set = record["candidate_set"]
+            owner = Path(core.get_ambient_plot_run_dir(report_args, [{"abbrev": n} for n in names]))
+            if requested_report:
+                identity_reports.add(owner)
+            if use_requested_label and set(members) == set(record["libraries"]):
+                legacy_roots.add(owner)
+        add_group(owner, members, names, list(core.IDENTITY_AMBIENT_ARM_ORDER),
+                  candidate_set=record["candidate_set"], numerical=numerical, requested=requested_report)
+
+    for index, (public, group) in enumerate(groups.items(), 1):
+        members, names, sources, candidate_set, reference, numerical = group
+        if not numerical and not any(
+                all(p.is_file() and p.stat().st_size for p in (Path(prefix + ".contam_rate"), Path(prefix + ".contam_prof")))
+                for n in members for name in names for source in sources
+                for prefix in core.ambient_condition_prefix_candidates(core.get_demux_mapping_root(), n, name, source)):
+            print(f"Skipping ambient plots for {public.name}: no completed fits.", flush=True)
+            continue
+        identity_report = public in identity_reports
+        legacy = identity_report or (getattr(args, "_publish_ambient_tables", False) and public in legacy_roots)
+        if set(libraries) != set(map(int, core.ALL_LIBRARIES)):
+            # Explicitly requested legacy reports retain their native output directory
+            # when it belongs to this same four-arm phase and capture selection.
+            previous_spec = public / "data/ambient_plot_worker_spec.json"
+            same_report = identity_report and (not previous_spec.is_file() or
+                          set(_numeric_spec(previous_spec)["libraries"]) == set(members))
+            if not same_report:
+                public = public / ("subset_" + "_".join(f"lib{n}" for n in libraries))
+        workspace = staging_dir / str(index)
+        images.extend(_render_completed_group(args, public, workspace, members, names, sources,
+                                              candidate_set, reference, numerical, stamps, legacy, identity_report))
+    controlled_stamps = receipt.get("branch_stamps", {}).get("controlled", {}).get("members")
+    images.extend(render_completed_comparisons(core, args, libraries, conditions, branches,
+                                               staging_dir / "comparisons", stamps=controlled_stamps))
+    return images
+
+
+def _render_completed_group(args, public, workspace, libraries, conditions, sources, candidate_set,
+                            reference, numerical, stamps, legacy, identity_report):
+    from concurrent.futures import ThreadPoolExecutor
+    import subprocess
+    from identity_release_receipts import _verify_files
+
+    workspace.mkdir(parents=True, exist_ok=True)
+    out = public if legacy else workspace / "report"
+    numerical_root = next((str(p.parent) for p in numerical.parents if p.name == "identity_evidence"), None) if numerical else None
+    bundle = core.ambient_generate_plot_job_bundle(
+        orchestrator_path=core.__file__, mapping_root=core.get_demux_mapping_root(),
+        aggregate_root=core.AGGREGATE_ROOT, plot_root=str(out), libraries=libraries, conditions=conditions,
+        assignment_sources=sources, script_dir=str(workspace), log_dir=str(workspace / "logs"),
+        partition=core.SLURM_PARTITION, deployed_contam_r=core.resolve_contam_r_script(),
+        reference_condition=reference, identity_ambient_candidate_set=candidate_set, describe=True,
+        identity_evidence=identity_report, numerical_plot_root=numerical_root)
+    spec = bundle["worker_spec"]
+    if numerical:
+        marker = numerical / _NUMERIC_RECEIPT
+        record = _numeric_spec(marker)
+        # Check only the measured/report tables the plots read. Raw alignment and
+        # pileup inputs are outside the render path.
+        used = {}
+        for library in libraries:
+            if record["plan_fingerprints"][str(library)] != spec["identity_arm_applicability"][str(library)]["plan_fingerprint"]:
+                raise ValueError(f"Four-arm plotting context changed since {marker}: lib{library}")
+            for fit in spec["identity_arm_fit_specs"][str(library)].values():
+                prefix = fit["outputs"][".contam_rate"].removesuffix(".contam_rate")
+                for suffix in (".assignments", ".decontam.assignments", ".contam_prof", ".contam_rate",
+                               ".identity_ambient_arm.tsv", ".cell_source_profile.tsv"):
+                    p = prefix + suffix
+                    used[p] = record["source_files"][p]
+                for field in ("scrutiny_cells", "receiver_lines", "ambient_candidates", "context_path"):
+                    p = fit["annotation"][field]
+                    used[p] = record["source_files"][p]
+                for suffix in (".geometry_gate_audit.tsv", ".contam_diagnostics.tsv", ".species_prof"):
+                    p = prefix + suffix
+                    if p in record["source_files"]:
+                        used[p] = record["source_files"][p]
+        _verify_files(used, marker, stamps.get("sources"))
+        _verify_files({str(numerical / name): sha for name, sha in record["outputs"].items()},
+                      marker, stamps.get("outputs"))
+
+    tasks = bundle["materialize"]()
+    print(f"Rendering {public}: {len(libraries)} libraries, {bundle['n_r_tasks']} contamination panels.", flush=True)
+    # R tasks use the same sidecar checks, renderer and status reports as a regular
+    # array element; these are ordinary processes inside the terminal graphics job.
+    rows = list(map(str, range(1, bundle["n_r_tasks"] + 1)))
+    workers = min(len(rows), int(os.environ.get("SLURM_CPUS_PER_TASK") or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        renders = [pool.submit(subprocess.run, ["bash", tasks["r_sbatch"], *rows[i::workers]], check=True)
+                   for i in range(workers)]
+        for render in renders:
+            render.result()
+    if legacy and not numerical:
+        subprocess.run(["bash", tasks["aggregate_sbatch"]], check=True)
+    elif legacy:
+        ambient_run_python_plot_worker(tasks["worker_spec"], pinned_generation=numerical)
+    else:
+        _build_ambient_outputs(tasks["worker_spec"], pinned_data=numerical)
+
+    with (out / "data/plot_manifest.tsv").open() as handle:
+        relative = []
+        for row in csv.DictReader(handle, delimiter="\t"):
+            source = Path(row["path"])
+            report = (out / "current_report").resolve() if legacy and numerical else out
+            relative.append(source.relative_to(report))
+    for row in bundle["report_rows"]:
+        status = out / "contam_r/status" / f"{row['condition_slug']}.lib{row['library']}.tsv"
+        with status.open() as handle:
+            state, = csv.DictReader(handle, delimiter="\t")
+        if state["status"] == "PASS":
+            relative.extend(Path(row["output_prefix"] + suffix).relative_to(out)
+                            for suffix in (".contam.pdf", ".contam.png"))
+        elif state["status"] != "SKIP":
+            raise ValueError(f"Incomplete contamination report: {status}")
+    images = []
+    for rel in relative:
+        source = out / rel
+        if legacy:
+            source = workspace / "images" / rel
+            source.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(out / rel, source)
+        images.append((source, public / rel))
+    return images
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--spec', required=True, help='Existing ambient worker JSON specification')
     parser.add_argument('--run-parameters', help='Run-default profile; otherwise inherit the orchestrator profile')
+    parser.add_argument('--numeric-only', action='store_true',
+                        help='Publish validated numerical four-arm identity evidence')
+    parser.add_argument('--numeric-view', help='Pin the validated tables for one finalizer dispatch')
     args = parser.parse_args()
+    if args.numeric_view and not args.numeric_only:
+        parser.error('--numeric-view requires --numeric-only')
     if args.run_parameters:
         os.environ['CELLBOUNCER_RUN_PARAMETERS'] = os.path.abspath(args.run_parameters)
+    spec = _numeric_spec(args.spec)
+    roots = []
+    profile = os.environ.get("CELLBOUNCER_RUN_PARAMETERS")
+    if profile:
+        with open(profile, encoding="utf-8") as handle:
+            configured = json.load(handle).get("project", {}).get("SOFTWARE_BIN")
+        if configured:
+            roots.append(Path(configured))
+    if spec.get("software_bin"):
+        roots.insert(0, Path(spec["software_bin"]))
     package_root = Path(__file__).resolve().parent.parent
-    script_roots = (package_root / 'bin', package_root / 'scripts')
-    for script_root in script_roots:
-        if (script_root / 'orchestrate_tetraploid.py').is_file():
+    roots.extend((package_root / "bin", package_root / "scripts"))
+    for script_root in roots:
+        if (script_root / "orchestrate_tetraploid_swap.py").is_file():
             sys.path.insert(0, str(script_root))
             break
     else:
-        parser.error('matching orchestrate_tetraploid.py was not found in sibling bin/ or scripts/')
-    import orchestrate_tetraploid as context
+        parser.error("cannot locate orchestrate_tetraploid_swap.py in configured SOFTWARE_BIN or the source checkout")
+    import orchestrate_tetraploid_swap as context
     bind_context(context)
     with open(args.spec, encoding='utf-8') as handle:
         kind = str(json.load(handle).get('worker_kind', 'ambient_plots'))
-    if kind == 'ambient_validation':
+    if args.numeric_only:
+        if kind != 'ambient_plots':
+            parser.error('--numeric-only requires a four-arm ambient plot specification')
+        ambient_run_numeric_worker(args.spec, view_root=args.numeric_view)
+    elif kind == 'ambient_validation':
         ambient_validation_worker(args.spec)
     else:
         ambient_run_python_plot_worker(args.spec)
