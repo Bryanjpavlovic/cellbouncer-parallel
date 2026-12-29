@@ -14,6 +14,7 @@ HTSLIB_RPATH_FLAG = -Wl,-rpath,$(HTSLIB_LIB)
 CPU_ARCH ?= znver3
 CPU_TUNE ?= znver3
 ARCHFLAGS ?= -march=$(CPU_ARCH) -mtune=$(CPU_TUNE)
+# LTO shares make's jobserver through the + prefixed link recipes below.
 PANEL_RUNTIME_FLAGS ?= -flto=auto -fno-semantic-interposition
 
 BC_LENX2 = 32
@@ -66,16 +67,17 @@ OPTIMML_SOURCE_FILES = $(shell find dependencies/optimML -type f \
     -not -path '*/build/*' -not -path '*/lib/*' 2>/dev/null)
 
 # Executables installed for orchestrated production stages.
-ORCHESTRATOR_BINS = demux_parallel atac_fragment_evidence vcf_loader_daemon tet_ambient_profile \
+ORCHESTRATOR_BINS = demux_parallel atac_fragment_evidence atac_ambient_model vcf_loader_daemon tet_ambient_profile \
                     tet_contam_estimate legacy2c_contam_estimate \
                     tetra_score_calls tetra_refine mt_identity_score \
-                    bam_window_coverage downsample_vcf_parallel
+                    bam_window_coverage downsample_vcf_parallel atac_rna_cb_split atac_bam_verify
 AUX_ROOT_BINS = demux_mt demux_species demux_tags doublet_dragon bulkprops \
                 bam_ram_host_daemon genotype_scrub_bam snps_per_read
-# Include stale root build products for tools now owned by tet-mito.
+# Include retired tools now owned by tet-mito or align_pipelines.
 DEPRECATED_BINS = demux_vcf quant_contam quant3_contam quant3_contam_ap \
                   quant3_contam_empty_drops downsample_vcf \
-                  mt_fusion_ratio mt_molecule_extract libmt_nuclear_bridge.so
+                  mt_fusion_ratio mt_molecule_extract libmt_nuclear_bridge.so \
+                  atac_fq_preprocess split_read_files
 UTIL_BINS = utils/refine_vcf utils/bam_indiv_rg utils/bam_split_bcs \
             utils/bam_cb_cache_extract utils/combine_species_counts \
             utils/composite_bam2counts \
@@ -88,15 +90,88 @@ ifneq ($(and $(wildcard src/FASTK/libfastk.c),$(wildcard src/FASTK/libfastk.h)),
 UTIL_BINS += utils/get_unique_kmers
 endif
 
+# Explicit inventories preserve sibling imports without exposing modules as commands.
+RUNTIME_COMMANDS = $(addprefix scripts/, \
+    ambient_fit_receipt.py analyze_unexpected_component_nn.py atac_ambient.py \
+    atac_joint_pileup.py atac_mate_inputs.py atac_posthoc.py \
+    atac_refresh.py atac_secondary_input.py build_interindividual_union.py \
+    controlled_ambient_evidence.py droplet_cohort.py droplet_evidence.py \
+    final_identity_assessment.py four_arm_evidence.py geometry_gated_contam_estimate.py \
+    hybrid_posthoc_reconcile.py identity_candidate_axis_aggregate.py identity_job_contracts.py \
+    identity_occupancy_audit.py identity_reconciliation.py identity_replay_only.py \
+    identity_tail_receipts.py identity_targeted_donor_scores.py joint_atac_rna.py \
+    legacy_orchestrator.py orchestrate_atac_rna_cb_split.py orchestrate_doublet.py \
+    orchestrate_joint_atac_rna.py orchestrate_tetraploid.py orchestrate_tetraploid_swap.py \
+    orchestrate_vcf_panel_build.py prepare_scenicplus_rna.py refresh_identity_ploidy.py \
+    run_ploidy_nn_inference.py run_tetra_refine_for_library.py selection_audit_compare.py \
+    swap_audit_aggregate.py swap_audit_prepare.py swap_audit_summarize.py \
+    tet_ambient_identifiability_preflight.py tetra_fusebox_metadata.py validate_identity_reconciliation.py)
+
+RUNTIME_MODULES = $(addprefix scripts/, \
+    atac_binary_provenance.py droplet_evidence_background.py droplet_evidence_scores.py \
+    droplet_inputs.py droplet_rna.py evidence_files.py \
+    identity_assay_evidence.py identity_chain_timing.py identity_copy_controls.py \
+    identity_direct_comparison.py identity_file_checks.py identity_initial_mt.py \
+    identity_initial_rules.py identity_measured_endpoint.py identity_parent_import.py \
+    identity_parent_measurements.py identity_parent_scores.py identity_plan_inputs.py \
+    identity_plan_preview.py identity_ploidy_candidates.py identity_reconciliation_common.py \
+    identity_release_receipts.py identity_release_replay.py identity_replay_comparisons.py \
+    identity_replay_context.py identity_replay_pipeline.py identity_replay_proposals.py \
+    identity_saved_sources.py identity_session_tasks.py identity_submission.py \
+    identity_targeted_requests.py identity_workload.py mt_pairwise_contract.py \
+    occupancy_cassette_support.py occupancy_culture_composition.py occupancy_culture_source.py \
+    occupancy_cultures.py occupancy_diploid_origin.py occupancy_empirical.py \
+    occupancy_origin_cohort.py occupancy_origin_evidence.py occupancy_population.py \
+    occupancy_reconcile_io.py orchestrator_full_inputs.py orchestrator_jobs.py \
+    orchestrator_workers.py pipeline_figures.py ploidy_nn_input.py \
+    ploidy_refresh_assessment.py ploidy_refresh_coverage.py reconcile_run_reuse.py \
+    run_parameters.py swap_audit_lib.py)
+
+EXPERIMENT_COMMANDS = $(addprefix scripts/, \
+    joint_doublet_no_rescore.py joint_doublet_validation.py)
+
+EXPERIMENT_MODULES = $(addprefix scripts/, \
+    joint_doublet_runtime.py)
+
+RUNTIME_PARAMETERS = Run_Parameters/tetraploid_defaults.json Run_Parameters/legacy_workflow_defaults.json
+EXPERIMENT_PARAMETERS = Run_Parameters/joint_doublet_experiment.json
+RUNTIME_SCRIPTS = $(RUNTIME_COMMANDS) $(RUNTIME_MODULES) $(EXPERIMENT_COMMANDS) $(EXPERIMENT_MODULES)
+
 all: dependencies orchestrator_tools auxiliary_tools utilities
 
 ORCHESTRATOR_LIBS =
 
+# Track executable timestamps at their actual build destination.
+BIN_TARGETS = $(addprefix bin/,$(ORCHESTRATOR_BINS) $(AUX_ROOT_BINS)) \
+              $(patsubst utils/%,bin/%,$(UTIL_BINS))
+
+$(ORCHESTRATOR_BINS) $(AUX_ROOT_BINS): %: bin/%
+$(sort $(UTIL_BINS) utils/get_unique_kmers): utils/%: bin/%
+
+$(sort $(BIN_TARGETS) bin/get_unique_kmers bin/test_ambient_math): | bin
+
+bin:
+	mkdir -p $@
+
 orchestrator_tools: $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS)
 
-atac_fragment_evidence: src/atac_fragment_evidence.cpp
-	$(COMP) -O3 -std=c++11 $(ARCHFLAGS) -I$(HTSLIB_INCLUDE) $< -o $@ \
+bin/atac_fragment_evidence: src/atac_fragment_evidence.cpp src/atac_template.hpp
+	$(COMP) -O3 -std=c++17 $(ARCHFLAGS) -I$(HTSLIB_INCLUDE) $< -o $@ \
 	    -L$(HTSLIB_LIB) $(HTSLIB_RPATH_FLAG) -lhts -lz -lpthread
+
+bin/atac_rna_cb_split: src/atac_rna_cb_split.cpp src/split_checkpoint.hpp src/atac_template.hpp
+	$(COMP) -std=c++17 -O3 -DNDEBUG $(ARCHFLAGS) -Wall -Wextra -pthread $(CXXIFLAGS) \
+	    $< -o $@ $(LFLAGS) -lhts -lz
+
+bin/atac_bam_verify: src/atac_bam_verify.cpp src/atac_bam_digest.hpp src/atac_template.hpp
+	$(COMP) -std=c++17 -O3 $(ARCHFLAGS) $(CXXIFLAGS) $< -o $@ $(LFLAGS) -lhts -lz -pthread
+
+bin/atac_ambient_model: src/atac_ambient_model.cpp src/ambient_selected_profile.h src/identity_file_sha256.h
+	$(COMP) -O3 -std=c++11 $(ARCHFLAGS) -fopenmp $< -o $@
+
+.PHONY: test_atac_cell_memory
+test_atac_cell_memory: bin/atac_ambient_model
+	python3 -B tests/test_atac_fit_cell_memory.py ./bin/atac_ambient_model --deep
 
 auxiliary_tools: $(AUX_ROOT_BINS)
 utilities: $(UTIL_BINS)
@@ -130,69 +205,72 @@ check_required_ambient_source:
 # Orchestrator-facing executables
 # -----------------------------------------------------------------------------
 
-demux_parallel: src/demux_parallel.cpp src/io.h src/vcf_hts.h src/genotype_llr.h \
+bin/demux_parallel: src/demux_parallel.cpp src/atac_template.hpp src/io.h src/vcf_hts.h src/genotype_llr.h \
     build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
     $(DEPS) $(HTSWRAPPER_HEADER_STAMP)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
 	    build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
 	    src/demux_parallel.cpp -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-vcf_loader_daemon: src/vcf_loader_daemon.cpp src/vcf_hts.h \
+bin/vcf_loader_daemon: src/vcf_loader_daemon.cpp src/vcf_hts.h \
     build/common_parallel.o build/vcf_hts.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
 	    build/common_parallel.o build/vcf_hts.o src/vcf_loader_daemon.cpp \
 	    -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-build/ambient_rna_three_ap_tet.o: check_required_ambient_source \
-    src/ambient_rna_three_ap.cpp src/ambient_rna_three_ap.h src/genotype_llr.h \
-    src/common.h $(DEPS) | $(BUILD_DIR_STAMP)
+build/ambient_rna_three_ap_tet.o: src/ambient_rna_three_ap.cpp \
+    src/ambient_rna_three_ap.h src/genotype_llr.h src/common.h $(DEPS) \
+    $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP) check_required_ambient_source
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_TET) -g \
 	    src/ambient_rna_three_ap.cpp -c -o $@
 
-tet_ambient_profile: src/tet_ambient_profile.cpp src/ambient_rna_three_ap.h src/io.h \
+bin/tet_ambient_profile: src/tet_ambient_profile.cpp src/ambient_rna_three_ap.h src/io.h \
     build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
     build/ambient_rna_three_ap_tet.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
 	    build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
 	    build/ambient_rna_three_ap_tet.o src/tet_ambient_profile.cpp \
 	    -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-tet_contam_estimate: src/tet_contam_estimate.cpp src/ambient_rna_three_ap.h \
+bin/tet_contam_estimate: src/tet_contam_estimate.cpp src/identity_file_sha256.h src/identity_capture_keys.h src/ambient_rna_three_ap.h src/ambient_selected_profile.h \
     src/ambient_rna_gex.h src/io.h build/common_parallel.o build/io_parallel.o \
     build/vcf_hts.o build/genotype_llr.o build/ambient_rna_three_ap_tet.o \
     build/ambient_rna_gex.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
 	    build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
 	    build/ambient_rna_three_ap_tet.o build/ambient_rna_gex.o \
 	    src/tet_contam_estimate.cpp -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
 build/legacy2c_model.o: src/legacy2c_model.cpp src/legacy2c_model.h \
-    src/genotype_llr.h src/common.h $(DEPS) | $(BUILD_DIR_STAMP)
+    src/genotype_llr.h src/common.h $(DEPS) $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g src/legacy2c_model.cpp -c -o $@
 
-legacy2c_contam_estimate: src/legacy2c_contam_estimate.cpp src/legacy2c_model.h src/io.h \
+bin/legacy2c_contam_estimate: src/legacy2c_contam_estimate.cpp src/legacy2c_model.h src/io.h \
     build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
     build/legacy2c_model.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g \
 	    build/common_parallel.o build/io_parallel.o build/vcf_hts.o build/genotype_llr.o \
 	    build/legacy2c_model.o src/legacy2c_contam_estimate.cpp \
 	    -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-tetra_refine: src/tetra_refine.cpp lib/libhtswrapper.a
+bin/tetra_refine: src/tetra_refine.cpp lib/libhtswrapper.a $(HTSWRAPPER_HEADER_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) -O3 src/tetra_refine.cpp \
 	    -o $@ $(LFLAGS) lib/libhtswrapper.a -lz
 
-tetra_score_calls: src/tetra_score_calls.cpp lib/libhtswrapper.a
+bin/tetra_score_calls: src/tetra_score_calls.cpp src/identity_file_sha256.h src/identity_capture_keys.h src/final_call_axis.h \
+    src/final_call_dictionary.h src/final_call_evidence.h \
+    src/joint_doublet_bounded.h src/ambient_selected_profile.h \
+    lib/libhtswrapper.a $(HTSWRAPPER_HEADER_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_TET) -g src/tetra_score_calls.cpp \
 	    -o $@ $(LFLAGS_TET) lib/libhtswrapper.a -lz
 
-bam_window_coverage: src/bam_window_coverage.cpp
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) $(PANEL_RUNTIME_FLAGS) src/bam_window_coverage.cpp \
+bin/bam_window_coverage: src/bam_window_coverage.cpp src/atac_template.hpp
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) $(PANEL_RUNTIME_FLAGS) src/bam_window_coverage.cpp \
 	    -o $@ $(LFLAGS) $(DEPS_MT)
 
-downsample_vcf_parallel: src/downsample_vcf_parallel.cpp \
+bin/downsample_vcf_parallel: src/downsample_vcf_parallel.cpp \
     src/downsample_vcf_parallel.h build/common_parallel.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g build/common_parallel.o \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g build/common_parallel.o \
 	    src/downsample_vcf_parallel.cpp -o $@ \
 	    $(PANEL_RUNTIME_FLAGS) $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
@@ -216,47 +294,47 @@ quant3_contam_empty_drops: tet_ambient_profile
 # Retained auxiliary tools, all linked through the unified modules where relevant
 # -----------------------------------------------------------------------------
 
-demux_mt: src/demux_mt.cpp src/genotype_llr.h build/common_parallel.o \
+bin/demux_mt: src/demux_mt.cpp src/genotype_llr.h build/common_parallel.o \
     build/vcf_hts.o build/genotype_llr.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -D MAX_SITES=$(MAX_SITES) \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -D MAX_SITES=$(MAX_SITES) \
 	    build/common_parallel.o build/vcf_hts.o build/genotype_llr.o src/demux_mt.cpp \
 	    -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-demux_species: src/demux_species.cpp build/common.o build/demux_species_io.o \
+bin/demux_species: src/demux_species.cpp build/common.o build/demux_species_io.o \
     build/species_kmers.o build/reads_demux.o $(DEPS)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) -O3 -g build/common.o \
 	    build/demux_species_io.o build/species_kmers.o build/reads_demux.o \
 	    src/demux_species.cpp $(LFLAGS) $(DEPS) -pthread -o $@ $(DEPS2)
 
-demux_tags: src/demux_tags.cpp build/common.o $(DEPS)
+bin/demux_tags: src/demux_tags.cpp build/common.o $(DEPS)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) build/common.o src/demux_tags.cpp \
 	    $(LFLAGS) $(DEPS) -D PROJ_ROOT=$(PROJROOT) -o $@ $(DEPS2)
 
-doublet_dragon: src/doublet_dragon.cpp build/common.o $(DEPS)
+bin/doublet_dragon: src/doublet_dragon.cpp build/common.o $(DEPS)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) build/common.o src/doublet_dragon.cpp \
 	    $(LFLAGS) $(DEPS) -o $@ $(DEPS2)
 
-bulkprops: src/bulkprops.cpp src/vcf_hts.h src/io.h build/common_parallel.o \
+bin/bulkprops: src/bulkprops.cpp src/vcf_hts.h src/io.h build/common_parallel.o \
     build/io_parallel.o build/vcf_hts.o $(DEPS)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) build/common_parallel.o \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) build/common_parallel.o \
 	    build/io_parallel.o build/vcf_hts.o src/bulkprops.cpp \
 	    -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-bam_ram_host_daemon: src/bam_ram_host_daemon.cpp
+bin/bam_ram_host_daemon: src/bam_ram_host_daemon.cpp
 	$(COMP) -std=c++11 -O3 $(ARCHFLAGS) src/bam_ram_host_daemon.cpp -o $@ -lpthread
 
 build/genotype_scrub_bam.o: src/genotype_scrub_bam.cpp Makefile | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_SCRUB) -c src/genotype_scrub_bam.cpp -o $@
 
-genotype_scrub_bam: build/genotype_scrub_bam.o
+bin/genotype_scrub_bam: build/genotype_scrub_bam.o
 	$(COMP) $< -o $@ $(LFLAGS) $(DEPS_SCRUB)
 
-snps_per_read: src/snps_per_read.cpp | lib/libhtswrapper.a
+bin/snps_per_read: src/snps_per_read.cpp $(HTSWRAPPER_HEADER_STAMP) | lib/libhtswrapper.a
 	$(COMP) $(CXXIFLAGS) -std=c++17 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) \
 	    -fopenmp -Wall -Wextra src/snps_per_read.cpp -o $@ \
 	    $(LFLAGS) -lhts -lz -lpthread
 
-mt_identity_score: src/mt_identity_score.cpp src/mt_evidence.cpp src/mt_evidence.h
+bin/mt_identity_score: src/mt_identity_score.cpp src/mt_evidence.cpp src/mt_evidence.h src/identity_capture_keys.h src/identity_file_sha256.h
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) src/mt_identity_score.cpp src/mt_evidence.cpp \
 	    -o $@ $(LFLAGS) $(DEPS_MT)
 
@@ -264,46 +342,38 @@ mt_identity_score: src/mt_identity_score.cpp src/mt_evidence.cpp src/mt_evidence
 # Utilities
 # -----------------------------------------------------------------------------
 
-utils/nuclear_panel_distinguishability: src/nuclear_panel_distinguishability.cpp
-	mkdir -p utils
+bin/nuclear_panel_distinguishability: src/nuclear_panel_distinguishability.cpp
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) src/nuclear_panel_distinguishability.cpp \
 	    -o $@ $(LFLAGS) $(DEPS_MT)
 
-utils/refine_vcf: src/refine_vcf.cpp src/refine_vcf.h src/vcf_hts.h \
+bin/refine_vcf: src/refine_vcf.cpp src/refine_vcf.h src/vcf_hts.h \
     build/common_parallel.o build/vcf_hts.o $(DEPS)
-	mkdir -p utils
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g build/common_parallel.o \
+	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) -g build/common_parallel.o \
 	    build/vcf_hts.o src/refine_vcf.cpp -o $@ \
 	    $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
 
-utils/get_unique_kmers: src/get_unique_kmers.c src/FASTK/libfastk.c \
+bin/get_unique_kmers: src/get_unique_kmers.c src/FASTK/libfastk.c \
     src/FASTK/libfastk.h build/libfastk.o
-	mkdir -p utils
 	$(CCOMP) $(CIFLAGS) $(CFLAGS) build/libfastk.o src/get_unique_kmers.c \
 	    -o $@ $(LFLAGS) -lz
 
-utils/bam_indiv_rg: src/bam_indiv_rg.cpp build/common.o $(DEPS)
-	mkdir -p utils
+bin/bam_indiv_rg: src/bam_indiv_rg.cpp build/common.o $(DEPS)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) build/common.o src/bam_indiv_rg.cpp \
 	    $(LFLAGS) $(DEPS) -o $@ $(DEPS2)
 
-utils/bam_split_bcs: src/bam_split_bcs.cpp build/common.o $(DEPS)
-	mkdir -p utils
+bin/bam_split_bcs: src/bam_split_bcs.cpp build/common.o $(DEPS)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) build/common.o src/bam_split_bcs.cpp \
 	    $(LFLAGS) $(DEPS) -o $@ $(DEPS2)
 
-utils/bam_cb_cache_extract: src/bam_cb_cache_extract.cpp
-	mkdir -p utils
+bin/bam_cb_cache_extract: src/bam_cb_cache_extract.cpp
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_CACHE) src/bam_cb_cache_extract.cpp \
 	    -o $@ $(LFLAGS) $(DEPS_CACHE)
 
-utils/combine_species_counts: src/combine_species_counts.cpp build/common.o $(DEPS)
-	mkdir -p utils
+bin/combine_species_counts: src/combine_species_counts.cpp build/common.o $(DEPS)
 	$(COMP) $(CXXFLAGS_STD) $(CXXIFLAGS) build/common.o \
 	    src/combine_species_counts.cpp $(LFLAGS) $(DEPS) -o $@ $(DEPS2)
 
-utils/composite_bam2counts: src/composite_bam2counts.cpp $(DEPS)
-	mkdir -p utils
+bin/composite_bam2counts: src/composite_bam2counts.cpp $(DEPS) $(HTSWRAPPER_HEADER_STAMP)
 	$(COMP) $(CXXFLAGS_STD) $(CXXIFLAGS) src/composite_bam2counts.cpp \
 	    $(LFLAGS) $(DEPS) -o $@ $(DEPS2)
 
@@ -315,7 +385,7 @@ $(BUILD_DIR_STAMP):
 	mkdir -p build
 	touch $@
 
-build/common.o: src/common.cpp src/common.h $(DEPS) | $(BUILD_DIR_STAMP)
+build/common.o: src/common.cpp src/common.h $(DEPS) $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) src/common.cpp -c -o $@
 
 build/common_parallel.o: src/common.cpp src/common.h $(DEPS) \
@@ -335,18 +405,19 @@ build/genotype_llr.o: src/genotype_llr.cpp src/genotype_llr.h src/vcf_hts.h \
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) src/genotype_llr.cpp -c -o $@
 
 build/ambient_rna_gex.o: src/ambient_rna_gex.cpp src/ambient_rna_gex.h \
-    src/common.h $(DEPS) | $(BUILD_DIR_STAMP)
+    src/common.h $(DEPS) $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) src/ambient_rna_gex.cpp -c -o $@
 
-build/species_kmers.o: src/species_kmers.cpp src/species_kmers.h src/common.h | $(BUILD_DIR_STAMP)
+build/species_kmers.o: src/species_kmers.cpp src/species_kmers.h src/common.h \
+    $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) -O3 -g src/species_kmers.cpp -c -o $@
 
 build/reads_demux.o: src/reads_demux.cpp src/reads_demux.h src/common.h \
-    lib/libhtswrapper.a | $(BUILD_DIR_STAMP)
+    lib/libhtswrapper.a $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) -O3 -g src/reads_demux.cpp -c -o $@
 
 build/demux_species_io.o: src/demux_species_io.cpp src/demux_species_io.h \
-    src/common.h lib/libhtswrapper.a | $(BUILD_DIR_STAMP)
+    src/common.h lib/libhtswrapper.a $(HTSWRAPPER_HEADER_STAMP) | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_STD) -g src/demux_species_io.cpp -c -o $@
 
 build/libfastk.o: src/FASTK/libfastk.c src/FASTK/libfastk.h | $(BUILD_DIR_STAMP)
@@ -357,8 +428,10 @@ build/libfastk.o: src/FASTK/libfastk.c src/FASTK/libfastk.h | $(BUILD_DIR_STAMP)
 # -----------------------------------------------------------------------------
 
 lib/libhtswrapper.a:
-	mkdir -p dependencies/htswrapper/build dependencies/htswrapper/lib
-	cd dependencies/htswrapper && $(MAKE) PREFIX=../.. BC_LENX2=$(BC_LENX2) KX2=$(KX2)
+	mkdir -p dependencies/htswrapper/build dependencies/htswrapper/lib bin/htswrapper
+	cd dependencies/htswrapper && \
+	    sed -E 's@\<(hash_bc|unhash_bc|khashtable_test|kmsuftree_test)([[:space:]:]|$$)@$(abspath bin/htswrapper)/\1\2@g' Makefile | \
+	    $(MAKE) -f - PREFIX=../.. BC_LENX2=$(BC_LENX2) KX2=$(KX2)
 	cd dependencies/htswrapper && $(MAKE) install PREFIX=../..
 
 $(HTSWRAPPER_HEADER_STAMP): lib/libhtswrapper.a
@@ -436,13 +509,15 @@ build/test_ambient_support.o: src/test_ambient_support.cpp | $(BUILD_DIR_STAMP)
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_TET) -ffunction-sections -fdata-sections \
 	    src/test_ambient_support.cpp -c -o $@
 
-test_ambient_math: src/test_ambient_gradients.cpp build/ambient_rna_three_ap_test.o \
+bin/test_ambient_math: src/test_ambient_gradients.cpp build/ambient_rna_three_ap_test.o \
     build/test_ambient_support.o lib/liboptimml.a lib/libmixturedist.a
 	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_TET) -ffunction-sections -fdata-sections \
 	    src/test_ambient_gradients.cpp build/ambient_rna_three_ap_test.o \
 	    build/test_ambient_support.o -o $@ $(LFLAGS_TET) -Wl,--gc-sections \
 	    lib/liboptimml.a lib/libmixturedist.a -lz -lpthread
-	./test_ambient_math
+
+test_ambient_math: bin/test_ambient_math
+	./bin/test_ambient_math
 
 # -----------------------------------------------------------------------------
 # Clean and install
@@ -454,13 +529,37 @@ clean_build:
 	rm -f build/*.o
 
 clean_binaries:
-	rm -f $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS) $(AUX_ROOT_BINS) $(DEPRECATED_BINS) test_ambient_math
+	rm -f $(BIN_TARGETS) $(addprefix bin/,$(DEPRECATED_BINS)) bin/get_unique_kmers bin/test_ambient_math bin/atac_ambient_model.compat.json
+	rm -f bin/htswrapper/hash_bc bin/htswrapper/unhash_bc bin/htswrapper/khashtable_test bin/htswrapper/kmsuftree_test
+	rm -f $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS) $(AUX_ROOT_BINS) $(DEPRECATED_BINS) test_ambient_math atac_ambient_model.compat.json
 	rm -f $(UTIL_BINS) utils/get_unique_kmers
+	rm -f dependencies/htswrapper/hash_bc dependencies/htswrapper/unhash_bc dependencies/htswrapper/khashtable_test dependencies/htswrapper/kmsuftree_test
 	# Remove old FASTQ utilities now built and installed by align_pipelines.
 	rm -f utils/atac_fq_preprocess utils/split_read_files bin/atac_fq_preprocess bin/split_read_files
 
+# Move old products only after compcb has completed the new build. Keep any
+# optional tool not rebuilt by all; never replace a new bin product with it.
+relocate_legacy_binaries: | bin
+	rm -f $(DEPRECATED_BINS) $(addprefix bin/,$(DEPRECATED_BINS))
+	rm -f utils/atac_fq_preprocess utils/split_read_files
+	@for old in $(ORCHESTRATOR_BINS) $(AUX_ROOT_BINS) $(UTIL_BINS) utils/get_unique_kmers test_ambient_math; do \
+	    if [ -f "$$old" ]; then \
+	        new="bin/$${old##*/}"; \
+	        if [ -e "$$new" ]; then rm -f "$$old" || exit; else mv "$$old" "$$new" || exit; fi; \
+	    fi; \
+	done
+	@for tool in hash_bc unhash_bc khashtable_test kmsuftree_test; do \
+	    old="dependencies/htswrapper/$$tool"; new="bin/htswrapper/$$tool"; \
+	    if [ -f "$$old" ]; then \
+	        mkdir -p bin/htswrapper || exit; \
+	        if [ -e "$$new" ]; then rm -f "$$old" || exit; else mv "$$old" "$$new" || exit; fi; \
+	    fi; \
+	done
+
 clean_deps:
 	cd dependencies/htswrapper && $(MAKE) clean || true
+	rm -f bin/htswrapper/hash_bc bin/htswrapper/unhash_bc bin/htswrapper/khashtable_test bin/htswrapper/kmsuftree_test
+	rm -f dependencies/htswrapper/hash_bc dependencies/htswrapper/unhash_bc dependencies/htswrapper/khashtable_test dependencies/htswrapper/kmsuftree_test
 	cd dependencies/mixtureDist && $(MAKE) clean || true
 	rm -rf $(OPTIMML_PATCH_DIR)
 
@@ -468,14 +567,29 @@ clean_all: clean clean_deps
 	rm -f lib/libmixturedist.a lib/liboptimml.a lib/libhtswrapper.a
 
 install: all
-	mkdir -p $(PREFIX)/bin
-	cp $(ORCHESTRATOR_BINS) $(ORCHESTRATOR_LIBS) $(AUX_ROOT_BINS) $(UTIL_BINS) $(PREFIX)/bin/
-	@if [ -d scripts ]; then \
-	    cp scripts/*.py $(PREFIX)/bin/ 2>/dev/null || true; \
-	    chmod +x $(PREFIX)/bin/*.py 2>/dev/null || true; \
-	fi
+	$(MAKE) install_runtime
+	install -m 0755 $(BIN_TARGETS) $(ORCHESTRATOR_LIBS) $(PREFIX)/bin/
+
+# The default install retains all existing entrypoints. Either subset can also
+# be installed explicitly; experiment implementation loads only when selected.
+install_runtime: install_core_runtime install_experiments
+
+install_core_runtime: $(RUNTIME_COMMANDS) $(RUNTIME_MODULES) $(RUNTIME_PARAMETERS)
+	install -d -m 0755 $(PREFIX)/bin $(PREFIX)/plot $(PREFIX)/Run_Parameters
+	install -m 0644 $(RUNTIME_PARAMETERS) $(PREFIX)/Run_Parameters/
+	install -m 0755 $(RUNTIME_COMMANDS) $(PREFIX)/bin/
+	install -m 0644 $(RUNTIME_MODULES) $(PREFIX)/bin/
+	cp -a plot/. $(PREFIX)/plot/
+	install -m 0755 plot/identity_reconciliation_figures.py $(PREFIX)/bin/identity_reconciliation_figures.py
+
+install_experiments: $(EXPERIMENT_COMMANDS) $(EXPERIMENT_MODULES) $(EXPERIMENT_PARAMETERS)
+	install -d -m 0755 $(PREFIX)/bin $(PREFIX)/Run_Parameters
+	install -m 0755 $(EXPERIMENT_COMMANDS) $(PREFIX)/bin/
+	install -m 0644 $(EXPERIMENT_MODULES) $(PREFIX)/bin/
+	install -m 0644 $(EXPERIMENT_PARAMETERS) $(PREFIX)/Run_Parameters/
 
 .PHONY: all orchestrator_tools auxiliary_tools utilities dependencies \
         quant3_contam quant3_contam_ap quant3_contam_empty_drops \
         source_inventory print_flags check_required_ambient_source \
-        test_ambient_math clean clean_build clean_binaries clean_deps clean_all install
+        test_ambient_math clean clean_build clean_binaries relocate_legacy_binaries clean_deps clean_all install install_runtime install_core_runtime install_experiments \
+        $(ORCHESTRATOR_BINS) $(AUX_ROOT_BINS) $(UTIL_BINS) utils/get_unique_kmers
