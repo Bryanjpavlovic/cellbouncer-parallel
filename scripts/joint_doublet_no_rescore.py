@@ -34,6 +34,12 @@ from pathlib import Path
 
 import numpy as np
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from run_parameters import load_parameter_file
+
+
+_EXPERIMENT = load_parameter_file("joint_doublet_experiment.json")
 
 SCIENTIFIC_METHOD_VERSION = "JOINT_DOUBLET_TARGETED_V4_20260920"
 SCHEMA = "joint_doublet_no_rescore_completion_v4"
@@ -42,13 +48,13 @@ WORKLOAD_SCHEMA = "joint_doublet_targeted_workload_v5"
 TASK_MARKER_SCHEMA = "joint_doublet_artifact_marker_v5"
 IMPLEMENTATION_VERSION = "targeted_bounded_20260926_v5"
 SEED = 1729
-ALLOWED_LIBRARIES = (7, 9, 12, 17, 20, 25, 29)
-PRIMARY_LIBRARIES = (7, 9, 12, 17, 20, 29)
-CALIBRATION_LIBRARY = 25
-PROTECTED_LIBRARIES = (19, 35, 38)
-TARGET_LIBRARIES = (12, 20, 29)
-EARLY_EXCESS_LIBRARIES = (7, 12, 20)
-LOW_EXCESS_LIBRARIES = (9, 17, 29)
+ALLOWED_LIBRARIES = tuple(_EXPERIMENT["ALLOWED_LIBRARIES"])
+PRIMARY_LIBRARIES = tuple(_EXPERIMENT["PRIMARY_LIBRARIES"])
+CALIBRATION_LIBRARY = _EXPERIMENT["CALIBRATION_LIBRARY"]
+PROTECTED_LIBRARIES = tuple(_EXPERIMENT["PROTECTED_LIBRARIES"])
+TARGET_LIBRARIES = tuple(_EXPERIMENT["TARGET_LIBRARIES"])
+EARLY_EXCESS_LIBRARIES = tuple(_EXPERIMENT["EARLY_EXCESS_LIBRARIES"])
+LOW_EXCESS_LIBRARIES = tuple(_EXPERIMENT["LOW_EXCESS_LIBRARIES"])
 INPUT_ROLES = (
     "cell_ledger", "rna_manifest", "atac_manifest", "rna_scores",
     "atac_scores",
@@ -115,47 +121,19 @@ DECOY_RELATIVE_TOLERANCE = 0.10
 CONTROL_SOURCE_CELL_REUSE_CAP = 3
 CONTROL_SOURCE_DONOR_REUSE_CAP = 20
 CONTROL_RECIPIENT_REUSE_CAP = 3
-FROZEN_TARGET_BASENAME = "joint_doublet_frozen_targets_20260920.tsv"
-STRICT_SITE_TARGETS = {
-    "lib12:GCCTAATAGCATTTCT", "lib12:TGTTACTTCAAGGACA",
-    "lib12:TCCATTGTCTTTGACT", "lib20:CCTGAGTCATGTTGCA",
-    "lib29:TCAATCGCAATAACCT",
-}
+FROZEN_TARGET_BASENAME = _EXPERIMENT["FROZEN_TARGET_BASENAME"]
+STRICT_SITE_TARGETS = set(_EXPERIMENT["STRICT_SITE_TARGETS"])
 STRICT_SITE_TARGET_CONTRIBUTORS = {
-    "lib12:GCCTAATAGCATTTCT": ("C40280", "JOS3C1"),
-    "lib12:TGTTACTTCAAGGACA": ("H25576", "JOS3C1"),
-    "lib12:TCCATTGTCTTTGACT": ("CongoA4B", "C3624"),
-    "lib20:CCTGAGTCATGTTGCA": ("H20961", "JOS3C1"),
-    "lib29:TCAATCGCAATAACCT": ("H1", "KOLF"),
+    key: tuple(value) for key, value in
+    _EXPERIMENT["STRICT_SITE_TARGET_CONTRIBUTORS"].items()
 }
-LEGACY_EXACT_MOLECULE_TARGETS = {
-    "lib12:ATTCATGAGGACAATG", "lib12:GCCTAATAGCATTTCT",
-    "lib12:TGTTACTTCAAGGACA", "lib20:ACACTAGGTGTTGTAG",
-    "lib20:AGCGTGCTCTGTGCAG", "lib20:CCTGAGTCATGTTGCA",
-    "lib20:TTACGTTTCGCGCTAA",
-}
+LEGACY_EXACT_MOLECULE_TARGETS = set(_EXPERIMENT["LEGACY_EXACT_MOLECULE_TARGETS"])
 LEGACY_EXACT_MOLECULE_CONTRIBUTORS = {
-    "lib12:ATTCATGAGGACAATG": ("KOLF", "C3624"),
-    "lib12:GCCTAATAGCATTTCT": ("C40280", "JOS3C1"),
-    "lib12:TGTTACTTCAAGGACA": ("H25576", "JOS3C1"),
-    "lib20:ACACTAGGTGTTGTAG": ("H21792", "C3624"),
-    "lib20:AGCGTGCTCTGTGCAG": ("H25576", "C8861"),
-    "lib20:CCTGAGTCATGTTGCA": ("H20961", "JOS3C1"),
-    "lib20:TTACGTTTCGCGCTAA": ("H25576", "JOS3C1"),
+    key: tuple(value) for key, value in
+    _EXPERIMENT["LEGACY_EXACT_MOLECULE_CONTRIBUTORS"].items()
 }
-HISTORICAL_SITE_DUAL_P95_CONTRIBUTORS = {
-    "lib12:ATTCATGAGGACAATG": "C3624",
-    "lib12:CTTCAATTCCTTGTTG": "C3624",
-    "lib12:GCCCAAATCCCTGGAA": "C3651",
-    "lib12:GCCTAATAGCATTTCT": "JOS3C1",
-    "lib20:AGCGTGCTCTGTGCAG": "C8861",
-    "lib20:GCTTATCGTCCGCTGT": "C3624",
-    "lib20:TGTGGCGGTGGACCTG": "C3651",
-    "lib20:TGTTGCACAAGATTCT": "C40280",
-    "lib29:TCAATCGCAATAACCT": "KOLF",
-}
-HISTORICAL_MOLECULE_RAW_DUAL_P95 = set(
-    HISTORICAL_SITE_DUAL_P95_CONTRIBUTORS) | {"lib12:TGCACACCAATGAGGT"}
+HISTORICAL_SITE_DUAL_P95_CONTRIBUTORS = _EXPERIMENT["HISTORICAL_SITE_DUAL_P95_CONTRIBUTORS"]
+HISTORICAL_MOLECULE_RAW_DUAL_P95 = set(_EXPERIMENT["HISTORICAL_MOLECULE_RAW_DUAL_P95"])
 ENDPOINT_LABELS = {
     "SITE_UNRESTRICTED": "all legal proposals",
     "SITE_GENETIC_SOURCE": "genetically distinguishable new contributor",
@@ -164,14 +142,14 @@ ENDPOINT_LABELS = {
     "SITE_REPLACEMENT_BOUNDARY": "replacement or boundary fit",
     "MOLECULE_GENETIC_SOURCE": "genetically distinguishable new contributor",
 }
-PILOT_SCORER_HOURS = {
-    "lib7": {"RNA": 1.72, "ATAC": 1.97},
-    "lib9": {"RNA": 1.44, "ATAC": 2.08},
-    "lib12": {"RNA": 0.60, "ATAC": 1.36},
-    "lib17": {"RNA": 1.95, "ATAC": 2.75},
-    "lib20": {"RNA": 0.65, "ATAC": 1.38},
-    "lib25": {"RNA": 3.79, "ATAC": 2.34},
-    "lib29": {"RNA": 1.89, "ATAC": 4.22},
+PILOT_SCORER_HOURS = _EXPERIMENT["PILOT_SCORER_HOURS"]
+TARGETED_FROZEN_BASENAME = _EXPERIMENT["TARGETED_FROZEN_BASENAME"]
+BENCHMARK_LIBRARY = _EXPERIMENT["BENCHMARK_LIBRARY"]
+HISTORICAL_AUDIT_COUNTS = _EXPERIMENT["HISTORICAL_AUDIT_COUNTS"]
+HISTORICAL_SITE_OVERLAP_COMPOSITION = _EXPERIMENT["HISTORICAL_SITE_OVERLAP_COMPOSITION"]
+HISTORICAL_STRICT_EXACT_OVERLAP = set(_EXPERIMENT["HISTORICAL_STRICT_EXACT_OVERLAP"])
+FROZEN_TARGET_COUNTS = {
+    int(key): value for key, value in _EXPERIMENT["FROZEN_TARGET_COUNTS"].items()
 }
 
 
@@ -2178,9 +2156,9 @@ def dominant_sensitivity_rows(cells, permutations, frozen_keys):
             candidate_wins[winner] += 1
             pattern_wins[(locked, winner)] += 1
     candidates = {value for value, count in candidate_wins.items() if count >= 20}
-    candidates.update({"H28126", "JOS3C1"})
+    candidates.update(set(_EXPERIMENT["DOMINANT_SENSITIVITY_CANDIDATES"]))
     patterns = {value for value, count in pattern_wins.items() if count >= 20}
-    patterns.add(("H21792+H29089", "H28126"))
+    patterns.add(tuple(_EXPERIMENT["DOMINANT_SENSITIVITY_PATTERN"]))
     rows = []
     for kind, values in (("candidate", sorted(candidates)),
                          ("pattern", sorted(patterns))):
@@ -2685,7 +2663,8 @@ def apply_calibration_sensitivities(cells, frozen_keys, excluded_reference_keys=
                     f"atac={atac_contributor or 'MISSING'}")
         expected = expected_members[evidence]
         observed = reproduced_members[evidence]
-        fixed_count = 9 if evidence == "site" else 10
+        fixed_count = HISTORICAL_AUDIT_COUNTS["site"] if evidence == "site" else \
+            HISTORICAL_AUDIT_COUNTS["molecule"]
         audit_checks.append({
             "scheme": "LOO_AUDIT_PROTOTYPE",
             "evidence_channel": evidence.upper(),
@@ -2736,7 +2715,7 @@ def apply_calibration_sensitivities(cells, frozen_keys, excluded_reference_keys=
         "scheme": "LOO_AUDIT_PROTOTYPE",
         "evidence_channel": "SITE_AND_MOLECULE",
         "dual_p95_targets": len(observed_overlap),
-        "expected_audit_count": 9,
+        "expected_audit_count": HISTORICAL_AUDIT_COUNTS["overlap"],
         "expected_target_ids": ",".join(sorted(expected_overlap)),
         "target_ids": ",".join(sorted(observed_overlap)),
         "missing_expected_target_ids": ",".join(
@@ -2747,8 +2726,8 @@ def apply_calibration_sensitivities(cells, frozen_keys, excluded_reference_keys=
             overlap_composition, sort_keys=True),
         "reproduction_status": "REPRODUCED_EXACT_IDENTITIES"
             if observed_overlap == expected_overlap and
-            len(observed_overlap) == 9 and overlap_composition == Counter(
-                {"lib12": 4, "lib20": 4, "lib29": 1}) else
+            len(observed_overlap) == HISTORICAL_AUDIT_COUNTS["overlap"] and
+            overlap_composition == Counter(HISTORICAL_SITE_OVERLAP_COMPOSITION) else
             "DIFFERENCE_REQUIRES_CELL_LEVEL_REVIEW",
     })
     for row in frozen_rows:
@@ -2837,10 +2816,7 @@ def apply_calibration_sensitivities(cells, frozen_keys, excluded_reference_keys=
         "EXACT_SEVEN", LEGACY_EXACT_MOLECULE_CONTRIBUTORS, "molecule"))
     strict_exact_overlap = set(STRICT_SITE_TARGET_CONTRIBUTORS) & \
         set(LEGACY_EXACT_MOLECULE_CONTRIBUTORS)
-    expected_strict_exact_overlap = {
-        "lib12:GCCTAATAGCATTTCT", "lib12:TGTTACTTCAAGGACA",
-        "lib20:CCTGAGTCATGTTGCA",
-    }
+    expected_strict_exact_overlap = HISTORICAL_STRICT_EXACT_OVERLAP
     audit_checks.append({
         "scheme": "FROZEN_MEMBERSHIP_AUDIT",
         "evidence_channel": "OVERLAP_THREE",
@@ -4698,7 +4674,7 @@ def render_targeted_workload(targeted_root, candidates_path, cells, task_rows,
 
     manifest_counts = reconstruct_target_manifests(
         candidates_path, selected_keys, targeted_root, control_pairs)
-    write_tsv(targeted_root / "frozen_targets_20260920.tsv",
+    write_tsv(targeted_root / TARGETED_FROZEN_BASENAME,
               load_frozen_targets(frozen_manifest)[1])
     write_tsv(targeted_root / "frozen_target_comparisons.tsv", frozen_comparisons)
     # The targeted final decision must use the frozen primary reference CDF,
@@ -4944,17 +4920,17 @@ def render_targeted_workload(targeted_root, candidates_path, cells, task_rows,
                  "analysis", "markers"):
         (benchmark_root / name).mkdir(parents=True, exist_ok=True)
     benchmark_extract = [dict(row) for row in extraction_tasks
-                         if row["library"] == "lib12"]
+                         if row["library"] == BENCHMARK_LIBRARY]
     for index, row in enumerate(benchmark_extract):
         row["task_index"] = index
     write_tsv(benchmark_root / "manifests" / "extraction_tasks.tsv",
               benchmark_extract, extraction_fields)
     benchmark_controls = [row for row in control_pairs
-                          if row["library"] == "lib12"]
+                          if row["library"] == BENCHMARK_LIBRARY]
     write_tsv(benchmark_root / "manifests" /
               "control_pairs_provisional.tsv", benchmark_controls)
     lib12_cell_tasks = [row for row in analysis_tasks
-                        if row["library"] == "lib12" and row["action"] == "CELL"]
+                        if row["library"] == BENCHMARK_LIBRARY and row["action"] == "CELL"]
     branch_cells = []
     lib12_rows = [cell_by_key[(row["library"], row["barcode"])]
                   for row in lib12_cell_tasks]
@@ -5033,7 +5009,7 @@ def render_targeted_workload(targeted_root, candidates_path, cells, task_rows,
     benchmark_tasks = [dict(row) for row in lib12_cell_tasks
                        if (row["library"], row["barcode"]) in branch_keys]
     control_candidates = [row for row in analysis_tasks
-                          if row["library"] == "lib12" and
+                          if row["library"] == BENCHMARK_LIBRARY and
                           row["action"] == "CONTROL_BIN"]
     selected_control = max(control_candidates, key=lambda row: (
         float(row["predicted_likelihood_work"] or 0), row["task_index"])) if control_candidates else {}
@@ -5068,7 +5044,7 @@ def render_targeted_workload(targeted_root, candidates_path, cells, task_rows,
               benchmark_tasks)
     write_tsv(benchmark_root / "manifests" /
               "benchmark_branch_coverage.tsv", benchmark_branch_coverage)
-    write_tsv(benchmark_root / "frozen_targets_20260920.tsv", load_frozen_targets(frozen_manifest)[1])
+    write_tsv(benchmark_root / TARGETED_FROZEN_BASENAME, load_frozen_targets(frozen_manifest)[1])
     legacy_reference_rows = []
     for task in benchmark_tasks:
         if task["action"] != "CELL":
@@ -5286,10 +5262,10 @@ def render_targeted_workload(targeted_root, candidates_path, cells, task_rows,
         "immutable_cache_reuse_required": True,
         "analysis_tasks": len(benchmark_tasks),
     })
-    orchestrator = Path(tool_bin_root) / "orchestrate_tetraploid.py"
+    orchestrator = Path(tool_bin_root) / "orchestrate_tetraploid_swap.py"
     common = ("module purge\nmodule load miniforge/3\n" +
               f"python3 -B {shlex.quote(str(orchestrator))} "
-              f"--stage JOINT_DOUBLET --libraries 7 9 12 17 20 25 29 "
+              f"--stage JOINT_DOUBLET --libraries {' '.join(map(str, ALLOWED_LIBRARIES))} "
               f"--joint-doublet-targeted-output-root {shlex.quote(str(targeted_root))} "
               f"--joint-doublet-tool-bin-root {shlex.quote(str(tool_bin_root))}")
     commands = {
@@ -5460,7 +5436,7 @@ def validate_targeted_input_contract(task_manifest, task_kind, task_index):
             raise RuntimeError(
                 f"task manifest content differs from workload blueprint at "
                 f"index {observed.get('task_index')}")
-    expected_libraries = {"lib12"} if root.name == "benchmark_unsubmitted" \
+    expected_libraries = {BENCHMARK_LIBRARY} if root.name == "benchmark_unsubmitted" \
         else {row["library"] for row in blueprint["extraction_tasks"]}
     observed_pairs = {(row["library"], row["modality"]) for row in tasks}
     if {library for library, _modality in observed_pairs} != expected_libraries or \
@@ -5615,13 +5591,13 @@ def validate_targeted_input_contract(task_manifest, task_kind, task_index):
                         row.get("bounded_memory_limit_bytes", 0) or 0):
                     raise RuntimeError(
                         "extraction projected peak exceeds memory bound")
-    frozen_path = root / "frozen_targets_20260920.tsv"
+    frozen_path = root / TARGETED_FROZEN_BASENAME
     if not frozen_path.is_file() and root.name == "benchmark_unsubmitted":
-        frozen_path = root.parent / "frozen_targets_20260920.tsv"
+        frozen_path = root.parent / TARGETED_FROZEN_BASENAME
     if frozen_path.is_file():
         _frozen, frozen_rows = load_frozen_targets(frozen_path)
         frozen_counts = Counter(int(row["library"]) for row in frozen_rows)
-        if frozen_counts != Counter({12: 32, 20: 26, 29: 1}):
+        if frozen_counts != Counter(FROZEN_TARGET_COUNTS):
             raise RuntimeError("frozen target distribution mismatch")
     else:
         raise RuntimeError("targeted workload lacks frozen target manifest")
@@ -7383,14 +7359,9 @@ def targeted_control(args):
         "analysis": run_root / "slurm_scripts" / "03_batched_analysis.sbatch",
         "gather": run_root / "slurm_scripts" / "04_gather.sbatch",
     }
-    resource_projection_path = run_root / "resource_projection.json"
-    resource_projection = json.loads(resource_projection_path.read_text()) \
-        if resource_projection_path.is_file() else {}
-    array_concurrency = max(1, int(resource_projection.get(
-        "array_concurrency", 4)))
     active_records = [row for row in ledger
                       if str(row.get("job_id", "")) in active]
-    extraction_jobs = {}
+    extraction_jobs = set()
     submitted = {}
     pending_extract = []
     for task in extraction:
@@ -7401,20 +7372,16 @@ def targeted_control(args):
             raise RuntimeError(f"immutable promoted cache invalid for extraction task {index}")
         existing = next((row for row in active_records if row.get("node") == "extraction" and index in row.get("task_indices", [])), None)
         if existing:
-            extraction_jobs[(task["library"],task["modality"])] = existing["job_id"]
+            extraction_jobs.add(existing["job_id"])
         else:
             pending_extract.append(task)
     if pending_extract:
         indices = [int(row["task_index"]) for row in pending_extract]
-        active_dependencies = sorted(set(extraction_jobs.values()))
-        dependency = "afterany:"+":".join(active_dependencies) if active_dependencies else ""
-        job_id = submit_sbatch(scripts["extract"],run_root,dependency=dependency,
-                               array=",".join(map(str,indices))+f"%{array_concurrency}")
+        job_id = submit_sbatch(scripts["extract"], run_root, array=",".join(map(str, indices)))
         _append_submission(run_root,{"utc":utc_now(),"workload_generation_id":generation,
-            "node":"extraction","job_id":job_id,"task_indices":indices,"dependency":dependency})
+            "node":"extraction","job_id":job_id,"task_indices":indices,"dependency":""})
         submitted["extraction"] = job_id
-        for task in pending_extract:
-            extraction_jobs[(task["library"],task["modality"])] = job_id
+        extraction_jobs.add(job_id)
     finalizer_job = ""
     # The finalizer is an independently repairable graph node.  A corrupt or
     # missing final control manifest must be retried even when every upstream
@@ -7427,7 +7394,7 @@ def targeted_control(args):
         if existing:
             finalizer_job = existing["job_id"]
         else:
-            dependencies = sorted(set(extraction_jobs.values()))
+            dependencies = sorted(extraction_jobs)
             dependency = "afterany:" + ":".join(dependencies) \
                 if dependencies else ""
             finalizer_job = submit_sbatch(
@@ -7448,8 +7415,7 @@ def targeted_control(args):
             continue
         grouped[("ALL", "ALL", "ALL")].append(index)
     for (library, modality, action), indices in sorted(grouped.items()):
-        dependencies = list(extraction_jobs.values())
-        dependencies.extend(row["job_id"] for row in active_records if row.get("node") == "analysis")
+        dependencies = list(extraction_jobs)
         if finalizer_job:
             dependencies.append(finalizer_job)
         # Run after every prerequisite reaches a terminal state, then let the
@@ -7462,19 +7428,15 @@ def targeted_control(args):
             shard_indices = indices[offset:offset+999]
             mapping = run_root / "manifests" / f"submit_{library}_{modality}_{action}_{offset}_{len(ledger)+len(submitted)}.indices.txt"
             atomic_text(mapping, "\n".join(map(str, shard_indices)) + "\n")
-            array = f"0-{len(shard_indices)-1}%{array_concurrency}"
+            array = f"0-{len(shard_indices)-1}"
             job_id = submit_sbatch(
                 scripts["analysis"], run_root, dependency=dependency, array=array, index_map=str(mapping))
             analysis_jobs.append(job_id)
-            # At most one new analysis array is active at a time, including when
-            # the workload is split across the scheduler's 999-element limit.
-            next_dependency = "afterany:" + job_id
             _append_submission(run_root, {
                 "utc": utc_now(), "workload_generation_id": generation,
                 "node": "analysis", "job_id": job_id,
                 "task_indices": shard_indices, "dependency": dependency})
             submitted[f"analysis_{library}_{modality}_{action}_{offset}"] = job_id
-            dependency = next_dependency
     gather_active = next((row for row in active_records
                           if row.get("node") == "gather"), None)
     # Likewise, repair the terminal gather itself without requiring a newly
@@ -7807,7 +7769,7 @@ def _targeted_archive_problems(archive_path, root, generation, benchmark):
         "warnings_and_exclusions.tsv", "targeted_provenance.tsv",
         "operational_status.json", "workload_blueprint.json",
         "exact_commands.json", "workload_accounting.tsv",
-        "resource_projection.json", "frozen_targets_20260920.tsv", "frozen_target_comparisons.tsv",
+        "resource_projection.json", TARGETED_FROZEN_BASENAME, "frozen_target_comparisons.tsv",
     }
     if benchmark:
         required.update({
@@ -7815,8 +7777,8 @@ def _targeted_archive_problems(archive_path, root, generation, benchmark):
             "benchmark_accounting.tsv",
             "manifests/benchmark_branch_coverage.tsv",
             "manifests/benchmark_completed_score_reference.tsv.gz",
-            "manifests/lib12.rna_targeted_manifest.tsv.gz",
-            "manifests/lib12.atac_targeted_manifest.tsv.gz",
+            f"manifests/{BENCHMARK_LIBRARY}.rna_targeted_manifest.tsv.gz",
+            f"manifests/{BENCHMARK_LIBRARY}.atac_targeted_manifest.tsv.gz",
             "BENCHMARK_RENDERED_UNSUBMITTED",
         })
     else:
@@ -7827,7 +7789,7 @@ def _targeted_archive_problems(archive_path, root, generation, benchmark):
             "target_cells_and_matched_comparisons.tsv",
             "primary_calibration_audit.tsv.gz",
             "primary_calibration_reference_roster.tsv.gz",
-            "frozen_targets_20260920.tsv", "workload_accounting.tsv",
+            TARGETED_FROZEN_BASENAME, "workload_accounting.tsv",
             "exact_commands.json",
             "TARGETED_WORKLOAD_RENDERED_UNSUBMITTED",
         })
@@ -7884,13 +7846,13 @@ def _targeted_archive_problems(archive_path, root, generation, benchmark):
                     problems.append(f"RETURN_ARCHIVE_STALE_ENTRY:{name}")
     except (OSError, zipfile.BadZipFile) as error:
         return [f"RETURN_ARCHIVE_INVALID:{error}"]
-    frozen = root / "frozen_targets_20260920.tsv"
+    frozen = root / TARGETED_FROZEN_BASENAME
     if not frozen.is_file() and benchmark:
-        frozen = root.parent / "frozen_targets_20260920.tsv"
+        frozen = root.parent / TARGETED_FROZEN_BASENAME
     try:
         _path, frozen_rows = load_frozen_targets(frozen)
         if Counter(int(row["library"]) for row in frozen_rows) != Counter(
-                {12: 32, 20: 26, 29: 1}):
+                FROZEN_TARGET_COUNTS):
             problems.append("RETURN_ARCHIVE_FROZEN_TARGETS_INVALID")
     except (OSError, RuntimeError, ValueError) as error:
         problems.append(f"RETURN_ARCHIVE_FROZEN_TARGETS_INVALID:{error}")
@@ -9017,7 +8979,7 @@ def targeted_gather_v4(args):
                 combined_problems.append("COMBINED_GENERATION_MIXED_OR_STALE")
             if any(row.get("scientific_method_version") !=
                    SCIENTIFIC_METHOD_VERSION or
-                   row.get("calibration_library") != "25"
+                   row.get("calibration_library") != str(CALIBRATION_LIBRARY)
                    for row in valid_rows):
                 combined_problems.append(
                     "COMBINED_METHOD_OR_CALIBRATION_MIXED_OR_STALE")
@@ -9401,7 +9363,7 @@ def targeted_gather_v4(args):
                 "extraction_wall_time"],
             "analysis_wall_limit": benchmark_resources[
                 "analysis_wall_time"],
-            "benchmark_array_concurrency": 4,
+            "benchmark_array_concurrency": "scheduler",
             "measured_peak_rss_kb": max(
                 (int(row.get("max_rss_kb", 0) or 0) for row in measurements),
                 default=0),
@@ -9561,7 +9523,7 @@ def targeted_gather_v4(args):
                               root / "target_cells_and_matched_comparisons.tsv",
                               root / "primary_calibration_audit.tsv.gz",
                               root / "primary_calibration_reference_roster.tsv.gz",
-                              root / "frozen_targets_20260920.tsv",
+                              root / TARGETED_FROZEN_BASENAME,
                               root / "frozen_target_comparisons.tsv",
                               root / "unavailable_cells.tsv",
                               root / "control_parent_eligibility.tsv.gz"))
@@ -9574,7 +9536,7 @@ def targeted_gather_v4(args):
                 Path(str(task["analysis_output"]) +
                      ".field_differences.tsv"),
             ))
-        archive_paths.append(root / "frozen_targets_20260920.tsv")
+        archive_paths.append(root / TARGETED_FROZEN_BASENAME)
         archive_paths.append(root / "frozen_target_comparisons.tsv")
     final_archive = root / (
         "benchmark_equivalence_performance_return.zip" if benchmark else
@@ -9677,7 +9639,7 @@ def targeted_gather_v4(args):
 def _promoted_library12_cache_problems(extraction_tasks):
     """Prove both promoted cache modalities match one exact selected/menu panel."""
     problems = []
-    tasks = [task for task in extraction_tasks if task.get("library") == "lib12"]
+    tasks = [task for task in extraction_tasks if task.get("library") == BENCHMARK_LIBRARY]
     if len(tasks) != 2 or {task.get("modality") for task in tasks} != {
             "RNA", "ATAC"}:
         return ["PROMOTED_CACHE_REQUIRES_EXACTLY_LIB12_RNA_AND_ATAC"]
@@ -9896,7 +9858,7 @@ def targeted_reproject(args):
         row["candidate_manifest"] = copied_manifests[row["candidate_manifest"]]
         row["manifest_digest"] = _manifest_content_digest(
             row["candidate_manifest"])
-        if row["library"] == "lib12":
+        if row["library"] == BENCHMARK_LIBRARY:
             row["cache_policy"] = "IMMUTABLE_BENCHMARK_REUSE_REQUIRED"
             row["promoted_cache_source_generation"] = row[
                 "cache_generation_id"]
@@ -10015,7 +9977,7 @@ def targeted_reproject(args):
                  "control_capacity_and_reuse.tsv",
                  "primary_calibration_audit.tsv.gz",
                  "primary_calibration_reference_roster.tsv.gz",
-                 "frozen_targets_20260920.tsv", "frozen_target_comparisons.tsv", "unavailable_cells.tsv", "exact_commands.json"):
+                 TARGETED_FROZEN_BASENAME, "frozen_target_comparisons.tsv", "unavailable_cells.tsv", "exact_commands.json"):
         source_path = top / name
         if not source_path.is_file():
             raise RuntimeError(f"reprojection requires frozen workload input {source_path}")
@@ -10282,7 +10244,7 @@ def targeted_reproject(args):
         generation_root / "control_capacity_and_reuse.tsv",
         generation_root / "primary_calibration_audit.tsv.gz",
         generation_root / "primary_calibration_reference_roster.tsv.gz",
-        generation_root / "frozen_targets_20260920.tsv",
+        generation_root / TARGETED_FROZEN_BASENAME,
         generation_root / "manifests", generation_root / "slurm_scripts",
     ]
     return_archive = compact_zip(generation_root, [
@@ -10791,8 +10753,8 @@ def public_row(row):
 def run_no_rescore(args):
     global CALIBRATION_LIBRARY
     CALIBRATION_LIBRARY = int(args.calibration_library)
-    if CALIBRATION_LIBRARY != 25:
-        raise RuntimeError("this pilot requires calibration Library 25")
+    if CALIBRATION_LIBRARY != _EXPERIMENT["CALIBRATION_LIBRARY"]:
+        raise RuntimeError(f"this pilot requires calibration Library {_EXPERIMENT['CALIBRATION_LIBRARY']}")
     if not re.fullmatch(r"no_rescore_[0-9a-f]{16}", clean(args.generation)):
         raise RuntimeError("no-rescore workload generation identifier is invalid")
     phases = PhaseAccounting()
@@ -10818,7 +10780,7 @@ def run_no_rescore(args):
     frozen_manifest, frozen_rows = load_frozen_targets(args.frozen_targets)
     frozen_keys = {(f"lib{row['library']}", row["barcode"])
                    for row in frozen_rows}
-    write_tsv(manifest_root / "joint_doublet_frozen_targets_20260920.tsv", frozen_rows)
+    write_tsv(manifest_root / FROZEN_TARGET_BASENAME, frozen_rows)
     frozen_comparisons = load_frozen_comparisons(
         args.frozen_comparisons or args.frozen_targets, frozen_keys)
     excluded_reference_keys = frozen_keys | {
@@ -11047,7 +11009,7 @@ def run_no_rescore(args):
     write_tsv(analysis_root / "warnings_and_exclusions.tsv", warnings,
               ("library", "warning", "detail"))
     required_artifacts_complete = (
-        expected_files_complete and len(target_evidence) == 59 and
+        expected_files_complete and len(target_evidence) == sum(FROZEN_TARGET_COUNTS.values()) and
         set(accessed_libraries) == set(libraries) and
         not protected_accessed and targeted_inputs_ready)
     operational_status = "EXECUTION_COMPLETE" if required_artifacts_complete \
@@ -11065,7 +11027,7 @@ Operational status: **{operational_status}**
 Scientific status: **{scientific_status}**
 
 This derivative analysis read only completed ledgers, manifests, and score
-tables for Libraries 7, 9, 12, 17, 20, 25, and 29. Libraries 19, 35, and 38
+tables for Libraries {", ".join(map(str, ALLOWED_LIBRARIES[:-1]))}, and {ALLOWED_LIBRARIES[-1]}. Libraries {", ".join(map(str, PROTECTED_LIBRARIES[:-1]))}, and {PROTECTED_LIBRARIES[-1]}
 were not accessed. No preparation, pileup generation, RNA/ATAC rescoring,
 synthetic-control execution, downsampling execution, or cell-conditional-null
 execution occurred in this no-rescore job.
@@ -11074,7 +11036,7 @@ execution occurred in this no-rescore job.
 - Unique candidate rows: {sum(score_rows_by_library.values()):,}
 - Reproduced unrestricted both-assays-P95 cells: {original_focal:,}
 - Reproduced exact winner agreements: {original_agreement:,}
-- Frozen target cells: {len(target_evidence):,} (32 Library 12, 26 Library 20, 1 Library 29)
+- Frozen target cells: {len(target_evidence):,} ({", ".join(f"{count} Library {library}" for library, count in FROZEN_TARGET_COUNTS.items())})
 - Strict site-mixture targets: {sum(row['strict_site_five'] for row in target_evidence):,}
 - Legacy exact molecule-supported targets: {sum(row['legacy_exact_molecule_supported_seven'] for row in target_evidence):,}
 - Strict/exact overlap: {sum(row['strict_exact_overlap_three'] for row in target_evidence):,}
@@ -11084,7 +11046,7 @@ execution occurred in this no-rescore job.
 - In-process accounting: `{json.dumps(usage, sort_keys=True)}`
 
 The decision table separates supported, contradicted, unresolved, and
-descriptive-only questions. The 59-cell table preserves RNA UMI/gene-linked
+descriptive-only questions. The {sum(FROZEN_TARGET_COUNTS.values())}-cell table preserves RNA UMI/gene-linked
 molecules and ATAC read-name-based units as distinct evidence bases. The
 rendered targeted workload is the next validation stage; no targeted or
 benchmark task was submitted by this action.
@@ -11100,7 +11062,7 @@ benchmark task was submitted by this action.
         targeted_root / "primary_calibration_reference_roster.tsv.gz",
         targeted_root / "control_parent_eligibility.tsv.gz",
         targeted_root / "control_capacity_and_reuse.tsv",
-        targeted_root / "frozen_targets_20260920.tsv",
+        targeted_root / TARGETED_FROZEN_BASENAME,
         targeted_root / "workload_accounting.tsv",
         targeted_root / "resource_projection.json",
         targeted_root / "workload_blueprint.json",
@@ -11135,7 +11097,7 @@ benchmark task was submitted by this action.
         analysis_root / "warnings_and_exclusions.tsv",
         analysis_root / "phase_runtime_accounting.tsv",
         analysis_root / "process_resource_usage.tsv",
-        manifest_root / "joint_doublet_frozen_targets_20260920.tsv",
+        manifest_root / FROZEN_TARGET_BASENAME,
         stage_root / "commands_actually_used.sh",
         targeted_archive,
     ]
@@ -11147,7 +11109,7 @@ benchmark task was submitted by this action.
     marker = {
         "schema_version": SCHEMA,
         "scientific_method_version": SCIENTIFIC_METHOD_VERSION,
-        "calibration_library": 25,
+        "calibration_library": CALIBRATION_LIBRARY,
         "operational_status":
             "ANALYSIS_PROCESS_COMPLETE_AWAITING_ACCOUNTING_VALIDATION"
             if required_artifacts_complete else "TECHNICAL_FAILURE",
@@ -11267,7 +11229,7 @@ def main():
     try:
         if args.calibration_library != CALIBRATION_LIBRARY:
             raise RuntimeError(
-                "this joint-doublet pilot requires calibration Library 25")
+                f"this joint-doublet pilot requires calibration Library {CALIBRATION_LIBRARY}")
         if args.action == "run":
             if args.permutations != 10000:
                 raise RuntimeError("no-rescore cross-assay null requires exactly 10000 permutations")

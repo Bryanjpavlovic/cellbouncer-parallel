@@ -1,0 +1,223 @@
+{
+  "ALLOWED_LIBRARIES": [
+    7,
+    9,
+    12,
+    17,
+    20,
+    25,
+    29
+  ],
+  "PRIMARY_LIBRARIES": [
+    7,
+    9,
+    12,
+    17,
+    20,
+    29
+  ],
+  "CALIBRATION_LIBRARY": 25,
+  "PROTECTED_LIBRARIES": [
+    19,
+    35,
+    38
+  ],
+  "TARGET_LIBRARIES": [
+    12,
+    20,
+    29
+  ],
+  "EARLY_EXCESS_LIBRARIES": [
+    7,
+    12,
+    20
+  ],
+  "LOW_EXCESS_LIBRARIES": [
+    9,
+    17,
+    29
+  ],
+  "FROZEN_TARGET_BASENAME": "joint_doublet_frozen_targets_20260920.tsv",
+  "STRICT_SITE_TARGETS": [
+    "lib12:GCCTAATAGCATTTCT",
+    "lib12:TCCATTGTCTTTGACT",
+    "lib12:TGTTACTTCAAGGACA",
+    "lib20:CCTGAGTCATGTTGCA",
+    "lib29:TCAATCGCAATAACCT"
+  ],
+  "STRICT_SITE_TARGET_CONTRIBUTORS": {
+    "lib12:GCCTAATAGCATTTCT": [
+      "C40280",
+      "JOS3C1"
+    ],
+    "lib12:TGTTACTTCAAGGACA": [
+      "H25576",
+      "JOS3C1"
+    ],
+    "lib12:TCCATTGTCTTTGACT": [
+      "CongoA4B",
+      "C3624"
+    ],
+    "lib20:CCTGAGTCATGTTGCA": [
+      "H20961",
+      "JOS3C1"
+    ],
+    "lib29:TCAATCGCAATAACCT": [
+      "H1",
+      "KOLF"
+    ]
+  },
+  "LEGACY_EXACT_MOLECULE_TARGETS": [
+    "lib12:ATTCATGAGGACAATG",
+    "lib12:GCCTAATAGCATTTCT",
+    "lib12:TGTTACTTCAAGGACA",
+    "lib20:ACACTAGGTGTTGTAG",
+    "lib20:AGCGTGCTCTGTGCAG",
+    "lib20:CCTGAGTCATGTTGCA",
+    "lib20:TTACGTTTCGCGCTAA"
+  ],
+  "LEGACY_EXACT_MOLECULE_CONTRIBUTORS": {
+    "lib12:ATTCATGAGGACAATG": [
+      "KOLF",
+      "C3624"
+    ],
+    "lib12:GCCTAATAGCATTTCT": [
+      "C40280",
+      "JOS3C1"
+    ],
+    "lib12:TGTTACTTCAAGGACA": [
+      "H25576",
+      "JOS3C1"
+    ],
+    "lib20:ACACTAGGTGTTGTAG": [
+      "H21792",
+      "C3624"
+    ],
+    "lib20:AGCGTGCTCTGTGCAG": [
+      "H25576",
+      "C8861"
+    ],
+    "lib20:CCTGAGTCATGTTGCA": [
+      "H20961",
+      "JOS3C1"
+    ],
+    "lib20:TTACGTTTCGCGCTAA": [
+      "H25576",
+      "JOS3C1"
+    ]
+  },
+  "HISTORICAL_SITE_DUAL_P95_CONTRIBUTORS": {
+    "lib12:ATTCATGAGGACAATG": "C3624",
+    "lib12:CTTCAATTCCTTGTTG": "C3624",
+    "lib12:GCCCAAATCCCTGGAA": "C3651",
+    "lib12:GCCTAATAGCATTTCT": "JOS3C1",
+    "lib20:AGCGTGCTCTGTGCAG": "C8861",
+    "lib20:GCTTATCGTCCGCTGT": "C3624",
+    "lib20:TGTGGCGGTGGACCTG": "C3651",
+    "lib20:TGTTGCACAAGATTCT": "C40280",
+    "lib29:TCAATCGCAATAACCT": "KOLF"
+  },
+  "HISTORICAL_MOLECULE_RAW_DUAL_P95": [
+    "lib12:ATTCATGAGGACAATG",
+    "lib12:CTTCAATTCCTTGTTG",
+    "lib12:GCCCAAATCCCTGGAA",
+    "lib12:GCCTAATAGCATTTCT",
+    "lib12:TGCACACCAATGAGGT",
+    "lib20:AGCGTGCTCTGTGCAG",
+    "lib20:GCTTATCGTCCGCTGT",
+    "lib20:TGTGGCGGTGGACCTG",
+    "lib20:TGTTGCACAAGATTCT",
+    "lib29:TCAATCGCAATAACCT"
+  ],
+  "PILOT_SCORER_HOURS": {
+    "lib7": {
+      "RNA": 1.72,
+      "ATAC": 1.97
+    },
+    "lib9": {
+      "RNA": 1.44,
+      "ATAC": 2.08
+    },
+    "lib12": {
+      "RNA": 0.6,
+      "ATAC": 1.36
+    },
+    "lib17": {
+      "RNA": 1.95,
+      "ATAC": 2.75
+    },
+    "lib20": {
+      "RNA": 0.65,
+      "ATAC": 1.38
+    },
+    "lib25": {
+      "RNA": 3.79,
+      "ATAC": 2.34
+    },
+    "lib29": {
+      "RNA": 1.89,
+      "ATAC": 4.22
+    }
+  },
+  "TARGETED_FROZEN_BASENAME": "frozen_targets_20260920.tsv",
+  "BENCHMARK_LIBRARY": "lib12",
+  "HISTORICAL_AUDIT_COUNTS": {
+    "site": 9,
+    "molecule": 10,
+    "overlap": 9
+  },
+  "HISTORICAL_SITE_OVERLAP_COMPOSITION": {
+    "lib12": 4,
+    "lib20": 4,
+    "lib29": 1
+  },
+  "HISTORICAL_STRICT_EXACT_OVERLAP": [
+    "lib12:GCCTAATAGCATTTCT",
+    "lib12:TGTTACTTCAAGGACA",
+    "lib20:CCTGAGTCATGTTGCA"
+  ],
+  "VALIDATION_BASELINE": {
+    "ledger_cells": 327659,
+    "candidate_scored_cells": 327653,
+    "unranked_cells": 6,
+    "candidate_hypotheses": 8150804,
+    "both_assays_elevated": 7656,
+    "same_added_state": 5844,
+    "different_added_state": 1812,
+    "raw_disagreements": 241670,
+    "residual_disagreements": 239858
+  },
+  "VALIDATION_REQUIRED_SUBDIRS": [
+    "molecule_sidecar_repair",
+    "development_1_29",
+    "heldout_25_35_38",
+    "regression_19_after_heldout",
+    "optional_cohort_extension",
+    "controls",
+    "final_analysis",
+    "return_package",
+    "manifests",
+    "slurm_scripts",
+    "logs",
+    "task_scratch"
+  ],
+  "VALIDATION_HELDOUT_SUBDIR": "heldout_25_35_38",
+  "FROZEN_EVALUATION_LIBRARIES": [
+    35,
+    38
+  ],
+  "PATHOLOGICAL_HOLDOUT_LIBRARY": 19,
+  "FROZEN_TARGET_COUNTS": {
+    "12": 32,
+    "20": 26,
+    "29": 1
+  },
+  "DOMINANT_SENSITIVITY_CANDIDATES": [
+    "H28126",
+    "JOS3C1"
+  ],
+  "DOMINANT_SENSITIVITY_PATTERN": [
+    "H21792+H29089",
+    "H28126"
+  ]
+}

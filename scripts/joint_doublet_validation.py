@@ -25,32 +25,23 @@ import statistics
 import subprocess
 import sys
 import zipfile
+
+from atac_joint_pileup import RECEIPT as ATAC_RECEIPT, pileup_status, published_pileup
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from run_parameters import load_parameter_file
+
+
+_EXPERIMENT = load_parameter_file("joint_doublet_experiment.json")
 
 SCIENTIFIC_METHOD_VERSION = "JOINT_DOUBLET_TARGETED_V4_20260920"
 RELEASE = "2026-09-20-joint-doublet-correctness-efficiency-v4"
 NO_RESCORE_COMPLETION_SCHEMA = "joint_doublet_no_rescore_completion_v4"
 MASTER_SEED = 1729
-BASELINE = {
-    "ledger_cells": 327659,
-    "candidate_scored_cells": 327653,
-    "unranked_cells": 6,
-    "candidate_hypotheses": 8150804,
-    "both_assays_elevated": 7656,
-    "same_added_state": 5844,
-    "different_added_state": 1812,
-    "raw_disagreements": 241670,
-    "residual_disagreements": 239858,
-}
-REQUIRED_SUBDIRS = (
-    "molecule_sidecar_repair", "development_1_29", "heldout_25_35_38",
-    "regression_19_after_heldout", "optional_cohort_extension", "controls",
-    "final_analysis", "return_package", "manifests", "slurm_scripts",
-    "logs", "task_scratch",
-)
+BASELINE = _EXPERIMENT["VALIDATION_BASELINE"]
+REQUIRED_SUBDIRS = tuple(_EXPERIMENT["VALIDATION_REQUIRED_SUBDIRS"])
 FINISHED_MARKERS = (
     "DERIVATIVE_PREFLIGHT_FINISHED", "DERIVATIVE_SCORES_FINISHED",
     "DERIVATIVE_GATHER_FINISHED", "VALIDATION_ANALYSIS_FINISHED",
@@ -101,6 +92,7 @@ DERIVATIVE_TASK_FIELDS = (
     "atac_fragments", "atac_bam", "atac_samples", "atac_assignments",
     "atac_diagnostics", "atac_runner_ups", "atac_pileup_sites",
     "atac_pileup_samples", "atac_pileup_observations", "atac_pileup_molecules",
+    "atac_receipt_sha256",
     "reconciled_assignments", "reconciled_cells", "technical_candidates",
     "ploidy_calls", "ambient_rates", "ambient_profile", "pool_combinations",
     "rna_manifest", "atac_manifest", "rna_scores", "atac_scores",
@@ -112,8 +104,11 @@ ANALYSIS_TASKS = (
     "OCCUPANCY_ASSESSMENT", "CONTROL_PARENT_PARTITION",
     "CONTROL_CONSTRUCTION", "CELL_CONDITIONAL_NULL", "STAGE_SUMMARY",
 )
-NO_RESCORE_LIBRARIES = (7, 9, 12, 17, 20, 25, 29)
-NO_RESCORE_PROTECTED_LIBRARIES = (19, 35, 38)
+NO_RESCORE_LIBRARIES = tuple(_EXPERIMENT["ALLOWED_LIBRARIES"])
+NO_RESCORE_PROTECTED_LIBRARIES = tuple(_EXPERIMENT["PROTECTED_LIBRARIES"])
+CALIBRATION_LIBRARY = _EXPERIMENT["CALIBRATION_LIBRARY"]
+FROZEN_TARGET_BASENAME = _EXPERIMENT["FROZEN_TARGET_BASENAME"]
+TARGETED_FROZEN_BASENAME = _EXPERIMENT["TARGETED_FROZEN_BASENAME"]
 
 
 def utc_now():
@@ -130,10 +125,6 @@ def _validate_scheduler_resources(args):
             errors.append(f"--{name.replace('_', '-')} must be in [1,256]")
     if int(args.repair_threads) > int(args.repair_cpus):
         errors.append("--repair-threads cannot exceed --repair-cpus")
-    for name in ("score_max_concurrent", "worker_max_concurrent",
-                 "repair_max_concurrent"):
-        if int(getattr(args, name)) < 1:
-            errors.append(f"--{name.replace('_', '-')} must be positive")
     for name in ("score_memory", "worker_memory", "repair_memory",
                  "gather_memory", "analysis_memory"):
         if not re.fullmatch(r"[1-9][0-9]*[KMGTP]", str(
@@ -263,6 +254,15 @@ def plan_hash(payload):
         payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def matches_stage_plan(payload, existing):
+    # Older stage hashes included optional Slurm array limits.
+    resources = dict(payload["resources"])
+    for key in ("max_concurrent", "score_max_concurrent", "worker_max_concurrent"):
+        if key in existing["resources"]:
+            resources[key] = existing["resources"][key]
+    return plan_hash(dict(payload, resources=resources)) == existing.get("immutable_hash")
+
+
 def initialize_owned_root(root, plan):
     root = Path(root)
     state_path = root / "manifests" / "run_plan.json"
@@ -356,6 +356,12 @@ def sidecar_inventory(libraries, tasks, heldout):
             exists = bool(target and target.is_file())
             size = target.stat().st_size if exists else 0
             quick_valid = bool(exists and size and gzip_quick_valid(target))
+            status = "USABLE_PENDING_COMPUTE_VALIDATION" if quick_valid else "MISSING_OR_INVALID"
+            reason = "NONE" if quick_valid else "sidecar path absent, empty, or gzip-envelope-invalid"
+            if assay == "atac" and quick_valid:
+                expected_suffix = ".pileup_molecules.tsv.gz"
+                if not path.endswith(expected_suffix) or not published_pileup(path[:-len(expected_suffix)]):
+                    status, reason = "STALE_ATAC_PILEUP", "ATAC fragment pileup receipt absent or invalid"
             rows.append({
                 "library": f"lib{library}", "assay": assay.upper(),
                 "path": path or "UNRESOLVED_FROM_SOURCE_TASK_MANIFEST",
@@ -369,10 +375,7 @@ def sidecar_inventory(libraries, tasks, heldout):
                 "basis_counts": "NOT_READ_IN_SEALED_PREFLIGHT"
                     if library in heldout else "NOT_COUNTED_IN_TECHNICAL_PREFLIGHT",
                 "target_roster_coverage": "NOT_TESTED",
-                "status": "USABLE_PENDING_COMPUTE_VALIDATION" if quick_valid
-                    else "MISSING_OR_INVALID",
-                "reason": "NONE" if quick_valid
-                    else "sidecar path absent, empty, or gzip-envelope-invalid",
+                "status": status, "reason": reason,
             })
     return rows
 
@@ -417,6 +420,7 @@ def preflight(args):
             "repair_status": "NOT_NEEDED" if usable else "REPAIR_NON_EXECUTABLE",
             "input_bam": source_task.get("atac_bam", "UNRESOLVED")
                 if row["assay"] == "ATAC" else "UNRESOLVED",
+            "rna_barcodes": source_task.get("rna_barcodes", "UNRESOLVED"),
             "panel": "UNRESOLVED", "whitelist": "UNRESOLVED",
             "output_prefix": str(derivative_prefix),
             "min_mapq": "UNRESOLVED", "exclude_flags": "UNRESOLVED",
@@ -558,7 +562,7 @@ def _stage_kind(args, libraries):
     selected = set(libraries)
     calibration = int(args.calibration_library)
     if args.workflow_action == "VALIDATE_EXISTING":
-        protected = selected & (heldout | regression | {19, 35, 38})
+        protected = selected & (heldout | regression | set(NO_RESCORE_PROTECTED_LIBRARIES))
         if protected:
             raise RuntimeError(
                 "development validation cannot include protected libraries: " +
@@ -585,9 +589,26 @@ def _assert_owned_validation_root(validation_root):
     return root.resolve(), json.loads(plan_path.read_text())
 
 
+def _published_derivative_inputs(source_root, validation_root, libraries):
+    _, tasks = load_source_tasks(source_root)
+    selected = {}
+    for library in libraries:
+        if library not in tasks:
+            raise RuntimeError(f"source task manifest has no lib{library} row")
+        source = tasks[library].get("atac_pileup_prefix", "")
+        repaired = Path(validation_root) / "molecule_sidecar_repair" / "bundles" / f"lib{library}" / "atac" / "pileup"
+        prefix = source if source and published_pileup(source) else str(repaired)
+        if not published_pileup(prefix):
+            state = pileup_status(source) if source else "UNAVAILABLE"
+            raise RuntimeError(f"lib{library} requires current ATAC molecule evidence "
+                               f"(source status {state}, no published repaired bundle)")
+        selected[str(library)] = {"prefix": prefix, "sha256": sha256(Path(prefix + ATAC_RECEIPT))}
+    return selected
+
+
 def _stage_plan_payload(args, kind, libraries, score_libraries, root_plan):
     return {
-        "schema_version": "joint_doublet_derivative_stage_plan_v2",
+        "schema_version": "joint_doublet_derivative_stage_plan_v3",
         "release": RELEASE,
         "workflow_action": args.workflow_action,
         "stage_kind": kind,
@@ -605,12 +626,11 @@ def _stage_plan_payload(args, kind, libraries, score_libraries, root_plan):
         "tool_bin_root": str(Path(args.tool_bin_root).resolve()),
         "candidate_policy": "DERIVATIVE_COMPLETE",
         "evidence_mode": args.evidence_mode,
+        "atac_evidence": _published_derivative_inputs(args.source_output_root, args.validation_root, score_libraries),
         "master_seed": MASTER_SEED,
         "resources": {
             "score_cpus": args.score_cpus, "score_memory": args.score_memory,
-            "score_max_concurrent": args.score_max_concurrent,
             "worker_cpus": args.worker_cpus, "worker_memory": args.worker_memory,
-            "worker_max_concurrent": args.worker_max_concurrent,
             "gather_cpus": args.gather_cpus, "gather_memory": args.gather_memory,
             "analysis_cpus": args.analysis_cpus,
             "analysis_memory": args.analysis_memory,
@@ -650,7 +670,7 @@ def _initialize_stage(args, kind, libraries):
         if frozen.get("heldout_values_parsed") not in {False, "false", "FALSE"}:
             raise RuntimeError("frozen spec does not prove held-out values remained sealed")
     if kind == "REGRESSION":
-        heldout_marker = validation_root / "heldout_25_35_38" / "VALIDATION_ANALYSIS_FINISHED"
+        heldout_marker = validation_root / _EXPERIMENT["VALIDATION_HELDOUT_SUBDIR"] / "VALIDATION_ANALYSIS_FINISHED"
         if not heldout_marker.is_file():
             raise RuntimeError("regression stage requires the held-out terminal marker")
         heldout_status = json.loads(heldout_marker.read_text()).get("status")
@@ -664,7 +684,7 @@ def _initialize_stage(args, kind, libraries):
     if resolved_stage.exists():
         if plan_path.is_file():
             existing = json.loads(plan_path.read_text())
-            if existing.get("immutable_hash") != immutable_hash:
+            if not matches_stage_plan(payload, existing):
                 raise RuntimeError("existing derivative stage plan does not match this command")
             return resolved_stage, existing
         if any(resolved_stage.iterdir()):
@@ -683,6 +703,14 @@ def _initialize_stage(args, kind, libraries):
     })
     atomic_json(plan_path, plan)
     return resolved_stage, plan
+
+
+def _write_array_tasks(path, rows, fields):
+    for row in rows:
+        for field in fields:
+            if any(ch in str(row.get(field, "")) for ch in ("\t", "\r", "\n", "\x1f", '"')):
+                raise ValueError(f"Unsupported character in array manifest field {field}")
+    write_tsv(path, rows, fields)
 
 
 def _build_derivative_tasks(stage_root, plan):
@@ -704,7 +732,8 @@ def _build_derivative_tasks(stage_root, plan):
         roles[library] = role
         library_name = f"lib{library}"
         output_dir = stage_root / library_name
-        atac_prefix = source.get("atac_pileup_prefix", "")
+        evidence = plan["atac_evidence"][str(library)]
+        atac_prefix = evidence["prefix"]
         record = {
             "task_index": len(records), "library": library_name,
             "cohort_role": role, "source_output_dir": source.get("output_dir", ""),
@@ -719,7 +748,8 @@ def _build_derivative_tasks(stage_root, plan):
             "atac_pileup_sites": atac_prefix + ".pileup_sites.tsv.gz" if atac_prefix else "",
             "atac_pileup_samples": atac_prefix + ".samples" if atac_prefix else "",
             "atac_pileup_observations": atac_prefix + ".pileup_obs.tsv.gz" if atac_prefix else "",
-            "atac_pileup_molecules": _task_path(source, "atac", "molecules"),
+            "atac_pileup_molecules": atac_prefix + ".pileup_molecules.tsv.gz",
+            "atac_receipt_sha256": evidence["sha256"],
             "rna_manifest": str(output_dir / f"{library_name}.rna_joint_manifest.tsv.gz"),
             "atac_manifest": str(output_dir / f"{library_name}.atac_joint_manifest.tsv.gz"),
             "rna_scores": str(output_dir / f"{library_name}.rna_joint_scores.tsv.gz"),
@@ -727,7 +757,7 @@ def _build_derivative_tasks(stage_root, plan):
         })
         records.append(record)
     manifest = stage_root / "manifests" / "derivative_tasks_v2.tsv"
-    write_tsv(manifest, records, DERIVATIVE_TASK_FIELDS)
+    _write_array_tasks(manifest, records, DERIVATIVE_TASK_FIELDS)
     mapping = [{"task_index": row["task_index"], "library": row["library"],
                 "cohort_role": row["cohort_role"]} for row in records]
     write_tsv(stage_root / "manifests" / "array_mapping.tsv", mapping,
@@ -740,7 +770,7 @@ def _shell_task_loader(manifest):
     return f'''TASK_MANIFEST={shlex.quote(str(manifest))}
 TASK_LINE="$(awk -v task="$SLURM_ARRAY_TASK_ID" 'NR == task + 2 {{print; exit}}' "$TASK_MANIFEST")"
 [[ -n "$TASK_LINE" ]] || {{ echo "missing derivative task $SLURM_ARRAY_TASK_ID" >&2; exit 1; }}
-IFS=$'\\t' read -r {variables} <<< "$TASK_LINE"
+IFS=$'\\x1f' read -r {variables} <<< "${{TASK_LINE//$'\\t'/$'\\x1f'}}"
 '''
 
 
@@ -778,7 +808,7 @@ def _render_stage_scripts(stage_root, plan, records, task_manifest):
     resources = plan["resources"]
     scripts = {}
     loader = _shell_task_loader(task_manifest)
-    array = f"0-{count - 1}%{resources['score_max_concurrent']}"
+    array = f"0-{count - 1}"
     prepare = _sbatch_header("prepare", plan, array, 1, "8G") + loader + f'''
 for required in "$rna_barcodes" "$rna_features" "$rna_matrix" "$rna_samples" \
   "$rna_assignments" "$rna_diagnostics" "$atac_fragments" \
@@ -813,8 +843,21 @@ gzip -t "$rna_manifest"; gzip -t "$atac_manifest"
         manifest_var = "$rna_manifest" if modality == "RNA" else "$atac_manifest"
         scores = "$rna_scores" if modality == "RNA" else "$atac_scores"
         error = "0.001" if modality == "RNA" else "0.005"
+        check_generation = ""
+        recheck = ""
+        if modality == "ATAC":
+            status_tool = shlex.quote(str(tools_root / "atac_joint_pileup.py"))
+            check_generation = f'''check_atac_generation() {{
+  local prefix="${{atac_pileup_molecules%.pileup_molecules.tsv.gz}}" hash
+  [[ "$(python3 -B {status_tool} --status "$prefix")" == READY ]] || return 1
+  read -r hash _ < <(sha256sum < "${{prefix}}{ATAC_RECEIPT}")
+  [[ "$hash" == "$atac_receipt_sha256" ]]
+}}
+check_atac_generation || {{ echo "ATAC pileup generation changed since planning for $library" >&2; exit 1; }}'''
+            recheck = 'check_atac_generation || { echo "ATAC pileup changed during scoring" >&2; exit 1; }'
         return _sbatch_header(lower + "_score", plan, array,
                               resources["score_cpus"], resources["score_memory"]) + loader + f'''
+{check_generation}
 for required in {sample} {sites} {observations} {manifest_var}; do
   [[ -s "$required" ]] || {{ echo "missing required {modality} score input: $required" >&2; exit 1; }}
 done
@@ -848,6 +891,7 @@ MOLECULE_ARGS=(); [[ -s {molecules} ]] && MOLECULE_ARGS=(--pileup-molecules {mol
   --error_ref {error} --error_alt {error} --min_evidence 10 \
   --max-second-fraction 0.95 --joint-folds 5 --threads {resources['score_cpus']}
 gzip -t {scores}
+{recheck}
 '''
     for modality in ("RNA", "ATAC"):
         key = modality.lower() + "_score"
@@ -898,7 +942,7 @@ python3 -B {shlex.quote(str(identity))} joint-analyze \
                       "seed": stable_seed(plan["run_token"], phase)}
                      for index, phase in enumerate(ANALYSIS_TASKS)]
     write_tsv(analysis_manifest, analysis_rows, ("task_index", "phase", "seed"))
-    worker_array = f"0-{len(analysis_rows) - 1}%{resources['worker_max_concurrent']}"
+    worker_array = f"0-{len(analysis_rows) - 1}"
     worker = _sbatch_header("validation", plan, worker_array,
                             resources["worker_cpus"], resources["worker_memory"]) + f'''
 python3 -B {shlex.quote(str(validator))} analysis-worker \
@@ -996,24 +1040,20 @@ def _submit_graph(stage_root, plan, records, scripts, resume=False):
         jobs[node] = job_id
         return job_id
 
-    def missing_indices(predicate, maximum):
-        indices = [str(index) for index, row in enumerate(records) if not predicate(row)]
-        return (",".join(indices) + f"%{maximum}") if resume and indices else ""
+    def missing_indices(predicate):
+        if not resume:
+            return ""
+        return ",".join(str(index) for index, row in enumerate(records) if not predicate(row))
 
     prepare_array = missing_indices(
         lambda row: _file_ready(row["rna_manifest"], True) and
-                    _file_ready(row["atac_manifest"], True),
-        plan["resources"]["score_max_concurrent"])
-    rna_array = missing_indices(lambda row: _file_ready(row["rna_scores"], True),
-                                plan["resources"]["score_max_concurrent"])
-    atac_array = missing_indices(lambda row: _file_ready(row["atac_scores"], True),
-                                 plan["resources"]["score_max_concurrent"])
+                    _file_ready(row["atac_manifest"], True))
+    rna_array = missing_indices(lambda row: _file_ready(row["rna_scores"], True))
+    atac_array = missing_indices(lambda row: _file_ready(row["atac_scores"], True))
     missing_workers = [str(index) for index, phase in enumerate(ANALYSIS_TASKS)
                        if not _file_ready(stage_root / "worker_results" /
                                           f"{index:02d}_{phase}.json")]
-    validation_array = (",".join(missing_workers) +
-                        f"%{plan['resources']['worker_max_concurrent']}") \
-        if resume and missing_workers else ""
+    validation_array = ",".join(missing_workers) if resume else ""
 
     baseline_job = submit("baseline") if "baseline" in scripts else ""
     prepare_job = submit("prepare", array_spec=prepare_array)
@@ -1050,14 +1090,12 @@ def run_stage(args):
                           for row in records],
         "score_array_tasks": len(records),
         "score_maximum_envelope": {
-            "cpus": plan["resources"]["score_cpus"] *
-                plan["resources"]["score_max_concurrent"],
-            "memory": f"{plan['resources']['score_max_concurrent']} x {plan['resources']['score_memory']}"},
+            "cpus": plan["resources"]["score_cpus"] * len(records),
+            "memory": f"{len(records)} x {plan['resources']['score_memory']}"},
         "validation_worker_tasks": len(ANALYSIS_TASKS),
         "validation_maximum_envelope": {
-            "cpus": plan["resources"]["worker_cpus"] *
-                plan["resources"]["worker_max_concurrent"],
-            "memory": f"{plan['resources']['worker_max_concurrent']} x {plan['resources']['worker_memory']}"},
+            "cpus": plan["resources"]["worker_cpus"] * len(ANALYSIS_TASKS),
+            "memory": f"{len(ANALYSIS_TASKS)} x {plan['resources']['worker_memory']}"},
         "scripts": {key: str(value) for key, value in scripts.items()},
         "submit": bool(args.submit),
     }, indent=2))
@@ -1097,8 +1135,7 @@ def resume_stage(args):
         plan = _transition_submitted(stage_root, plan, resume=True)
         if not missing:
             return finalize_repair(argparse.Namespace(stage_root=str(stage_root)))
-        array_spec = ",".join(str(value) for value in missing) + \
-            f"%{plan['resources']['max_concurrent']}"
+        array_spec = ",".join(str(value) for value in missing)
         repair_job = _submit_sbatch(scripts["repair"], stage_root,
                                     array_override=array_spec)
         plan = _save_submission(stage_root, plan, "repair_resume", repair_job, "", array_spec)
@@ -1141,7 +1178,7 @@ def run_repair(args):
     executable = [row for row in all_rows if _lib_name(row.get("library", "")) in selected
                   and _repair_row_executable(row)]
     payload = {
-        "schema_version": "joint_doublet_repair_stage_plan_v2",
+        "schema_version": "joint_doublet_repair_stage_plan_v3",
         "release": RELEASE, "workflow_action": "REPAIR_MOLECULE_SIDECARS",
         "stage_kind": "REPAIR", "validation_root": str(validation_root),
         "validation_plan_hash": root_plan.get("plan_hash", ""),
@@ -1151,7 +1188,6 @@ def run_repair(args):
         "tool_bin_root": str(Path(args.tool_bin_root).resolve()),
         "resources": {"cpus": args.repair_cpus, "threads": args.repair_threads,
                       "memory": args.repair_memory,
-                      "max_concurrent": args.repair_max_concurrent,
                       "time": args.time, "partition": args.partition},
         "temp_root": str(Path(args.temp_root).resolve()) if args.temp_root else "",
     }
@@ -1160,7 +1196,7 @@ def run_repair(args):
     if stage_root.exists():
         if plan_path.is_file():
             plan = json.loads(plan_path.read_text())
-            if plan.get("immutable_hash") != immutable_hash:
+            if not matches_stage_plan(payload, plan):
                 raise RuntimeError("existing repair plan does not match command")
         elif any(stage_root.iterdir()):
             raise RuntimeError(f"foreign nonempty repair root: {stage_root}")
@@ -1179,28 +1215,57 @@ def run_repair(args):
                      "submission_history": [], "created_utc": utc_now()})
         atomic_json(plan_path, plan)
     task_rows = []
+    _, source_tasks = load_source_tasks(root_plan["source_output_root"])
     for index, row in enumerate(executable):
         item = dict(row)
+        item["assay"] = item["assay"].upper()
+        if item["assay"] not in {"RNA", "ATAC"}:
+            raise ValueError(f"Unknown pileup repair assay: {item['assay']}")
+        if item["assay"] == "ATAC":
+            library_number = int(_lib_name(item["library"])[3:])
+            original_roster = source_tasks.get(library_number, {}).get("rna_barcodes", "")
+            if original_roster:
+                item["rna_barcodes"] = original_roster
+            if not item.get("rna_barcodes") or item["rna_barcodes"] == "UNRESOLVED":
+                raise ValueError(f"Missing library-specific filtered RNA barcode roster for {item['library']}")
+        else:
+            item["rna_barcodes"] = "NA"
         item["task_index"] = index
         task_rows.append(item)
     task_manifest = stage_root / "manifests" / "repair_tasks.tsv"
     fields = list(task_rows[0]) if task_rows else ["task_index", "library", "assay"]
-    write_tsv(task_manifest, task_rows, fields)
+    _write_array_tasks(task_manifest, task_rows, fields)
     scripts = {}
     if task_rows:
-        variables = " ".join(fields)
-        demux = Path(plan["tool_bin_root"]) / "demux_parallel"
-        array = f"0-{len(task_rows)-1}%{plan['resources']['max_concurrent']}"
+        # Read only known executable columns. Optional, empty TSV fields must not shift paths.
+        columns = ("assay", "input_bam", "rna_barcodes", "whitelist", "panel", "output_prefix",
+                   "variant_qual", "error_ref", "error_alt", "error_sigma", "min_mapq", "exclude_flags")
+        select_fields = 'print ' + ','.join('$' + str(fields.index(k) + 1) for k in columns)
+        variables = " ".join(columns)
+        tool_root = Path(plan["tool_bin_root"])
+        demux = tool_root / "demux_parallel"
+        array = f"0-{len(task_rows)-1}"
         body = _sbatch_header("repair", {
             **plan, "resources": {"time": plan["resources"]["time"],
                                    "partition": plan["resources"]["partition"]}},
             array, plan["resources"]["cpus"], plan["resources"]["memory"]) + f'''
-TASK_LINE="$(awk -v task="$SLURM_ARRAY_TASK_ID" 'NR == task + 2 {{print; exit}}' {shlex.quote(str(task_manifest))})"
+TASK_LINE="$(awk -F '\t' -v OFS='\t' -v task="$SLURM_ARRAY_TASK_ID" 'NR == task + 2 {{{select_fields}; exit}}' {shlex.quote(str(task_manifest))})"
 [[ -n "$TASK_LINE" ]] || exit 1
-IFS=$'\\t' read -r {variables} <<< "$TASK_LINE"
+IFS=$'\\x1f' read -r {variables} <<< "${{TASK_LINE//$'\\t'/$'\\x1f'}}"
 for required in "$input_bam" "$panel" "$whitelist"; do [[ -s "$required" ]] || exit 1; done
-[[ -s "${{input_bam}}.bai" || -s "${{input_bam%.bam}}.bai" ]] || exit 1
 mkdir -p "$(dirname "$output_prefix")"
+if [[ "$assay" == ATAC ]]; then
+  python3 -B {shlex.quote(str(tool_root / "atac_joint_pileup.py"))} \
+    --bam "$input_bam" --rna-barcodes "$rna_barcodes" --barcodes "$whitelist" \
+    --panel "$panel" --prefix "$output_prefix" --binary {shlex.quote(str(demux))} \
+    --splitter {shlex.quote(str(tool_root / "atac_rna_cb_split"))} \
+    --qual "$variant_qual" --error-ref "$error_ref" --error-alt "$error_alt" \
+    --error-sigma "$error_sigma" --min-mapq "$min_mapq" --exclude-flags "$exclude_flags" \
+    --threads {plan['resources']['threads']}
+  exit 0
+fi
+[[ -s "${{input_bam}}.bai" || -s "${{input_bam%.bam}}.bai" || \
+   -s "${{input_bam}}.csi" || -s "${{input_bam%.bam}}.csi" ]] || exit 1
 {shlex.quote(str(demux))} -b "$input_bam" -o "$output_prefix" -v "$panel" \
   --barcodes "$whitelist" --qual "$variant_qual" --error_ref "$error_ref" \
   --error_alt "$error_alt" --error_sigma "$error_sigma" --min-mapq "$min_mapq" \
@@ -1231,8 +1296,8 @@ python3 -B {shlex.quote(str(validator))} finalize-repair --stage-root {shlex.quo
                       "array_mapping": [{"task": row["task_index"],
                                          "library": row.get("library"),
                                          "assay": row.get("assay")} for row in task_rows],
-                      "maximum_envelope": {"cpus": args.repair_cpus * args.repair_max_concurrent,
-                                           "memory": f"{args.repair_max_concurrent} x {args.repair_memory}"},
+                      "maximum_envelope": {"cpus": args.repair_cpus * len(task_rows),
+                                           "memory": f"{len(task_rows)} x {args.repair_memory}"},
                       "submit": bool(args.submit)}, indent=2))
     if not args.submit:
         return 0
@@ -1240,12 +1305,21 @@ python3 -B {shlex.quote(str(validator))} finalize-repair --stage-root {shlex.quo
     if not task_rows:
         return finalize_repair(argparse.Namespace(stage_root=str(stage_root)))
     job = _submit_sbatch(scripts["repair"], stage_root)
-    plan = _save_submission(stage_root, plan, "repair", job, "",
-                            f"0-{len(task_rows)-1}%{args.repair_max_concurrent}")
+    plan = _save_submission(stage_root, plan, "repair", job, "", array)
     final_job = _submit_sbatch(scripts["finalize"], stage_root, f"afterany:{job}")
     _save_submission(stage_root, plan, "finalize", final_job, f"afterany:{job}")
     print(json.dumps({"submitted_jobs": {"repair": job, "finalize": final_job}}, indent=2))
     return 0
+
+
+def repair_complete(row):
+    prefix = row.get("output_prefix", "")
+    if not prefix:
+        return False
+    if row["assay"].upper() == "ATAC":
+        return pileup_status(prefix) in {"READY", "NO_CALLED_CANDIDATES"}
+    return all(_file_ready(prefix + suffix, suffix.endswith(".gz")) for suffix in
+               (".samples", ".pileup_sites.tsv.gz", ".pileup_obs.tsv.gz", ".pileup_molecules.tsv.gz"))
 
 
 def finalize_repair(args):
@@ -1254,10 +1328,7 @@ def finalize_repair(args):
     failed = []
     for row in tasks:
         prefix = row.get("output_prefix", "")
-        if not prefix or not all(_file_ready(prefix + suffix, suffix.endswith(".gz"))
-                                 for suffix in (".samples", ".pileup_sites.tsv.gz",
-                                                ".pileup_obs.tsv.gz",
-                                                ".pileup_molecules.tsv.gz")):
+        if not repair_complete(row):
             failed.append({"library": row.get("library"), "assay": row.get("assay"),
                            "output_prefix": prefix})
     status_value = "COMPLETE" if not failed else "FAILED"
@@ -1639,8 +1710,8 @@ def checkpoint_stage(args):
 
 
 def _no_rescore_plan(args, libraries, stage_root, targeted_root):
-    if int(args.calibration_library) != 25:
-        raise RuntimeError("this pilot requires calibration Library 25")
+    if int(args.calibration_library) != CALIBRATION_LIBRARY:
+        raise RuntimeError(f"this pilot requires calibration Library {CALIBRATION_LIBRARY}")
     plan = {
         "schema_version": "joint_doublet_no_rescore_plan_v4",
         "scientific_method_version": SCIENTIFIC_METHOD_VERSION,
@@ -1649,7 +1720,7 @@ def _no_rescore_plan(args, libraries, stage_root, targeted_root):
         "stage_kind": "NO_RESCORE_REANALYSIS",
         "state": "RUN_PLANNED",
         "libraries": libraries,
-        "primary_development_libraries": [7, 9, 12, 17, 20, 29],
+        "primary_development_libraries": list(_EXPERIMENT["PRIMARY_LIBRARIES"]),
         "calibration_library": int(args.calibration_library),
         "forbidden_libraries": list(NO_RESCORE_PROTECTED_LIBRARIES),
         "existing_stage_root": str(Path(args.source_output_root).resolve()),
@@ -1796,8 +1867,8 @@ def validate_no_rescore_artifacts(stage_root, plan, require_terminal=True,
             if path.is_file() else (False, 0, list(fields))
         if not valid:
             problems.append(f"INVALID_GZIP_TABLE:{name}:{','.join(missing)}")
-        if name == "frozen_59_target_evidence.tsv.gz" and rows != 59:
-            problems.append(f"FROZEN_TARGET_ROW_COUNT:{rows}!=59")
+        if name == "frozen_59_target_evidence.tsv.gz" and rows != sum(_EXPERIMENT["FROZEN_TARGET_COUNTS"].values()):
+            problems.append(f"FROZEN_TARGET_ROW_COUNT:{rows}!={sum(_EXPERIMENT['FROZEN_TARGET_COUNTS'].values())}")
         table_details[name] = {"valid": valid, "rows": rows,
                                "missing_fields": missing}
     for name in (
@@ -1853,7 +1924,7 @@ def validate_no_rescore_artifacts(stage_root, plan, require_terminal=True,
         expected_status = {
             "schema_version": "joint_doublet_no_rescore_operational_status_v4",
             "scientific_method_version": SCIENTIFIC_METHOD_VERSION,
-            "calibration_library": 25,
+            "calibration_library": CALIBRATION_LIBRARY,
             "operational_status": "EXECUTION_COMPLETE",
             "workload_generation_id": plan.get("workload_generation_id"),
             "action": "NO_RESCORE_REANALYSIS",
@@ -1868,7 +1939,7 @@ def validate_no_rescore_artifacts(stage_root, plan, require_terminal=True,
     # Validate exact frozen identities against the explicitly configured
     # authoritative ordered manifest, not a row-count surrogate.
     shipped_frozen = Path(plan.get("frozen_spec", ""))
-    copied_frozen = stage_root / "manifests" / "joint_doublet_frozen_targets_20260920.tsv"
+    copied_frozen = stage_root / "manifests" / FROZEN_TARGET_BASENAME
     try:
         from joint_doublet_no_rescore import load_frozen_targets, load_frozen_comparisons
         authoritative = load_frozen_targets(shipped_frozen)[1]
@@ -1969,7 +2040,7 @@ def validate_no_rescore_artifacts(stage_root, plan, require_terminal=True,
             "analysis/warnings_and_exclusions.tsv",
             "analysis/phase_runtime_accounting.tsv",
             "analysis/process_resource_usage.tsv", "analysis/process_time.txt",
-            "manifests/joint_doublet_frozen_targets_20260920.tsv",
+            f"manifests/{FROZEN_TARGET_BASENAME}",
             "manifests/no_rescore_input_manifest.tsv",
             "commands_actually_used.sh",
             "analysis/no_rescore_artifact_manifest.tsv",
@@ -1985,16 +2056,13 @@ def validate_no_rescore_artifacts(stage_root, plan, require_terminal=True,
             "proposal/target_comparison_balance.tsv",
             "proposal/control_capacity_and_reuse.tsv",
             "proposal/control_parent_eligibility.tsv.gz",
-            "proposal/frozen_targets_20260920.tsv",
+            f"proposal/{TARGETED_FROZEN_BASENAME}",
             "proposal/manifests/extraction_tasks.tsv",
             "proposal/manifests/analysis_tasks.tsv",
             "proposal/manifests/control_pairs_provisional.tsv",
-            "proposal/manifests/lib12.rna_targeted_manifest.tsv.gz",
-            "proposal/manifests/lib12.atac_targeted_manifest.tsv.gz",
-            "proposal/manifests/lib20.rna_targeted_manifest.tsv.gz",
-            "proposal/manifests/lib20.atac_targeted_manifest.tsv.gz",
-            "proposal/manifests/lib29.rna_targeted_manifest.tsv.gz",
-            "proposal/manifests/lib29.atac_targeted_manifest.tsv.gz",
+            *(f"proposal/manifests/lib{library}.{modality}_targeted_manifest.tsv.gz"
+              for library in _EXPERIMENT["TARGET_LIBRARIES"]
+              for modality in ("rna", "atac")),
             "proposal/benchmark_unsubmitted/manifests/extraction_tasks.tsv",
             "proposal/benchmark_unsubmitted/manifests/analysis_tasks.tsv"),
     }
@@ -2021,7 +2089,7 @@ def validate_no_rescore_artifacts(stage_root, plan, require_terminal=True,
                 "primary_calibration_reference_roster.tsv.gz",
                 "control_parent_eligibility.tsv.gz",
                 "control_capacity_and_reuse.tsv",
-                "frozen_targets_20260920.tsv", "workload_accounting.tsv",
+                TARGETED_FROZEN_BASENAME, "workload_accounting.tsv",
                 "resource_projection.json", "workload_blueprint.json",
                 "CURRENT_GENERATION.json", "exact_commands.json",
                 "TARGETED_WORKLOAD_RENDERED_UNSUBMITTED",
@@ -2157,7 +2225,7 @@ def finalize_no_rescore_completion(args):
     if not preliminary_path.is_file():
         raise RuntimeError("no-rescore finalizer requires preliminary marker")
     if plan.get("scientific_method_version") != SCIENTIFIC_METHOD_VERSION or \
-            int(plan.get("calibration_library", -1)) != 25:
+            int(plan.get("calibration_library", -1)) != CALIBRATION_LIBRARY:
         raise RuntimeError(
             "no-rescore plan scientific method/calibration binding mismatch")
     preliminary = json.loads(preliminary_path.read_text())
@@ -2183,7 +2251,7 @@ def finalize_no_rescore_completion(args):
     atomic_json(operational_status, {
         "schema_version": "joint_doublet_no_rescore_operational_status_v4",
         "scientific_method_version": SCIENTIFIC_METHOD_VERSION,
-        "calibration_library": 25,
+        "calibration_library": CALIBRATION_LIBRARY,
         "operational_status": "EXECUTION_COMPLETE",
         "scientific_status": preliminary.get(
             "scientific_status", "COMPLETE_WITH_SCIENTIFIC_WARNINGS"),
@@ -2206,7 +2274,7 @@ def finalize_no_rescore_completion(args):
             "process_time.txt", "operational_status.json")
     ]
     members.extend((
-        stage_root / "manifests" / "joint_doublet_frozen_targets_20260920.tsv",
+        stage_root / "manifests" / FROZEN_TARGET_BASENAME,
         stage_root / "manifests" / "no_rescore_input_manifest.tsv",
         stage_root / "commands_actually_used.sh", targeted_archive,
     ))
@@ -2537,8 +2605,8 @@ exit $status
 
 
 def no_rescore_status(args):
-    if int(args.calibration_library) != 25:
-        raise RuntimeError("no-rescore status requires calibration Library 25")
+    if int(args.calibration_library) != CALIBRATION_LIBRARY:
+        raise RuntimeError(f"no-rescore status requires calibration Library {CALIBRATION_LIBRARY}")
     stage_root = Path(args.stage_root)
     plan_path = stage_root / "manifests" / "no_rescore_plan.json"
     if not plan_path.is_file():
@@ -2589,8 +2657,8 @@ def no_rescore_status(args):
 
 
 def targeted_validation_control(args, scope, operation):
-    if int(args.calibration_library) != 25:
-        raise RuntimeError("targeted validation requires calibration Library 25")
+    if int(args.calibration_library) != CALIBRATION_LIBRARY:
+        raise RuntimeError(f"targeted validation requires calibration Library {CALIBRATION_LIBRARY}")
     if not args.targeted_output_root or \
             not Path(args.targeted_output_root).is_absolute():
         raise RuntimeError("targeted control requires an absolute targeted output root")
@@ -2605,7 +2673,7 @@ def targeted_validation_control(args, scope, operation):
         sys.executable, "-B", str(helper), "targeted-control",
         "--targeted-root", str(Path(args.targeted_output_root).resolve()),
         "--tool-bin-root", str(Path(args.tool_bin_root).resolve()),
-        "--calibration-library", "25",
+        "--calibration-library", str(CALIBRATION_LIBRARY),
         "--scope", scope, "--operation", operation,
     ]
     if args.submit:
@@ -2614,8 +2682,8 @@ def targeted_validation_control(args, scope, operation):
 
 
 def targeted_reproject(args):
-    if int(args.calibration_library) != 25:
-        raise RuntimeError("targeted reprojection requires calibration Library 25")
+    if int(args.calibration_library) != CALIBRATION_LIBRARY:
+        raise RuntimeError(f"targeted reprojection requires calibration Library {CALIBRATION_LIBRARY}")
     if args.submit:
         raise RuntimeError("targeted reprojection is non-submitting; omit --submit")
     if not args.targeted_output_root or \
@@ -2628,7 +2696,7 @@ def targeted_reproject(args):
         sys.executable, "-B", str(helper), "targeted-reproject",
         "--targeted-root", str(Path(args.targeted_output_root).resolve()),
         "--tool-bin-root", str(Path(args.tool_bin_root).resolve()),
-        "--calibration-library", "25",
+        "--calibration-library", str(CALIBRATION_LIBRARY),
     ]
     return subprocess.run(command, check=False).returncode
 
@@ -2642,12 +2710,7 @@ def stage_status_payload(stage_root):
     plan = json.loads(plan_path.read_text())
     if plan.get("stage_kind") == "REPAIR":
         tasks = list(read_tsv(stage_root / "manifests" / "repair_tasks.tsv"))
-        task_ok = []
-        for row in tasks:
-            prefix = row.get("output_prefix", "")
-            task_ok.append(bool(prefix) and all(_file_ready(prefix + suffix, suffix.endswith(".gz"))
-                for suffix in (".samples", ".pileup_sites.tsv.gz", ".pileup_obs.tsv.gz",
-                               ".pileup_molecules.tsv.gz")))
+        task_ok = [repair_complete(row) for row in tasks]
         nodes = {"repair": all(task_ok),
                  "finalize": _file_ready(stage_root / "MOLECULE_REPAIR_FINISHED")}
     else:
@@ -2759,7 +2822,7 @@ def finalize_checkpoint(args):
         raise RuntimeError("validation root is not owned by this workflow")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     package = root / "return_package" / f"joint_doublet_validation_return_{stamp}"
-    for directory in ("manifests", "tables", "plots", "code/changed_files_only"):
+    for directory in ("manifests", "tables", "plots"):
         (package / directory).mkdir(parents=True, exist_ok=True)
     reason = args.unavailable_reason or (
         "Scientific data-generating phases were not completed; see stage accounting.")
@@ -2767,9 +2830,8 @@ def finalize_checkpoint(args):
 
 Status: **incomplete**. This package does not contain a biological call set.
 
-The source-preserving implementation and local fixtures were prepared, but the
-scientific phases requiring the cluster data and coordinated installed build did
-not run in the producing environment. Every unavailable table exists explicitly
+Scientific phases were not completed for this checkpoint.
+Every unavailable table exists explicitly
 and says why; missing values must not be interpreted as zero or singlet evidence.
 
 Validation root: `{root}`
@@ -2783,7 +2845,8 @@ Read `01_validation_results.md`, then `manifests/validation_checks.tsv` and
         "Candidate-frequency-aware agreement", "Coverage matching/downsampling",
         "Molecule balancing", "New-source versus dosage-shift",
         "Quantity normalization/ablation", "Control null calibration",
-        "Transfer to Libraries 35/38", "Library 19 regression",
+        f"Transfer to Libraries {'/'.join(map(str, _EXPERIMENT['FROZEN_EVALUATION_LIBRARIES']))}",
+        f"Library {_EXPERIMENT['PATHOLOGICAL_HOLDOUT_LIBRARY']} regression",
         "Production-rule evidence",
     )
     atomic_text(package / "01_validation_results.md",
@@ -2805,8 +2868,9 @@ Read `01_validation_results.md`, then `manifests/validation_checks.tsv` and
         "null calibration", "coverage-control result", "molecule-balanced result",
         "new-source versus dosage-shift result",
         "occupancy versus state/library normalization", "control adequacy",
-        "transfer result for Library 35", "transfer result for Library 38",
-        "Library-19 regression result", "production-rule decision evidence",
+        *(f"transfer result for Library {library}"
+          for library in _EXPERIMENT["FROZEN_EVALUATION_LIBRARIES"]),
+        f"Library-{_EXPERIMENT['PATHOLOGICAL_HOLDOUT_LIBRARY']} regression result", "production-rule decision evidence",
     )]
     write_tsv(package / "tables" / "27_final_decision_record.tsv", decision_rows,
               list(decision_rows[0]))
@@ -2822,7 +2886,6 @@ Read `01_validation_results.md`, then `manifests/validation_checks.tsv` and
                               "reason": reason},
         "frozen_analysis_spec.json": {"state": "development_not_yet_frozen",
                                       "heldout_values_parsed": False},
-        "build_and_deployment_manifest.json": {"installation_status": "NOT_INSTALLED"},
     }
     for name, value in defaults.items():
         target = package / "manifests" / name
@@ -2833,119 +2896,6 @@ Read `01_validation_results.md`, then `manifests/validation_checks.tsv` and
                  "control_parent_partitions.tsv.gz",
                  "control_construction_manifest.tsv.gz"):
         _unavailable_table(package / "manifests" / name, name, reason)
-    if args.code_root:
-        code_root = Path(args.code_root).resolve()
-        changed = (
-            "Makefile", "src/tetra_score_calls.cpp",
-            "scripts/orchestrate_tetraploid.py",
-            "scripts/legacy_orchestrator.py",
-            "scripts/orchestrate_doublet.py",
-            "scripts/orchestrator_jobs.py",
-            "scripts/orchestrator_workers.py",
-            "plot/ambient_figures.py",
-            "Run_Parameters/tetraploid_defaults.json",
-            "scripts/identity_reconciliation.py",
-            "scripts/joint_doublet_validation.py",
-            "tests/test_joint_doublet_validation_fixture.py",
-        )
-        for relative in changed:
-            source = code_root / relative
-            if not source.is_file():
-                raise RuntimeError(f"changed source file is absent: {source}")
-            target = package / "code" / "changed_files_only" / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-        diff = subprocess.run(
-            ["git", "diff", "--binary", "--", *changed], cwd=code_root,
-            text=True, capture_output=True, check=False)
-        if diff.returncode != 0:
-            raise RuntimeError("could not generate unified patch: " + diff.stderr)
-        atomic_text(package / "code" / "changes.patch", diff.stdout)
-        source_hashes = {relative: sha256(code_root / relative)
-                         for relative in changed}
-        build_manifest = {
-            "schema_version": "joint_doublet_build_deployment_manifest_v1",
-            "release": RELEASE, "installation_status": "NOT_INSTALLED",
-            "compiler": "g++ local syntax/audit build",
-            "normal_cluster_build": "NOT_RUN_HTSLIB_HEADERS_ABSENT_LOCALLY",
-            "normal_cluster_flags": "repository Makefile CXXFLAGS_TET",
-            "audit_flags": "-Wall -Wextra -Wpedantic appended",
-            "audit_result": "PASS_NO_WARNINGS_WITH_LOCAL_BARCODE_LINK_STUB",
-            "python_compile": "PASS",
-            "joint_molecule_fixture": "PASS",
-            "candidate_relationship_fixture": "PASS",
-            "source_hashes": source_hashes,
-            "staged_tool_set": [
-                "tetra_score_calls", "orchestrate_tetraploid.py",
-                "legacy_orchestrator.py", "orchestrate_doublet.py",
-                "orchestrator_jobs.py", "orchestrator_workers.py",
-                "identity_reconciliation.py", "joint_doublet_validation.py",
-                "plot/ambient_figures.py", "Run_Parameters/tetraploid_defaults.json"],
-            "rollback_mapping": "created at installation time by command_record.sh",
-        }
-        atomic_json(package / "manifests" / "build_and_deployment_manifest.json",
-                    build_manifest)
-        atomic_text(package / "code" / "LOCAL_TEST_RESULTS.md", """# Local test results
-
-- Python byte-compilation: PASS for both modified scripts, the new validation helper, and the fixture.
-- C++ audit syntax build with `-Wall -Wextra -Wpedantic`: PASS with no warnings.
-- Linked executable using only a local barcode-symbol stub: PASS.
-- End-to-end molecule fixture: PASS for duplicate collapse, multi-SNP linked-unit weighting, K rule, one-versus-four-thread identity, missing optional sidecar, isolated malformed cell row, and corrupt schema failure.
-- Repository normal Makefile build: BLOCKED before scorer compilation because this workspace lacks `htslib/sam.h`. The exact cluster build remains required against HTSlib 1.20.
-- Cluster/BeeGFS scientific execution: NOT RUN because `/mnt/beegfs`, `/nvme/software/packages/cellbouncer/dev/bin`, `sbatch`, and `squeue` are unavailable here.
-""")
-        validation_root = "/mnt/beegfs/tetraploid_multiome_cis_trans/3P/analysis/aggregate_library_analysis/joint_doublet_validation_20260917_v1"
-        source_root = "/mnt/beegfs/tetraploid_multiome_cis_trans/3P/analysis/aggregate_library_analysis/joint_doublet"
-        gather_root = source_root + "/partial_gathers/paired_20260917T200652Z"
-        user_repo = "/home/b/cellbouncer-parallel"
-        commands = f"""#!/bin/bash
-set -euo pipefail
-module purge
-module load miniforge/3 genomics-base/latest htslib/1.20
-
-# Build the existing scorer target, then stage only the coordinated artifacts.
-cd {user_repo}
-make tetra_score_calls
-mkdir -p {user_repo}/staged_joint_doublet_validation/plot {user_repo}/staged_joint_doublet_validation/Run_Parameters
-cp tetra_score_calls scripts/orchestrate_tetraploid.py scripts/legacy_orchestrator.py scripts/orchestrate_doublet.py scripts/orchestrator_jobs.py scripts/orchestrator_workers.py scripts/identity_reconciliation.py scripts/joint_doublet_validation.py {user_repo}/staged_joint_doublet_validation/
-cp plot/ambient_figures.py {user_repo}/staged_joint_doublet_validation/plot/
-cp Run_Parameters/tetraploid_defaults.json {user_repo}/staged_joint_doublet_validation/Run_Parameters/
-chmod 755 {user_repo}/staged_joint_doublet_validation/tetra_score_calls {user_repo}/staged_joint_doublet_validation/*.py {user_repo}/staged_joint_doublet_validation/plot/*.py
-chmod 644 {user_repo}/staged_joint_doublet_validation/Run_Parameters/*.json
-
-# User-controlled coordinated installation. Backups are timestamped and rollbackable.
-install_root=/nvme/software/packages/cellbouncer/dev/bin
-plot_root=/nvme/software/packages/cellbouncer/dev/plot
-parameters_root=/nvme/software/packages/cellbouncer/dev/Run_Parameters
-backup_root=/nvme/software/packages/cellbouncer/dev/backups/joint_doublet_validation_20260918
-mkdir -p "$install_root" "$plot_root" "$parameters_root" "$backup_root/plot" "$backup_root/Run_Parameters"
-for name in tetra_score_calls orchestrate_tetraploid.py legacy_orchestrator.py orchestrate_doublet.py orchestrator_jobs.py orchestrator_workers.py identity_reconciliation.py joint_doublet_validation.py; do
-  if [[ -e "$install_root/$name" ]]; then cp -a "$install_root/$name" "$backup_root/$name"; fi
-  install -m 0755 "{user_repo}/staged_joint_doublet_validation/$name" "$install_root/$name.new"
-  mv -f "$install_root/$name.new" "$install_root/$name"
-done
-if [[ -e "$plot_root/ambient_figures.py" ]]; then cp -a "$plot_root/ambient_figures.py" "$backup_root/plot/ambient_figures.py"; fi
-install -m 0755 "{user_repo}/staged_joint_doublet_validation/plot/ambient_figures.py" "$plot_root/ambient_figures.py.new"
-mv -f "$plot_root/ambient_figures.py.new" "$plot_root/ambient_figures.py"
-if [[ -e "$parameters_root/tetraploid_defaults.json" ]]; then cp -a "$parameters_root/tetraploid_defaults.json" "$backup_root/Run_Parameters/tetraploid_defaults.json"; fi
-install -m 0644 "{user_repo}/staged_joint_doublet_validation/Run_Parameters/tetraploid_defaults.json" "$parameters_root/tetraploid_defaults.json.new"
-mv -f "$parameters_root/tetraploid_defaults.json.new" "$parameters_root/tetraploid_defaults.json"
-
-# Phase 0A dry run. Repeat the identical command with --submit only after inspection.
-python3 -B "$install_root/orchestrate_tetraploid.py" --stage JOINT_DOUBLET --libraries 1-29 35 38 --joint-doublet-action VALIDATION_PREFLIGHT --joint-doublet-source-output-root {source_root} --joint-doublet-partial-output-root {gather_root} --joint-doublet-validation-root {validation_root} --joint-doublet-calibration-library 25 --joint-doublet-heldout-libraries 35 38 --joint-doublet-regression-libraries 19 --joint-doublet-evidence-mode SITE_AND_MOLECULE --joint-doublet-partition compute
-
-# File-driven status. Scientific stage submission is intentionally unavailable
-# in this checkpoint and must not be attempted until its missing worker graph is implemented.
-python3 -B "$install_root/orchestrate_tetraploid.py" --stage JOINT_DOUBLET --libraries 1-29 35 38 --joint-doublet-action DERIVATIVE_STATUS --joint-doublet-validation-root {validation_root}
-
-# Rollback (run only if installation verification fails):
-# for name in tetra_score_calls orchestrate_tetraploid.py legacy_orchestrator.py orchestrate_doublet.py orchestrator_jobs.py orchestrator_workers.py identity_reconciliation.py joint_doublet_validation.py; do
-#   test -e "$backup_root/$name" && install -m 0755 "$backup_root/$name" "$install_root/$name"
-# done
-# test -e "$backup_root/plot/ambient_figures.py" && install -m 0755 "$backup_root/plot/ambient_figures.py" "$plot_root/ambient_figures.py"
-# test -e "$backup_root/Run_Parameters/tetraploid_defaults.json" && install -m 0644 "$backup_root/Run_Parameters/tetraploid_defaults.json" "$parameters_root/tetraploid_defaults.json"
-"""
-        atomic_text(package / "code" / "command_record.sh", commands)
     checks_target = package / "manifests" / "validation_checks.tsv"
     if not checks_target.exists():
         _unavailable_table(checks_target, "validation checks", reason)
@@ -2997,7 +2947,7 @@ def build_parser():
     parser.add_argument("--stage-root", default="")
     parser.add_argument("--workflow-action", default="")
     parser.add_argument("--tool-bin-root", default="")
-    parser.add_argument("--calibration-library", default="25")
+    parser.add_argument("--calibration-library", default=str(CALIBRATION_LIBRARY))
     parser.add_argument("--heldout-libraries", nargs="*", default=[])
     parser.add_argument("--regression-libraries", nargs="*", default=[])
     parser.add_argument("--evidence-mode", default="SITE_AND_MOLECULE")
@@ -3010,14 +2960,14 @@ def build_parser():
     parser.add_argument("--targeted-output-root", default="")
     parser.add_argument("--score-cpus", type=int, default=16)
     parser.add_argument("--score-memory", default="96G")
-    parser.add_argument("--score-max-concurrent", type=int, default=4)
+    parser.add_argument("--score-max-concurrent", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--worker-cpus", type=int, default=8)
     parser.add_argument("--worker-memory", default="32G")
-    parser.add_argument("--worker-max-concurrent", type=int, default=12)
+    parser.add_argument("--worker-max-concurrent", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--repair-cpus", type=int, default=40)
     parser.add_argument("--repair-threads", type=int, default=32)
     parser.add_argument("--repair-memory", default="256G")
-    parser.add_argument("--repair-max-concurrent", type=int, default=2)
+    parser.add_argument("--repair-max-concurrent", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--gather-cpus", type=int, default=1)
     parser.add_argument("--gather-memory", default="256G")
     parser.add_argument("--analysis-cpus", type=int, default=1)
@@ -3036,7 +2986,8 @@ def build_parser():
                         default="scores")
     parser.add_argument("--submit", action="store_true")
     parser.add_argument("--unavailable-reason", default="")
-    parser.add_argument("--code-root", default="")
+    parser.add_argument("--code-root", default="",
+                        help="Retired source-bundle option, accepted for old commands; packages contain results only")
     return parser
 
 
