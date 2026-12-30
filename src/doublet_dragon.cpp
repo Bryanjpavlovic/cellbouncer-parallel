@@ -508,16 +508,25 @@ a file name prefix.\n", outbase.c_str());
 
     solver.add_weights(weights);
     
-    solver.solve();
-    vector<double> results_max = solver.results;
-    double llmax = solver.log_likelihood;
+    vector<double> results_max;
+    double llmax = -INFINITY;
+    if (solver.solve() && std::isfinite(solver.log_likelihood) &&
+        solver.results.size() == static_cast<size_t>(idx_global)){
+        results_max = solver.results;
+        llmax = solver.log_likelihood;
+    }
     for (double p = 0.05; p < 1; p += 0.05){
         solver.set_param(0, p);
-        solver.solve();
-        if (solver.log_likelihood > llmax){
+        if (solver.solve() && std::isfinite(solver.log_likelihood) &&
+            solver.results.size() == static_cast<size_t>(idx_global) &&
+            solver.log_likelihood > llmax){
             results_max = solver.results;
             llmax = solver.log_likelihood;
-        } 
+        }
+    }
+    if (results_max.empty()){
+        fprintf(stderr, "ERROR: no doublet-rate fit converged; no output written.\n");
+        return 1;
     }
 
     if (outbase[outbase.length()-1] == '.'){
