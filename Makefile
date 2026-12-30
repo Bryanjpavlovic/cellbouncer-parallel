@@ -32,7 +32,6 @@ CXXFLAGS_TET = -std=c++11 -fPIC -D_REENTRANT -DBC_LENX2=$(BC_LENX2) -DKX2=$(KX2)
                -O3 $(ARCHFLAGS) -fopenmp
 CXXFLAGS_CACHE = -std=c++17 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) -Wall -Wextra -pedantic
 CXXFLAGS_MT = -std=c++17 -fPIC -D_REENTRANT -DCELLBOUNCER_SOURCE_REVISION=\"$(SOURCE_REVISION)\" -O3 $(ARCHFLAGS) -Wall -Wextra -pedantic
-CXXFLAGS_SCRUB = -std=c++11 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) -Wall -Wextra
 CFLAGS = -fPIC -DBC_LENX2=$(BC_LENX2) -DKX2=$(KX2) -O3 $(ARCHFLAGS)
 
 # Refactored sources include the unified headers directly.
@@ -55,7 +54,6 @@ DEPS2 = -lz -lhts -lpthread
 DEPS2_PARALLEL = -lz -lhts -lpthread -lrt
 DEPS_CACHE = -lhts -lz -lpthread
 DEPS_MT = -lhts -lz -lpthread
-DEPS_SCRUB = -lhts -lz -lpthread
 BUILD_DIR_STAMP = build/.directory_ready
 HTSWRAPPER_HEADER_STAMP = include/htswrapper/.headers_installed
 
@@ -71,8 +69,7 @@ ORCHESTRATOR_BINS = demux_parallel atac_fragment_evidence atac_ambient_model vcf
                     tet_contam_estimate legacy2c_contam_estimate \
                     tetra_score_calls tetra_refine mt_identity_score \
                     bam_window_coverage downsample_vcf_parallel atac_rna_cb_split atac_bam_verify
-AUX_ROOT_BINS = demux_mt demux_species demux_tags doublet_dragon bulkprops \
-                bam_ram_host_daemon genotype_scrub_bam snps_per_read
+AUX_ROOT_BINS = demux_mt demux_species demux_tags doublet_dragon bulkprops snps_per_read
 # Include retired tools now owned by tet-mito or align_pipelines.
 DEPRECATED_BINS = demux_vcf quant_contam quant3_contam quant3_contam_ap \
                   quant3_contam_empty_drops downsample_vcf \
@@ -319,15 +316,6 @@ bin/bulkprops: src/bulkprops.cpp src/vcf_hts.h src/io.h build/common_parallel.o 
 	+$(COMP) $(CXXIFLAGS) $(CXXFLAGS_PARALLEL) build/common_parallel.o \
 	    build/io_parallel.o build/vcf_hts.o src/bulkprops.cpp \
 	    -o $@ $(LFLAGS_PARALLEL) $(DEPS) $(DEPS2_PARALLEL)
-
-bin/bam_ram_host_daemon: src/bam_ram_host_daemon.cpp
-	$(COMP) -std=c++11 -O3 $(ARCHFLAGS) src/bam_ram_host_daemon.cpp -o $@ -lpthread
-
-build/genotype_scrub_bam.o: src/genotype_scrub_bam.cpp Makefile | $(BUILD_DIR_STAMP)
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_SCRUB) -c src/genotype_scrub_bam.cpp -o $@
-
-bin/genotype_scrub_bam: build/genotype_scrub_bam.o
-	$(COMP) $< -o $@ $(LFLAGS) $(DEPS_SCRUB)
 
 bin/snps_per_read: src/snps_per_read.cpp $(HTSWRAPPER_HEADER_STAMP) | lib/libhtswrapper.a
 	$(COMP) $(CXXIFLAGS) -std=c++17 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) \
