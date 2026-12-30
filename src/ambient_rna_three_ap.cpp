@@ -8179,7 +8179,7 @@ pair<double, double> contamFinder3::est_error_rates(bool init){
     double this_e_a = e_a;
 
     try{
-        solver.solve();
+        if (!solver.solve()) throw std::runtime_error("Error-rate solver failed");
     
         this_e_r = solver.results[0];
         this_e_a = solver.results[1];
