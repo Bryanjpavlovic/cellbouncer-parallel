@@ -1774,8 +1774,13 @@ void contamFinder::bootstrap_amb_prof(int n_boots, map<int, double>& dirichlet_p
         solver.add_data("k", k_boot);
         solver.add_data("p_e", p_e_boot);
         solver.add_data("c", c_boot);
-        solver.solve();
-        
+        if (!solver.solve() || !std::isfinite(solver.log_likelihood) ||
+            solver.results_mixcomp.size() != dirprops.size()){
+            std::ostringstream message;
+            message << "legacy ambient bootstrap sample " << b + 1
+                    << " failed; uncertainty was not updated";
+            throw std::runtime_error(message.str());
+        }
         for (int x = 0; x < solver.results_mixcomp.size(); ++x){
             dirprops[x].push_back(solver.results_mixcomp[x]);
         }
