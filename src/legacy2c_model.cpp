@@ -2365,7 +2365,10 @@ pair<double, double> contamFinder::est_error_rates(bool init){
     double this_e_a = e_a;
 
     try{
-        solver.solve();
+        if (!solver.solve()){
+            fprintf(stderr, "Error inferring error rates; keeping initial values.\n");
+            return make_pair(this_e_r, this_e_a);
+        }
     
         this_e_r = solver.results[0];
         this_e_a = solver.results[1];
@@ -2376,6 +2379,9 @@ pair<double, double> contamFinder::est_error_rates(bool init){
             fprintf(stderr, "unknown error\n");
             exit(1);
         }
+        fprintf(stderr, "Error inferring error rates; keeping initial values.\n");
+    }
+    catch (const optimML::math_error&){
         fprintf(stderr, "Error inferring error rates; keeping initial values.\n");
     }
     return make_pair(this_e_r, this_e_a);
