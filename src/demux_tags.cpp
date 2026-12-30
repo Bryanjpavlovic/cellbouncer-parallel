@@ -3,6 +3,7 @@
 #include <getopt.h>
 #include <argp.h>
 #include <string>
+#include <stdexcept>
 #include <algorithm>
 #include <vector>
 #include <iterator>
@@ -1014,7 +1015,8 @@ void get_model(map<int, int>& idx2idx,
     int nmod = idx2idx.size();
     
     bool success = false;
-    while (!success){
+    const int max_attempts = 10;
+    for (int attempt = 0; !success && attempt < max_attempts; ++attempt){
         vector<double> logtots;
         vector<double> logpercs;
         vector<double> logitpercs;
@@ -1133,9 +1135,8 @@ void get_model(map<int, int>& idx2idx,
                 sprintf(&bufx[0], "x_%d", (int)tags.size());
                 bufxstr = bufx;
                 solv.add_data(bufxstr, pbgs);
-                solv.solve();
-                dircoeffs = solv.results;
-                success = true;
+                success = solv.solve();
+                if (success) dircoeffs = solv.results;
 
             }
             else{
@@ -1160,9 +1161,8 @@ void get_model(map<int, int>& idx2idx,
                 }
                 solv.add_data("tot", inset);
                 solv.set_threads(nthreads);
-                solv.solve();
-                dircoeffs = solv.results;
-                success = true;
+                success = solv.solve();
+                if (success) dircoeffs = solv.results;
             }
             /* 
             // Block to print predicted vs actual fractions    
@@ -1183,7 +1183,13 @@ void get_model(map<int, int>& idx2idx,
 
         }
         catch (int err){
-            // Weird math error with GLM. Re-sample counts and try again.
+            success = false;
+        }
+        catch (const optimML::math_error&){
+            success = false;
+        }
+        if (!success && attempt + 1 < max_attempts){
+            // Retry failed fits using the existing simulated-count resampling.
             fprintf(stderr, "Resampling...\n");
             for (int i = 0; i < nsamp; ++i){
                 // Background
@@ -1194,9 +1200,12 @@ void get_model(map<int, int>& idx2idx,
                 for (set<int>::iterator t = tags.begin(); t != tags.end(); ++t){
                     model_samps[*t][i] = rexp(1.0/himeans[*t]);
                 }
-            }        
+            }
         }
-    } 
+    }
+    if (!success){
+        throw std::runtime_error("tag model fitting failed after 10 simulated-count samples");
+    }
 }
 
 double assign_cells_aux(vector<vector<double> >& obs,
