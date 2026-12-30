@@ -1,5 +1,6 @@
 #include "common.h"
 #include <string>
+#include <stdexcept>
 #include <algorithm>
 #include <vector>
 #include <iterator>
@@ -691,7 +692,7 @@ void fit_dirichlet(vector<double>& mle_fracs,
     }
     
     try {
-        dirsolver.solve();
+        if (!dirsolver.solve()) throw std::runtime_error("Dirichlet solver failed");
         for (int j = 0; j < n_samples; ++j){
             dirichlet_mle.push_back(dirsolver.results[j]);
         }
