@@ -1172,6 +1172,9 @@ void contamFinder::est_contam_cells(){
         catch (int exc){
             // pass
         }
+        catch (const optimML::math_error&){
+            // Keep the same per-cell fallback for typed numerical errors.
+        }
         // Set SE to 0 if we did not find a maximum-likelihood estimate in the range (0,1) 
         contam_rate.emplace(ci->first, c_cell_map);
         cell_c_maps.push_back(c_cell_map);
