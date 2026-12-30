@@ -342,7 +342,7 @@ bool contam_profiler_gex::get_profile(){
     profile_set = false;
 
     try{
-        mnsolver.solve();
+        if (!mnsolver.solve()) return false;
         
         // Extract profiles and save them.
         for (int i = 0; i < n_grp2; ++i){
@@ -367,6 +367,9 @@ bool contam_profiler_gex::get_profile(){
     } 
     catch(int errcode){
         // Something went wrong with solution.
+        return false;
+    }
+    catch (const optimML::math_error&){
         return false;
     }
     
