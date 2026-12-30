@@ -3,7 +3,7 @@
 	url = https://github.com/Bryanjpavlovic/mixtureDist.git
 [submodule "htswrapper"]
 	path = dependencies/htswrapper
-	url = git@github.com:nkschaefer/htswrapper.git
+	url = https://github.com/Bryanjpavlovic/htswrapper.git
 [submodule "dependencies/optimML"]
 	path = dependencies/optimML
 	url = git@github.com:nkschaefer/optimML.git

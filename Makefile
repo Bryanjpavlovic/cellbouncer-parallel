@@ -416,15 +416,19 @@ build/libfastk.o: src/FASTK/libfastk.c src/FASTK/libfastk.h | $(BUILD_DIR_STAMP)
 # -----------------------------------------------------------------------------
 
 lib/libhtswrapper.a:
-	mkdir -p dependencies/htswrapper/build dependencies/htswrapper/lib bin/htswrapper
-	cd dependencies/htswrapper && \
-	    sed -E 's@\<(hash_bc|unhash_bc|khashtable_test|kmsuftree_test)([[:space:]:]|$$)@$(abspath bin/htswrapper)/\1\2@g' Makefile | \
-	    $(MAKE) -f - PREFIX=../.. BC_LENX2=$(BC_LENX2) KX2=$(KX2)
-	cd dependencies/htswrapper && $(MAKE) install PREFIX=../..
+	$(MAKE) -C dependencies/htswrapper install PREFIX="$(CURDIR)" \
+	    HTSLIB_ROOT="$(HTSLIB_PREFIX)" BINDIR="$(abspath bin/htswrapper)" \
+	    IFLAGS="-I$(HTSLIB_INCLUDE) -I$(CURDIR)/include" \
+	    LFLAGS="-L$(HTSLIB_LIB) $(HTSLIB_RPATH_FLAG) -L$(CURDIR)/lib" \
+	    BC_LENX2=$(BC_LENX2) KX2=$(KX2)
 
 $(HTSWRAPPER_HEADER_STAMP): lib/libhtswrapper.a
 	mkdir -p include/htswrapper
-	cd dependencies/htswrapper && $(MAKE) install PREFIX=../..
+	$(MAKE) -C dependencies/htswrapper install PREFIX="$(CURDIR)" \
+	    HTSLIB_ROOT="$(HTSLIB_PREFIX)" BINDIR="$(abspath bin/htswrapper)" \
+	    IFLAGS="-I$(HTSLIB_INCLUDE) -I$(CURDIR)/include" \
+	    LFLAGS="-L$(HTSLIB_LIB) $(HTSLIB_RPATH_FLAG) -L$(CURDIR)/lib" \
+	    BC_LENX2=$(BC_LENX2) KX2=$(KX2)
 	test -s include/htswrapper/bc.h
 	test -s include/htswrapper/bam.h
 	test -s include/htswrapper/gzreader.h
@@ -546,7 +550,7 @@ relocate_legacy_binaries: | bin
 	done
 
 clean_deps:
-	cd dependencies/htswrapper && $(MAKE) clean || true
+	$(MAKE) -C dependencies/htswrapper clean BINDIR="$(abspath bin/htswrapper)" || true
 	rm -f bin/htswrapper/hash_bc bin/htswrapper/unhash_bc bin/htswrapper/khashtable_test bin/htswrapper/kmsuftree_test
 	rm -f dependencies/htswrapper/hash_bc dependencies/htswrapper/unhash_bc dependencies/htswrapper/khashtable_test dependencies/htswrapper/kmsuftree_test
 	cd dependencies/mixtureDist && $(MAKE) clean || true
