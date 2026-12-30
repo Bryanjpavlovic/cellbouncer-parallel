@@ -5516,7 +5516,7 @@ double contamFinder3::update_ambient_profile(bool global_c){
     solver.add_weights(weights);
     
     try {
-        solver.solve();
+        if (!solver.solve()) throw std::runtime_error("Ambient profile solver failed");
     } catch (...) {
         fprintf(stderr, "WARNING: ambient profile direct solver failed; keeping current profile\n");
         return -1e30;
