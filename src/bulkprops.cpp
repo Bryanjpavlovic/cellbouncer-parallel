@@ -838,7 +838,7 @@ all possible individuals\n", idfile.c_str());
     }
 
     string outfn = output_prefix + ".bulkprops";
-    FILE* outf = fopen(outfn.c_str(), "w");
+    FILE* outf = NULL;
     
     // Window output not used.
     if (false){
@@ -924,9 +924,15 @@ all possible individuals\n", idfile.c_str());
         double ll;
         vector<double> dirichlet_params;
         
-        infer_props(n, k, expfracs_all, n_trials, samples.size(), 
-            ll, props, dirichlet_params, bootstrap, nthread);
-        
+        if (!infer_props(n, k, expfracs_all, n_trials, samples.size(),
+            ll, props, dirichlet_params, bootstrap, nthread)){
+            return 1;
+        }
+        outf = fopen(outfn.c_str(), "w");
+        if (!outf){
+            perror(outfn.c_str());
+            return 1;
+        }
         int si = 0;
         map<string, int> samplesort;
         for (int i = 0; i < samples.size(); ++i){
@@ -943,7 +949,7 @@ all possible individuals\n", idfile.c_str());
             }
         }
     }
-    fclose(outf);
+    if (outf) fclose(outf);
     
     return 0;
 }
