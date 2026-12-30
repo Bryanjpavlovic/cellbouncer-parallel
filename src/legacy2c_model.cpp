@@ -1559,88 +1559,55 @@ double contamFinder::update_amb_prof_mixture(bool solve_for_c, double& init_c, b
     //solver.set_delta(1e-6);
 
     if (solve_for_c){
-        // First time. Try a few starting conditions and get the maximum LL.
-        solver.solve();
-        
-        vector<double> lls;
-        vector<vector<double> > mcs;
-        vector<double> cs;
-        int maxidx = 0;
-        double maxll = solver.log_likelihood;
-        lls.push_back(solver.log_likelihood);
-        mcs.push_back(solver.results_mixcomp);
-        cs.push_back(solver.results[0]);
-        
+        // Rank only successful starts and keep the whole accepted result state.
+        vector<double> best_results;
+        vector<double> best_mixcomp;
+        double maxll = -INFINITY;
+        auto consider_start = [&](){
+            if (solver.solve() && std::isfinite(solver.log_likelihood) &&
+                !solver.results.empty() && solver.results_mixcomp.size() == mixture_width &&
+                solver.log_likelihood > maxll){
+                maxll = solver.log_likelihood;
+                best_results = solver.results;
+                best_mixcomp = solver.results_mixcomp;
+            }
+        };
+        consider_start();
+
         vector<double> mptest;
         for (int i = 0; i < startprops.size(); ++i){
             mptest.push_back(1.0/startprops.size());
         }
         solver.add_mixcomp_fracs(mptest);
-        solver.solve();
-        if (solver.log_likelihood > maxll){
-            maxll = solver.log_likelihood;
-        }
-        lls.push_back(solver.log_likelihood);
-        mcs.push_back(solver.results_mixcomp);
-        cs.push_back(solver.results[0]);
+        consider_start();
 
         int ntrials = contam_prof.size() * n_mixprop_trials;
-        //vector<double> trialprops;
         for (int n = 0; n < ntrials; ++n){
             solver.randomize_mixcomps();
-             
-            solver.solve();
-            if (solver.log_likelihood > maxll){
-                maxll = solver.log_likelihood;
-                maxidx = lls.size();
-                lls.push_back(solver.log_likelihood);
-                mcs.push_back(solver.results_mixcomp);
-                cs.push_back(solver.results[0]);
-            }
+            consider_start();
+        }
+        if (best_results.empty()){
+            throw std::runtime_error("no legacy ambient mixture start converged; profile was not updated");
         }
         solver.log_likelihood = maxll;
-        solver.results[0] = cs[maxidx];
-        solver.results_mixcomp = mcs[maxidx];
-        // Update stored contamination profile (mixture of individuals)
-        contam_prof.clear();
-        for (int i = 0; i < idx2samp.size(); ++i){
-            int samp = idx2samp[i];
-            contam_prof.insert(make_pair(samp, solver.results_mixcomp[i]));
-        }
-        if (inter_species){
-            contam_prof.insert(make_pair(-1, 
-                solver.results_mixcomp[solver.results_mixcomp.size()-1]));
-        }
+        solver.results = best_results;
+        solver.results_mixcomp = best_mixcomp;
     }
-    else{
-        vector<double> trialprops;
-        solver.solve();
-        vector<double> maxres = solver.results_mixcomp;
-        double maxll = solver.log_likelihood;
-        /* 
-        for (int i = 0; i < contam_prof.size() * n_mixprop_trials; ++i){
-            //rdirichlet(startprops, trialprops);
-            //solver.add_mixcomp_fracs(trialprops);
-            solver.randomize_mixcomps();
-            solver.solve();
-            if (maxll == 0 || solver.log_likelihood > maxll){
-                maxres = solver.results_mixcomp;
-                maxll = solver.log_likelihood;
-            }
-        }
-        */
-        // Update stored contamination profile (mixture of individuals)
-        contam_prof.clear();
-        for (int i = 0; i < idx2samp.size(); ++i){
-            int samp = idx2samp[i];
-            contam_prof.insert(make_pair(samp, maxres[i]));
-        }
-        if (inter_species){
-            contam_prof.insert(make_pair(-1, 
-                maxres[maxres.size()-1]));
-        }
+    else if (!solver.solve() || !std::isfinite(solver.log_likelihood) ||
+             solver.results_mixcomp.size() != mixture_width){
+        throw std::runtime_error("legacy ambient mixture fit failed; profile was not updated");
     }
-    
+
+    // Update the stored mixture only after a successful fit was selected.
+    contam_prof.clear();
+    for (int i = 0; i < idx2samp.size(); ++i){
+        int samp = idx2samp[i];
+        contam_prof.insert(make_pair(samp, solver.results_mixcomp[i]));
+    }
+    if (inter_species){
+        contam_prof.insert(make_pair(-1, solver.results_mixcomp.back()));
+    }
+
     // Update stored ambient RNA profile (allele matching fractions)
     for (int x = 0; x < idx2samp.size(); ++x){
         int i = idx2samp[x];
