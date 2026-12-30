@@ -57,10 +57,6 @@ DEPS_MT = -lhts -lz -lpthread
 BUILD_DIR_STAMP = build/.directory_ready
 HTSWRAPPER_HEADER_STAMP = include/htswrapper/.headers_installed
 
-# optimML is patched only in a private build copy. The vendored source remains
-# unchanged, and the patch is rebuilt when this Makefile changes.
-OPTIMML_PATCH_DIR = build/optimML_cellbouncer
-OPTIMML_PATCH_STAMP = $(OPTIMML_PATCH_DIR)/.cellbouncer_patch_v7_weighted_score
 OPTIMML_SOURCE_FILES = $(shell find dependencies/optimML -type f \
     -not -path '*/build/*' -not -path '*/lib/*' 2>/dev/null)
 
@@ -438,46 +434,8 @@ $(HTSWRAPPER_HEADER_STAMP): lib/libhtswrapper.a
 lib/libmixturedist.a:
 	$(MAKE) -C dependencies/mixtureDist install PREFIX="$(CURDIR)"
 
-$(OPTIMML_PATCH_STAMP): $(OPTIMML_SOURCE_FILES) Makefile build_support/repair_optimml_scalar.py
-	rm -rf $(OPTIMML_PATCH_DIR)
-	mkdir -p build
-	cp -a dependencies/optimML $(OPTIMML_PATCH_DIR)
-	rm -rf $(OPTIMML_PATCH_DIR)/build $(OPTIMML_PATCH_DIR)/lib
-	mkdir -p $(OPTIMML_PATCH_DIR)/build $(OPTIMML_PATCH_DIR)/lib
-	sed -i \
-	    -e 's/assert(-dot(g, p)<0);/if (-dot(g, p) >= 0) throw 1;/' \
-	    -e 's/assert(-dot(g, p) < 0);/if (-dot(g, p) >= 0) throw 1;/' \
-	    -e 's/assert(std::isfinite(alpha));/if (!std::isfinite(alpha)) throw 2;/' \
-	    $(OPTIMML_PATCH_DIR)/src/stlbfgs/stlbfgs.cpp
-	sed -i \
-	    -e 's|mixcompsum_f += mixcompfracs_sparse\[i\]\[k\] / (exp(-x\[k\]) + 1);|mixcompsum_f += mixcompfracs_sparse[i][k] / (exp(-x[n_param - nmixcomp + k]) + 1);|' \
-	    -e 's|mixcompsum_f += mixcompfracs\[i\]\[k\] / (exp(-x\[k\]) + 1);|mixcompsum_f += mixcompfracs[i][k] / (exp(-x[n_param - nmixcomp + k]) + 1);|' \
-	    $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp
-	# STLBFGS interprets ftol as a relative objective tolerance. Change only the
-	# multivar_ml_solver default; explicit caller set_delta() values still win.
-	sed -i \
-	    -e '/multivar_ml_solver::multivar_ml_solver(){/a\        delta_thresh = 1e-6;' \
-	    -e '/init(params_init, ll, dll);/a\        delta_thresh = 1e-6;' \
-	    $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp
-	sed -i \
-	    -e 's|mixcompsum_f += mixcompfracs_sparse\[jid\]\[k\] / (exp(-x\[k\]) + 1);|mixcompsum_f += mixcompfracs_sparse[jid][k] / (exp(-x[n_param - nmixcomp + k]) + 1);|' \
-	    $(OPTIMML_PATCH_DIR)/src/multivar.cpp
-	# eval_ll_x(i) already returns w_i * ll_i. Rank restarts on the
-	# same objective as the gradient, without weighting that score again.
-	sed -i '/double multivar::eval_ll_all()/,/^    }/ { /if (this->weights.size() > 0){/,+2d; }' $(OPTIMML_PATCH_DIR)/src/multivar.cpp
-	grep -Fq 'if (-dot(g, p) >= 0) throw 1;' $(OPTIMML_PATCH_DIR)/src/stlbfgs/stlbfgs.cpp
-	grep -Fq 'if (!std::isfinite(alpha)) throw 2;' $(OPTIMML_PATCH_DIR)/src/stlbfgs/stlbfgs.cpp
-	grep -Fq 'mixcompsum_f += mixcompfracs_sparse[i][k] / (exp(-x[n_param - nmixcomp + k]) + 1);' $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp
-	grep -Fq 'mixcompsum_f += mixcompfracs[i][k] / (exp(-x[n_param - nmixcomp + k]) + 1);' $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp
-	test "$$(grep -Fc 'delta_thresh = 1e-6;' $(OPTIMML_PATCH_DIR)/src/multivar_ml.cpp)" -eq 2
-	grep -Fq 'mixcompsum_f += mixcompfracs_sparse[jid][k] / (exp(-x[n_param - nmixcomp + k]) + 1);' $(OPTIMML_PATCH_DIR)/src/multivar.cpp
-	python3 build_support/repair_optimml_scalar.py $(OPTIMML_PATCH_DIR)
-	touch $@
-
-lib/liboptimml.a: $(OPTIMML_PATCH_STAMP)
-	mkdir -p lib include/optimML
-	$(MAKE) -C $(OPTIMML_PATCH_DIR) PREFIX=$(abspath .)
-	$(MAKE) -C $(OPTIMML_PATCH_DIR) install PREFIX=$(abspath .)
+lib/liboptimml.a: $(OPTIMML_SOURCE_FILES)
+	$(MAKE) -C dependencies/optimML install PREFIX="$(CURDIR)"
 	test -s $@
 
 # -----------------------------------------------------------------------------
@@ -554,7 +512,7 @@ clean_deps:
 	rm -f bin/htswrapper/hash_bc bin/htswrapper/unhash_bc bin/htswrapper/khashtable_test bin/htswrapper/kmsuftree_test
 	rm -f dependencies/htswrapper/hash_bc dependencies/htswrapper/unhash_bc dependencies/htswrapper/khashtable_test dependencies/htswrapper/kmsuftree_test
 	cd dependencies/mixtureDist && $(MAKE) clean || true
-	rm -rf $(OPTIMML_PATCH_DIR)
+	$(MAKE) -C dependencies/optimML clean
 
 clean_all: clean clean_deps
 	rm -f lib/libmixturedist.a lib/liboptimml.a lib/libhtswrapper.a

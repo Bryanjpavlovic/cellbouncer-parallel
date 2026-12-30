@@ -6,4 +6,4 @@
 	url = https://github.com/Bryanjpavlovic/htswrapper.git
 [submodule "dependencies/optimML"]
 	path = dependencies/optimML
-	url = git@github.com:nkschaefer/optimML.git
+	url = https://github.com/Bryanjpavlovic/optimML.git
