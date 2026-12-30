@@ -2995,8 +2995,7 @@ double contamFinder3::solve_species_level_pi(){
     vector<double> best_mixcomp;
 
     try {
-        solver.solve();
-        if (std::isfinite(solver.log_likelihood)){
+        if (solver.solve() && std::isfinite(solver.log_likelihood)){
             solve_ok = true;
             maxll = solver.log_likelihood;
             best_mixcomp = solver.results_mixcomp;
@@ -3011,8 +3010,7 @@ double contamFinder3::solve_species_level_pi(){
         for (int trial = 0; trial < ntrials; trial++){
             try {
                 solver.randomize_mixcomps();
-                solver.solve();
-                if (std::isfinite(solver.log_likelihood) && solver.log_likelihood > maxll){
+                if (solver.solve() && std::isfinite(solver.log_likelihood) && solver.log_likelihood > maxll){
                     maxll = solver.log_likelihood;
                     best_mixcomp = solver.results_mixcomp;
                     solve_ok = true;
