@@ -668,29 +668,38 @@ pair<double, double> infer_error_rates_optimized(
     solver.set_silent(true);
 
     double sigma_curr = error_sigma;
-    bool success = false;
-    while (!success){
-        success = true;
-        try{ 
-            solver.solve();
-        } 
-        catch (const int& err){
-            if (err == optimML::OPTIMML_MATH_ERR){
-                sigma_curr *= 0.5;
-                fprintf(stderr, "Decreasing prior sd to %f...\n", sigma_curr);
-                solver.set_prior_param(0, "sigma", sigma_curr);
-                solver.set_prior_param(1, "sigma", sigma_curr);
-                solver.set_param(0, error_ref);
-                solver.set_param(1, error_alt);        
-                success = false;
+    // Stop tightening before the prior's probability-scale curvature reaches
+    // inverse machine precision.
+    const double sigma_floor = std::sqrt(std::numeric_limits<double>::epsilon());
+    while (true){
+        try{
+            if (solver.solve() && solver.results.size() == 2 &&
+                std::isfinite(solver.results[0]) && std::isfinite(solver.results[1])){
+                return make_pair(solver.results[0], solver.results[1]);
             }
-            else{
+        }
+        catch (const int& err){
+            if (err != optimML::OPTIMML_MATH_ERR){
                 fprintf(stderr, "Unknown error encountered while inferring error rates\n");
                 return make_pair(error_ref, error_alt);
             }
         }
+        catch (const optimML::math_error&){
+            // Retry the existing prior-tightening strategy for typed errors too.
+        }
+        if (!std::isfinite(sigma_curr) || sigma_curr * 0.5 <= sigma_floor){
+            break;
+        }
+        sigma_curr *= 0.5;
+        if (sigma_curr == 0.0) break;
+        fprintf(stderr, "Decreasing prior sd to %g...\n", sigma_curr);
+        solver.set_prior_param(0, "sigma", sigma_curr);
+        solver.set_prior_param(1, "sigma", sigma_curr);
+        solver.set_param(0, error_ref);
+        solver.set_param(1, error_alt);
     }
-    return make_pair(solver.results[0], solver.results[1]);
+    fprintf(stderr, "Error-rate fitting failed; keeping initial values.\n");
+    return make_pair(error_ref, error_alt);
 }
 
 /**
