@@ -192,8 +192,11 @@ bool infer_props(vector<double>& n,
             double ll_bootstrap;
             
             // Solve
-            infer_props_aux(n_bootstrap, k_bootstrap, expfrac_bootstrap,
-                n_samples, n_trials, ll_bootstrap, p_bootstrap, nthread);
+            if (!infer_props_aux(n_bootstrap, k_bootstrap, expfrac_bootstrap,
+                n_samples, n_trials, ll_bootstrap, p_bootstrap, nthread)){
+                fprintf(stderr, "ERROR: bulk proportion bootstrap sample %d failed.\n", b + 1);
+                return false;
+            }
             props_bootstrap.push_back(p_bootstrap);
             for (int j = 0; j < n_samples; ++j){
                 dirprops[j].push_back(p_bootstrap[j]);
