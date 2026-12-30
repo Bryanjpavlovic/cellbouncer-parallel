@@ -1,6 +1,6 @@
 [submodule "mixtureDist"]
 	path = dependencies/mixtureDist
-	url = git@github.com:nkschaefer/mixtureDist.git
+	url = https://github.com/Bryanjpavlovic/mixtureDist.git
 [submodule "htswrapper"]
 	path = dependencies/htswrapper
 	url = git@github.com:nkschaefer/htswrapper.git

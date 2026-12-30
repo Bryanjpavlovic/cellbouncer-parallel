@@ -432,9 +432,7 @@ $(HTSWRAPPER_HEADER_STAMP): lib/libhtswrapper.a
 	touch $@
 
 lib/libmixturedist.a:
-	mkdir -p dependencies/mixtureDist/build dependencies/mixtureDist/lib
-	cd dependencies/mixtureDist && $(MAKE) PREFIX=../..
-	cd dependencies/mixtureDist && $(MAKE) install PREFIX=../..
+	$(MAKE) -C dependencies/mixtureDist install PREFIX="$(CURDIR)"
 
 $(OPTIMML_PATCH_STAMP): $(OPTIMML_SOURCE_FILES) Makefile build_support/repair_optimml_scalar.py
 	rm -rf $(OPTIMML_PATCH_DIR)
