@@ -1331,8 +1331,9 @@ double contamFinder::update_ambient_profile(bool global_c){
     solver.add_data("ef_idx", efp_idx);
     solver.add_data("c", c);
     solver.add_weights(weights);
-    solver.solve();
-    
+    if (!solver.solve()){
+        throw std::runtime_error("legacy ambient profile fit failed; profile was not updated");
+    }
     for (int i = 0; i < efparams.size(); ++i){
         double updated = solver.results[i];
         if (amb_mu.count(efp2ef1[i]) == 0){
