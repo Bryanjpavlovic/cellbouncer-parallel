@@ -87,7 +87,7 @@ void help(int code){
 /**
  * Finds MLE of mixture proportions, given counts and expectations
  */
-void infer_props_aux(vector<double>& n,
+bool infer_props_aux(vector<double>& n,
     vector<double>& k,
     vector<vector<double> >& expfracs_all,
     int n_samples,
@@ -108,20 +108,25 @@ void infer_props_aux(vector<double>& n,
         // not the evaluation part.
         solver.set_threads_bfgs(nthread);
     }
-    solver.solve();
-    
-    maxll = solver.log_likelihood;
-    maxprops = solver.results;
+    maxll = -INFINITY;
+    maxprops.clear();
+    if (solver.solve() && std::isfinite(solver.log_likelihood) &&
+        solver.results.size() == static_cast<size_t>(n_samples)){
+        maxll = solver.log_likelihood;
+        maxprops = solver.results;
+    }
 
     for (int i = 0; i < n_trials; ++i){
         solver.add_mixcomp_fracs(startfrac);
         solver.randomize_mixcomps();
-        solver.solve();
-        if (solver.log_likelihood > maxll){
+        if (solver.solve() && std::isfinite(solver.log_likelihood) &&
+            solver.results.size() == static_cast<size_t>(n_samples) &&
+            solver.log_likelihood > maxll){
             maxll = solver.log_likelihood;
             maxprops = solver.results;
         }
     }
+    return maxprops.size() == static_cast<size_t>(n_samples);
 }
 
 bool infer_props(vector<double>& n,
@@ -139,7 +144,11 @@ bool infer_props(vector<double>& n,
         return false;
     }
     
-    infer_props_aux(n, k, expfracs_all, n_samples, n_trials, maxll, maxprops, nthread);
+    dirichlet_mle.clear();
+    if (!infer_props_aux(n, k, expfracs_all, n_samples, n_trials, maxll, maxprops, nthread)){
+        fprintf(stderr, "ERROR: no bulk proportion fit converged.\n");
+        return false;
+    }
     if (bootstrap > 0){
         // Resample.
         // Init random number generator - use static variables so it only 
