@@ -3070,7 +3070,7 @@ def plan_required_mt_recovery(lib_nums, args):
     from concurrent.futures import ThreadPoolExecutor
     from mt_pairwise_contract import capture_policy_record
     repairs, rebind = [], []
-    binary = Path(core.SOFTWARE_BIN) / "mt_identity_score"
+    binary = Path(core.resolve_process_script("mt_identity_score"))
 
     def check(n):
         candidate = Path(core.get_identity_candidate_path(n, args))
@@ -3126,7 +3126,7 @@ def generate_identity_mt_script(lib_num, args, dep_job_ids):
     score = core.get_mt_identity_score_path(lib_num, args)
     cand = core.get_identity_candidate_path(lib_num, args)
     bam = core.get_bam_path(lib_num) or os.path.join(core.get_lib_dir(lib_num), "gex.bam")
-    binary = os.path.join(core.SOFTWARE_BIN, "mt_identity_score")
+    binary = core.resolve_process_script("mt_identity_score")
     optional = core._identity_helper("identity_reconciliation.py")
     required = "1" if args.identity_require_mt else "0"
     cmd = (

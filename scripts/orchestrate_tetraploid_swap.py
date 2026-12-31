@@ -3270,7 +3270,7 @@ def generate_vcf_daemon_cleanup_script(run_id, holder_job_ids, consumer_job_ids)
 
 
 def resolve_process_script(script_name):
-    """Resolve POSTHOC/HYBRID helper scripts from the installed CellBouncer bin.
+    """Resolve workflow commands from the Tet-Mito or CellBouncer installation.
 
     SLURM jobs may run on nodes that cannot see the login-node source tree.
     Therefore generated sbatch files must use the deployed shared install path,
@@ -6866,7 +6866,7 @@ def diagnose(libs, cond_list, condition_selection_label, het_enabled=False):
     # Binary availability
     print("--- Binaries ---")
     for bname in ["demux_parallel", "tet_ambient_profile", "tet_contam_estimate"]:
-        bpath = os.path.join(TET_MITO_BIN if bname == "mt_fusion_ratio" else SOFTWARE_BIN, bname)
+        bpath = resolve_process_script(bname)
         status = "✅" if os.path.isfile(bpath) else "❌"
         print(f"  {status} {bname}: {bpath}")
     print()
@@ -7193,7 +7193,7 @@ def preflight_validate(lib_nums, cond_list, stages, args=None):
     if "IDENTITY_SCORE" in stages:
         required_bins.append("tetra_score_calls")
     for bname in required_bins:
-        bpath = os.path.join(TET_MITO_BIN if bname == "mt_fusion_ratio" else SOFTWARE_BIN, bname)
+        bpath = resolve_process_script(bname)
         if not os.path.isfile(bpath):
             failures.append(f"Binary missing: {bpath}")
         elif not os.access(bpath, os.X_OK):
