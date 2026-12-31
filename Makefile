@@ -63,13 +63,13 @@ OPTIMML_SOURCE_FILES = $(shell find dependencies/optimML -type f \
 # Executables installed for orchestrated production stages.
 ORCHESTRATOR_BINS = demux_parallel atac_fragment_evidence atac_ambient_model vcf_loader_daemon tet_ambient_profile \
                     tet_contam_estimate legacy2c_contam_estimate \
-                    tetra_score_calls tetra_refine mt_identity_score \
+                    tetra_score_calls tetra_refine \
                     bam_window_coverage downsample_vcf_parallel atac_rna_cb_split atac_bam_verify
 AUX_ROOT_BINS = demux_mt demux_species demux_tags doublet_dragon bulkprops snps_per_read
 # Include retired tools now owned by tet-mito or align_pipelines.
 DEPRECATED_BINS = demux_vcf quant_contam quant3_contam quant3_contam_ap \
                   quant3_contam_empty_drops downsample_vcf \
-                  mt_fusion_ratio mt_molecule_extract libmt_nuclear_bridge.so \
+                  mt_fusion_ratio mt_identity_score mt_molecule_extract libmt_nuclear_bridge.so \
                   atac_fq_preprocess split_read_files
 UTIL_BINS = utils/refine_vcf utils/bam_indiv_rg utils/bam_split_bcs \
             utils/bam_cb_cache_extract utils/combine_species_counts \
@@ -317,10 +317,6 @@ bin/snps_per_read: src/snps_per_read.cpp $(HTSWRAPPER_HEADER_STAMP) | lib/libhts
 	$(COMP) $(CXXIFLAGS) -std=c++17 -fPIC -D_REENTRANT -O3 $(ARCHFLAGS) \
 	    -fopenmp -Wall -Wextra src/snps_per_read.cpp -o $@ \
 	    $(LFLAGS) -lhts -lz -lpthread
-
-bin/mt_identity_score: src/mt_identity_score.cpp src/mt_evidence.cpp src/mt_evidence.h src/identity_capture_keys.h src/identity_file_sha256.h
-	$(COMP) $(CXXIFLAGS) $(CXXFLAGS_MT) src/mt_identity_score.cpp src/mt_evidence.cpp \
-	    -o $@ $(LFLAGS) $(DEPS_MT)
 
 # -----------------------------------------------------------------------------
 # Utilities
